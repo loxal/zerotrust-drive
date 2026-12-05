@@ -3541,6 +3541,57 @@ impl ZeroTrustFs {
         Ok(())
     }
 
+    /// Apply requested metadata and size changes to `ino` under
+    /// `persistence_mutex`, returning the updated attributes. Truncation runs
+    /// first so an explicit `mtime` wins over the truncate's current-time
+    /// update.
+    #[allow(clippy::too_many_arguments)]
+    fn setattr_inode(
+        &self,
+        ino: u64,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        size: Option<u64>,
+        atime: Option<fuser::TimeOrNow>,
+        mtime: Option<fuser::TimeOrNow>,
+    ) -> std::io::Result<FileAttr> {
+        let _persistence = self.inner.persistence_mutex.lock().unwrap();
+        self.inner.ensure_writable()?;
+        if let Some(new_size) = size {
+            // Validate and persist/dirty the content before publishing the new
+            // size. A missing non-empty backing blob must not become zero data.
+            self.truncate_inode_locked(ino, new_size)?;
+        }
+        let attr = {
+            let mut state = self.inner.state.write().unwrap();
+            let entry = state
+                .inodes
+                .get_mut(&ino)
+                .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT))?;
+            if let Some(m) = mode {
+                entry.perm = (m & 0o7777) as u16;
+            }
+            if let Some(u) = uid {
+                entry.uid = u;
+            }
+            if let Some(g) = gid {
+                entry.gid = g;
+            }
+            let now = now_secs();
+            if let Some(atime) = atime {
+                entry.atime_secs = resolve_time_or_now(atime, now);
+            }
+            if let Some(mtime) = mtime {
+                entry.mtime_secs = resolve_time_or_now(mtime, now);
+            }
+            entry.ctime_secs = now;
+            Self::inode_to_attr(ino, entry)
+        };
+        self.mark_dirty();
+        Ok(attr)
+    }
+
     /// Serialize a complete blob+index commit against other persistence and
     /// online rekey operations.
     #[cfg(test)]
@@ -3596,6 +3647,16 @@ fn now_secs() -> u64 {
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+fn resolve_time_or_now(time: fuser::TimeOrNow, now: u64) -> u64 {
+    match time {
+        fuser::TimeOrNow::Now => now,
+        fuser::TimeOrNow::SpecificTime(t) => t
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    }
 }
 
 #[derive(Debug)]
@@ -3761,8 +3822,8 @@ impl Filesystem for ZeroTrustFs {
         uid: Option<u32>,
         gid: Option<u32>,
         size: Option<u64>,
-        _atime: Option<fuser::TimeOrNow>,
-        _mtime: Option<fuser::TimeOrNow>,
+        atime: Option<fuser::TimeOrNow>,
+        mtime: Option<fuser::TimeOrNow>,
         _ctime: Option<SystemTime>,
         _fh: Option<FileHandle>,
         _crtime: Option<SystemTime>,
@@ -3776,43 +3837,10 @@ impl Filesystem for ZeroTrustFs {
             reply.error(call.fail(fuser::Errno::EROFS));
             return;
         }
-        let persistence = self.inner.persistence_mutex.lock().unwrap();
-        if let Err(error) = self.inner.ensure_writable() {
-            reply.error(call.fail(io_to_errno(&error)));
-            return;
+        match self.setattr_inode(ino.0, mode, uid, gid, size, atime, mtime) {
+            Ok(attr) => reply.attr(&TTL, &attr),
+            Err(error) => reply.error(call.fail(io_to_errno(&error))),
         }
-        if let Some(new_size) = size {
-            // Validate and persist/dirty the content before publishing the new
-            // size. A missing non-empty backing blob must not become zero data.
-            if let Err(e) = self.truncate_inode_locked(ino.0, new_size) {
-                reply.error(call.fail(io_to_errno(&e)));
-                return;
-            }
-        }
-        let attr = {
-            let mut state = self.inner.state.write().unwrap();
-            let entry = match state.inodes.get_mut(&ino.0) {
-                Some(e) => e,
-                None => {
-                    reply.error(call.fail(fuser::Errno::ENOENT));
-                    return;
-                }
-            };
-            if let Some(m) = mode {
-                entry.perm = (m & 0o7777) as u16;
-            }
-            if let Some(u) = uid {
-                entry.uid = u;
-            }
-            if let Some(g) = gid {
-                entry.gid = g;
-            }
-            entry.ctime_secs = now_secs();
-            Self::inode_to_attr(ino.0, entry)
-        };
-        self.mark_dirty();
-        drop(persistence);
-        reply.attr(&TTL, &attr);
     }
 
     fn open(&self, _req: &Request, ino: INodeNo, _flags: fuser::OpenFlags, reply: ReplyOpen) {
@@ -7893,5 +7921,213 @@ mod tests {
         );
         drop(ztfs);
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn setattr_applies_specific_mtime_and_atime_and_persists() {
+        let dir = crate::remote::TestDir::new("setattr-specific-v2");
+        let expected_atime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_500_000_000);
+        let expected_mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_577_836_800);
+
+        {
+            let mut ztfs = ZeroTrustFs::new_v2("pw", dir.path().to_path_buf());
+            ztfs.stop_debounce_thread_for_test();
+            let ino = add_v2_file(&ztfs, "dated.txt");
+            ztfs.open_inode(ino).unwrap();
+            ztfs.write_inode_content(ino, 0, b"payload").unwrap();
+
+            let attr = ztfs
+                .setattr_inode(
+                    ino,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(fuser::TimeOrNow::SpecificTime(expected_atime)),
+                    Some(fuser::TimeOrNow::SpecificTime(expected_mtime)),
+                )
+                .unwrap();
+            assert_eq!(attr.atime, expected_atime);
+            assert_eq!(attr.mtime, expected_mtime);
+            assert_eq!(attr.size, 7);
+
+            ztfs.flush_state().unwrap();
+            ztfs.release_inode(ino).unwrap();
+        }
+
+        let reopened = ZeroTrustFs::new_v2("pw", dir.path().to_path_buf());
+        let state = reopened.inner.state.read().unwrap();
+        let ino = ZeroTrustFs::find_child(&state, 1, "dated.txt")
+            .expect("dated.txt must persist across reopen");
+        let attr = ZeroTrustFs::inode_to_attr(ino, &state.inodes[&ino]);
+        assert_eq!(attr.atime, expected_atime);
+        assert_eq!(attr.mtime, expected_mtime);
+        assert_eq!(attr.size, 7);
+    }
+
+    #[test]
+    fn setattr_applies_specific_mtime_and_atime_and_persists_v1() {
+        let dir = crate::remote::TestDir::new("setattr-specific-v1");
+        let expected_atime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_500_000_000);
+        let expected_mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_577_836_800);
+
+        {
+            let mut ztfs = ZeroTrustFs::new("pw", dir.path().to_path_buf());
+            ztfs.stop_debounce_thread_for_test();
+            let (ino, _disk_filename) = add_file(&ztfs, "dated-v1.txt");
+            ztfs.open_inode(ino).unwrap();
+            ztfs.write_inode_content(ino, 0, b"payload").unwrap();
+
+            let attr = ztfs
+                .setattr_inode(
+                    ino,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(fuser::TimeOrNow::SpecificTime(expected_atime)),
+                    Some(fuser::TimeOrNow::SpecificTime(expected_mtime)),
+                )
+                .unwrap();
+            assert_eq!(attr.atime, expected_atime);
+            assert_eq!(attr.mtime, expected_mtime);
+            assert_eq!(attr.size, 7);
+
+            ztfs.flush_state().unwrap();
+            ztfs.release_inode(ino).unwrap();
+        }
+
+        let reopened = ZeroTrustFs::new("pw", dir.path().to_path_buf());
+        let state = reopened.inner.state.read().unwrap();
+        let ino = ZeroTrustFs::find_child(&state, 1, "dated-v1.txt")
+            .expect("dated-v1.txt must persist across reopen");
+        let attr = ZeroTrustFs::inode_to_attr(ino, &state.inodes[&ino]);
+        assert_eq!(attr.atime, expected_atime);
+        assert_eq!(attr.mtime, expected_mtime);
+        assert_eq!(attr.size, 7);
+    }
+
+    #[test]
+    fn setattr_now_moves_mtime_forward() {
+        let dir = crate::remote::TestDir::new("setattr-now");
+        let mut ztfs = ZeroTrustFs::new_v2("pw", dir.path().to_path_buf());
+        ztfs.stop_debounce_thread_for_test();
+        let ino = add_v2_file(&ztfs, "touch-now.txt");
+
+        let past_atime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_500_000_000);
+        let past_mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_577_836_800);
+        ztfs.setattr_inode(
+            ino,
+            None,
+            None,
+            None,
+            None,
+            Some(fuser::TimeOrNow::SpecificTime(past_atime)),
+            Some(fuser::TimeOrNow::SpecificTime(past_mtime)),
+        )
+        .unwrap();
+
+        let before = now_secs();
+        let attr = ztfs
+            .setattr_inode(
+                ino,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(fuser::TimeOrNow::Now),
+            )
+            .unwrap();
+        let state = ztfs.inner.state.read().unwrap();
+        let entry = &state.inodes[&ino];
+        assert!(
+            entry.mtime_secs >= before,
+            "expected mtime_secs {} >= {before}",
+            entry.mtime_secs
+        );
+        assert!(attr.mtime >= SystemTime::UNIX_EPOCH + Duration::from_secs(before));
+        assert_eq!(attr.atime, past_atime);
+    }
+
+    #[test]
+    fn setattr_size_and_mtime_keeps_explicit_mtime() {
+        let dir = crate::remote::TestDir::new("setattr-size-mtime");
+        let expected_mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_577_836_800);
+
+        {
+            let mut ztfs = ZeroTrustFs::new_v2("pw", dir.path().to_path_buf());
+            ztfs.stop_debounce_thread_for_test();
+            let ino = add_v2_file(&ztfs, "truncated.txt");
+            ztfs.open_inode(ino).unwrap();
+            ztfs.write_inode_content(ino, 0, b"0123456789").unwrap();
+
+            let attr = ztfs
+                .setattr_inode(
+                    ino,
+                    None,
+                    None,
+                    None,
+                    Some(4),
+                    None,
+                    Some(fuser::TimeOrNow::SpecificTime(expected_mtime)),
+                )
+                .unwrap();
+            assert_eq!(attr.size, 4);
+            assert_eq!(attr.mtime, expected_mtime);
+            assert_eq!(ztfs.read_v2_inode_range(ino, 0, 4).unwrap(), b"0123");
+
+            ztfs.flush_state().unwrap();
+            ztfs.release_inode(ino).unwrap();
+        }
+
+        let reopened = ZeroTrustFs::new_v2("pw", dir.path().to_path_buf());
+        let state = reopened.inner.state.read().unwrap();
+        let ino = ZeroTrustFs::find_child(&state, 1, "truncated.txt").unwrap();
+        let attr = ZeroTrustFs::inode_to_attr(ino, &state.inodes[&ino]);
+        assert_eq!(attr.size, 4);
+        assert_eq!(attr.mtime, expected_mtime);
+    }
+
+    #[test]
+    fn setattr_pre_epoch_time_saturates_to_zero_and_missing_inode_returns_enoent() {
+        let dir = crate::remote::TestDir::new("setattr-pre-epoch");
+        let mut ztfs = ZeroTrustFs::new_v2("pw", dir.path().to_path_buf());
+        ztfs.stop_debounce_thread_for_test();
+        let ino = add_v2_file(&ztfs, "ancient.txt");
+
+        let pre_epoch = SystemTime::UNIX_EPOCH - Duration::from_secs(86_400);
+        let attr = ztfs
+            .setattr_inode(
+                ino,
+                None,
+                None,
+                None,
+                None,
+                Some(fuser::TimeOrNow::SpecificTime(pre_epoch)),
+                Some(fuser::TimeOrNow::SpecificTime(pre_epoch)),
+            )
+            .unwrap();
+        assert_eq!(attr.atime, SystemTime::UNIX_EPOCH);
+        assert_eq!(attr.mtime, SystemTime::UNIX_EPOCH);
+        {
+            let state = ztfs.inner.state.read().unwrap();
+            let entry = &state.inodes[&ino];
+            assert_eq!(entry.atime_secs, 0);
+            assert_eq!(entry.mtime_secs, 0);
+        }
+
+        let err = ztfs
+            .setattr_inode(
+                999_999,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(fuser::TimeOrNow::Now),
+            )
+            .unwrap_err();
+        assert_eq!(io_to_errno(&err), fuser::Errno::ENOENT);
     }
 }
