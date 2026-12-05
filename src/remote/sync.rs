@@ -19,7 +19,7 @@
 //! authenticated parent commits to, and advances the local root through the
 //! crash-safe manifest protocol one generation at a time.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Write};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
@@ -55,6 +55,9 @@ pub(crate) const PULL_PENDING_FILE: &str = "_zdrive-pull.pending";
 /// 6 and no further gain with 8; chunk PUTs are not write-paced.
 const UPLOAD_PARALLELISM: usize = 6;
 const DOWNLOAD_PARALLELISM: usize = 4;
+/// Open pack handles kept cached during pull and bootstrap; stays well below
+/// default per-process file-descriptor limits such as macOS's 256 soft limit.
+const PACK_HANDLES: usize = 32;
 /// Sealed packs waiting for an upload worker; bounds outgoing disk use.
 const PIPELINE_DEPTH: usize = 2;
 /// First read of a pack header; covers about 1,100 entries.
@@ -1760,6 +1763,67 @@ fn check_chain_head(generations: &[GenerationInfo], found: &RemoteHead) -> Resul
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PackStatus {
+    /// Downloaded and verified by `download_to`.
+    Ready,
+    /// Failed download verification; noted once and skipped thereafter.
+    Damaged,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_PACK_HANDLE_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static TEST_PEAK_PACK_HANDLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_PACK_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+struct PackHandleLimitGuard {
+    previous_limit: Option<usize>,
+    previous_peak: usize,
+    previous_opens: usize,
+}
+
+#[cfg(test)]
+impl PackHandleLimitGuard {
+    fn new(limit: usize) -> Self {
+        let previous_limit = TEST_PACK_HANDLE_LIMIT.with(|cell| cell.replace(Some(limit)));
+        let previous_peak = TEST_PEAK_PACK_HANDLES.with(|cell| cell.replace(0));
+        let previous_opens = TEST_PACK_OPENS.with(|cell| cell.replace(0));
+        Self {
+            previous_limit,
+            previous_peak,
+            previous_opens,
+        }
+    }
+
+    fn peak(&self) -> usize {
+        TEST_PEAK_PACK_HANDLES.with(std::cell::Cell::get)
+    }
+
+    fn opens(&self) -> usize {
+        TEST_PACK_OPENS.with(std::cell::Cell::get)
+    }
+}
+
+#[cfg(test)]
+impl Drop for PackHandleLimitGuard {
+    fn drop(&mut self) {
+        TEST_PACK_HANDLE_LIMIT.with(|cell| cell.set(self.previous_limit));
+        TEST_PEAK_PACK_HANDLES.with(|cell| cell.set(self.previous_peak));
+        TEST_PACK_OPENS.with(|cell| cell.set(self.previous_opens));
+    }
+}
+
+fn default_pack_handles() -> usize {
+    #[cfg(test)]
+    if let Some(limit) = TEST_PACK_HANDLE_LIMIT.with(std::cell::Cell::get) {
+        return limit;
+    }
+    PACK_HANDLES
+}
+
 /// Makes remote objects locally present, from downloaded packs.
 struct Fetcher<'a> {
     remote: &'a Remote<'a>,
@@ -1768,8 +1832,13 @@ struct Fetcher<'a> {
     damaged: PathBuf,
     base: &'a Path,
     pin: &'a V2NamespacePin,
-    /// Downloaded packs; `None` marks a pack that failed verification.
-    files: HashMap<usize, Option<File>>,
+    /// Download status of each pack; files are opened on demand in `handles`.
+    packs: HashMap<usize, PackStatus>,
+    /// Bounded LRU cache of open pack handles (front = least recently used).
+    handles: VecDeque<(usize, File)>,
+    max_handles: usize,
+    #[cfg(test)]
+    peak_handles: usize,
     installed: usize,
     downloaded: usize,
     downloaded_bytes: u64,
@@ -1784,6 +1853,27 @@ impl<'a> Fetcher<'a> {
         base: &'a Path,
         pin: &'a V2NamespacePin,
     ) -> Self {
+        Self::with_handle_limit(
+            remote,
+            index,
+            incoming,
+            damaged,
+            base,
+            pin,
+            default_pack_handles(),
+        )
+    }
+
+    fn with_handle_limit(
+        remote: &'a Remote<'a>,
+        index: &'a RemoteIndex,
+        incoming: PathBuf,
+        damaged: PathBuf,
+        base: &'a Path,
+        pin: &'a V2NamespacePin,
+        max_handles: usize,
+    ) -> Self {
+        let max_handles = max_handles.max(1);
         Self {
             remote,
             index,
@@ -1791,7 +1881,11 @@ impl<'a> Fetcher<'a> {
             damaged,
             base,
             pin,
-            files: HashMap::new(),
+            packs: HashMap::new(),
+            handles: VecDeque::with_capacity(max_handles),
+            max_handles,
+            #[cfg(test)]
+            peak_handles: 0,
             installed: 0,
             downloaded: 0,
             downloaded_bytes: 0,
@@ -1810,20 +1904,44 @@ impl<'a> Fetcher<'a> {
     }
 
     fn opened(&mut self, pack: usize, result: Result<(), RemoteError>) -> Result<(), RemoteError> {
-        let file = match result {
+        let status = match result {
             Ok(()) => {
                 self.downloaded += 1;
                 self.downloaded_bytes += self.index.packs[pack].file.size().unwrap_or(0);
-                Some(File::open(self.path(pack))?)
+                PackStatus::Ready
             }
             Err(RemoteError::Integrity(message)) => {
                 self.remote.note(&format!("warning: {message}"));
-                None
+                PackStatus::Damaged
             }
             Err(error) => return Err(error),
         };
-        self.files.insert(pack, file);
+        self.packs.insert(pack, status);
         Ok(())
+    }
+
+    /// Returns a handle to a downloaded pack, opening it on demand and
+    /// evicting the least recently used handle before opening when full.
+    fn handle(&mut self, pack: usize) -> Result<&File, RemoteError> {
+        if let Some(pos) = self.handles.iter().position(|(id, _)| *id == pack) {
+            if pos + 1 != self.handles.len() {
+                let entry = self.handles.remove(pos).expect("position in bounds");
+                self.handles.push_back(entry);
+            }
+            return Ok(&self.handles.back().expect("cache non-empty").1);
+        }
+        while self.handles.len() >= self.max_handles {
+            self.handles.pop_front();
+        }
+        let file = File::open(self.path(pack))?;
+        self.handles.push_back((pack, file));
+        #[cfg(test)]
+        {
+            self.peak_handles = self.peak_handles.max(self.handles.len());
+            TEST_PEAK_PACK_HANDLES.with(|peak| peak.set(peak.get().max(self.peak_handles)));
+            TEST_PACK_OPENS.with(|opens| opens.set(opens.get() + 1));
+        }
+        Ok(&self.handles.back().expect("just pushed").1)
     }
 
     /// Downloads packs in parallel; a pack failing verification is skipped
@@ -1858,16 +1976,16 @@ impl<'a> Fetcher<'a> {
             ))
         })?;
         for &(pack, slot) in locations {
-            if !self.files.contains_key(&pack) {
+            if !self.packs.contains_key(&pack) {
                 let result = self.download(pack);
                 self.opened(pack, result)?;
             }
-            let Some(Some(file)) = self.files.get(&pack) else {
+            if self.packs.get(&pack) != Some(&PackStatus::Ready) {
                 continue;
-            };
+            }
             let entry = &index.packs[pack].entries[slot];
             let mut bytes = vec![0u8; entry.len as usize];
-            file.read_exact_at(&mut bytes, entry.offset)?;
+            self.handle(pack)?.read_exact_at(&mut bytes, entry.offset)?;
             if replica::ciphertext_digest(&bytes) != *reference.digest() {
                 self.remote.note(&format!(
                     "warning: pack {} holds a damaged copy of object {}",

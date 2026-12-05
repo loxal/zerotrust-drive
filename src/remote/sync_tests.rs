@@ -6,8 +6,9 @@ use crate::fault::{DurabilityCheckpoint, DurabilityEvent, FaultInjectionGuard};
 use crate::fs::{DirChild, DiskIndex, InodeEntry, InodeKind};
 use crate::remote::TestDir;
 use crate::remote::config::test_kdf;
-use crate::remote::fake::{FakeDrive, Fault, Op, ROOT_ID};
+use crate::remote::fake::{FakeDrive, Fault, Op, REFRESH_TOKEN, ROOT_ID};
 use crate::remote::gdrive::FOLDER_MIME;
+use crate::remote::oauth::{Endpoints, RefreshTokenSource, test_client};
 
 pub(crate) const PASSPHRASE: &str = "sync-test-passphrase";
 pub(crate) const CANARY: &[u8] = b"PLAINTEXT-CANARY-7f3a";
@@ -1164,4 +1165,156 @@ fn a_known_record_never_hides_a_rival_generation() {
         env.pull(&mut origin),
         Err(RemoteError::Diverged(_))
     ));
+}
+
+#[test]
+fn pull_and_bootstrap_keep_a_bounded_number_of_pack_handles() {
+    let env = Env::new();
+    let mut origin = Store::origin("bounded-handles-origin");
+    env.push(&origin).unwrap();
+    let mut older = env.clone_store("bounded-handles-older");
+
+    for gen_idx in 0u8..7 {
+        origin.write(
+            &format!("gen-{gen_idx}.txt"),
+            content(30 + gen_idx, 128 + usize::from(gen_idx) * 32),
+        );
+        env.push(&origin).unwrap();
+    }
+    assert!(env.named(".zpk").len() >= 8);
+
+    let bootstrap_guard = PackHandleLimitGuard::new(2);
+    let fresh = env.clone_store("bounded-handles-fresh");
+    assert_eq!(fresh.contents(), origin.contents());
+    assert!(
+        bootstrap_guard.peak() <= 2 && bootstrap_guard.peak() > 0,
+        "peak handles during bootstrap: {}",
+        bootstrap_guard.peak()
+    );
+    assert!(
+        bootstrap_guard.opens() > 2,
+        "expected pack handle eviction during bootstrap, got {} opens",
+        bootstrap_guard.opens()
+    );
+    drop(bootstrap_guard);
+
+    let pull_guard = PackHandleLimitGuard::new(2);
+    let report = env.pull(&mut older).unwrap();
+    assert_eq!(report.outcome, PullOutcome::Advanced);
+    assert!(report.packs >= 7, "{report:?}");
+    assert_eq!(older.contents(), origin.contents());
+    assert!(
+        pull_guard.peak() <= 2 && pull_guard.peak() > 0,
+        "peak handles during pull: {}",
+        pull_guard.peak()
+    );
+    assert!(
+        pull_guard.opens() > 2,
+        "expected pack handle eviction during pull, got {} opens",
+        pull_guard.opens()
+    );
+}
+
+const NOFILE_CHILD: &str = "ZDRIVE_NOFILE_CHILD";
+
+/// Child half of [`bootstrap_succeeds_with_more_packs_than_rlimit_nofile`].
+/// Without [`NOFILE_CHILD`] it is an empty test.
+#[test]
+fn bootstrap_under_low_nofile_child() {
+    let Ok(spec) = std::env::var(NOFILE_CHILD) else {
+        return;
+    };
+    let fields: Vec<&str> = spec.split('\n').collect();
+    let [base_url, folder, store, state, soft_limit] = fields[..] else {
+        panic!("malformed nofile child spec {spec:?}");
+    };
+    let soft_limit: libc::rlim_t = soft_limit.parse().expect("soft limit");
+    // SAFETY: `limit` is initialized by `getrlimit` before lowering `rlim_cur`.
+    unsafe {
+        let mut limit = std::mem::zeroed::<libc::rlimit>();
+        assert_eq!(
+            libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit),
+            0,
+            "getrlimit: {}",
+            std::io::Error::last_os_error()
+        );
+        limit.rlim_cur = limit.rlim_cur.min(soft_limit);
+        assert_eq!(
+            libc::setrlimit(libc::RLIMIT_NOFILE, &limit),
+            0,
+            "setrlimit: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    let endpoints = Endpoints {
+        auth: format!("{base_url}/auth"),
+        token: format!("{base_url}/token"),
+        device: format!("{base_url}/device/code"),
+    };
+    let tokens = RefreshTokenSource::new(test_client(), REFRESH_TOKEN.to_string(), &endpoints);
+    let drive = GoogleDrive::with_endpoint(base_url, Box::new(tokens), FakeDrive::fast_policy());
+    let remote = Remote {
+        drive: &drive,
+        folder_id: folder,
+        log: &quiet,
+    };
+    let base = Path::new(store);
+    std::fs::create_dir_all(base).expect("create replica store dir");
+    let kdf_remote = remote_kdf(&remote).expect("fetch remote kdf");
+    let kdf: KdfParams = serde_json::from_slice(&kdf_remote.bytes).expect("parse kdf");
+    let key = try_derive_key(PASSPHRASE, &kdf).expect("derive key");
+    let mut state = RemoteState::open(Path::new(state), folder).expect("open state");
+    let report = bootstrap(&remote, base, "replica", &key, &kdf_remote, &mut state)
+        .expect("bootstrap under low RLIMIT_NOFILE");
+    assert_eq!(report.outcome, PullOutcome::Bootstrapped);
+}
+
+#[test]
+fn bootstrap_succeeds_with_more_packs_than_rlimit_nofile() {
+    const PACKS: usize = 80;
+    const SOFT_LIMIT: u64 = 72;
+
+    let env = Env::new();
+    let mut origin = Store::create("nofile-origin", test_kdf(), &[("f000.txt", content(0, 32))]);
+    env.push(&origin).unwrap();
+    for i in 1..PACKS {
+        origin.write(&format!("f{i:03}.txt"), content(i as u8, 32));
+        env.push(&origin).unwrap();
+    }
+    assert!(env.named(".zpk").len() >= PACKS);
+
+    let replica_dir = TestDir::new("nofile-replica");
+    let store_path = replica_dir.path().join("store");
+    let state_path = replica_dir.path().join("state");
+    let module = module_path!()
+        .split_once("::")
+        .map_or(module_path!(), |(_, path)| path);
+    let spec = [
+        env.fake.base_url(),
+        &env.folder,
+        store_path.to_str().expect("utf-8 store path"),
+        state_path.to_str().expect("utf-8 state path"),
+        &SOFT_LIMIT.to_string(),
+    ]
+    .join("\n");
+    let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            &format!("{module}::bootstrap_under_low_nofile_child"),
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(NOFILE_CHILD, spec)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("spawn nofile child");
+    assert!(
+        output.status.success(),
+        "child failed ({}):\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let replica = Store::open(replica_dir, origin.key);
+    assert_eq!(replica.contents(), origin.contents());
 }
