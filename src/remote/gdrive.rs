@@ -626,7 +626,12 @@ impl ureq::middleware::Middleware for DeadlineMiddleware {
 }
 
 fn http_agent_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+    let tls_config = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::Rustls)
+        .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .build();
     ureq::Agent::config_builder()
+        .tls_config(tls_config)
         .http_status_as_error(false)
         // Resumable uploads answer 308 without a Location; never follow it.
         .max_redirects(0)
@@ -3565,5 +3570,24 @@ mod tests {
         assert_eq!(update_events.len(), 2);
         assert!(update_events[0].is_none());
         assert!(update_events[1].is_some());
+    }
+
+    #[test]
+    fn tls_provider_offers_x25519_mlkem768_and_agent_config_builds() {
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        assert!(
+            provider
+                .kx_groups
+                .iter()
+                .any(|group| group.name() == rustls::NamedGroup::X25519MLKEM768),
+            "default aws-lc-rs provider should offer X25519MLKEM768"
+        );
+        assert_eq!(
+            provider.kx_groups.first().map(|group| group.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768),
+            "prefer-post-quantum should place X25519MLKEM768 first"
+        );
+        let _agent = http_agent_config().build().new_agent();
+        let _deadline_agent = http_agent_with_deadline(Arc::new(Mutex::new(None)));
     }
 }
