@@ -528,29 +528,15 @@ pub(crate) fn validate_reachable_v2_files(
     key: &[u8; 32],
     index: &DiskIndex,
 ) -> Result<(), String> {
-    for (&inode, entry) in index
-        .inodes
-        .iter()
-        .filter(|(_, entry)| entry.kind == InodeKind::File)
-    {
-        if entry.disk_filename.is_empty() {
-            continue;
-        }
-        v2::validate_reachable_file(base_path, key, &entry.disk_filename, entry.size)
-            .map_err(|error| {
-                format!(
-                    "encrypted v2 file inode {inode} is not completely materialized and authenticated: {error}"
-                )
-            })?;
-    }
-    Ok(())
+    let mut validated_objects = v2::ValidatedObjectCache::new();
+    validate_reachable_v2_files_with_cache(base_path, key, index, &mut validated_objects)
 }
 
-pub(crate) fn validate_reachable_v2_files_with_pin(
+pub(crate) fn validate_reachable_v2_files_with_cache(
     base_path: &Path,
     key: &[u8; 32],
     index: &DiskIndex,
-    namespace_pin: &v2::V2NamespacePin,
+    validated_objects: &mut v2::ValidatedObjectCache,
 ) -> Result<(), String> {
     for (&inode, entry) in index
         .inodes
@@ -560,12 +546,44 @@ pub(crate) fn validate_reachable_v2_files_with_pin(
         if entry.disk_filename.is_empty() {
             continue;
         }
-        v2::validate_reachable_file_with_pin(
+        v2::validate_reachable_file_with_cache(
+            base_path,
+            key,
+            &entry.disk_filename,
+            entry.size,
+            validated_objects,
+        )
+        .map_err(|error| {
+            format!(
+                "encrypted v2 file inode {inode} is not completely materialized and authenticated: {error}"
+            )
+        })?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_reachable_v2_files_with_pin(
+    base_path: &Path,
+    key: &[u8; 32],
+    index: &DiskIndex,
+    namespace_pin: &v2::V2NamespacePin,
+    validated_objects: &mut v2::ValidatedObjectCache,
+) -> Result<(), String> {
+    for (&inode, entry) in index
+        .inodes
+        .iter()
+        .filter(|(_, entry)| entry.kind == InodeKind::File)
+    {
+        if entry.disk_filename.is_empty() {
+            continue;
+        }
+        v2::validate_reachable_file_with_pin_cached(
             base_path,
             key,
             &entry.disk_filename,
             entry.size,
             namespace_pin,
+            validated_objects,
         )
         .map_err(|error| {
             format!(
@@ -1918,6 +1936,7 @@ impl ZeroTrustFs {
             || (!index_exists && !root_exists && empty_format == StoreFormat::V2);
         let mut exchange_probed = false;
         let mut recovery_namespace_pin = None;
+        let mut validated_objects = v2::ValidatedObjectCache::new();
         if will_use_v2 && (write_recovery_exists || root_exists) {
             let namespace_pin = v2::V2NamespacePin::capture(&base_path).unwrap_or_else(|error| {
                 eprintln!(
@@ -1931,6 +1950,7 @@ impl ZeroTrustFs {
                     &key,
                     &kdf_fingerprint,
                     &namespace_pin,
+                    &mut validated_objects,
                 )
                 .unwrap_or_else(|error| {
                     eprintln!(
@@ -1953,11 +1973,17 @@ impl ZeroTrustFs {
         }
 
         if let Some(namespace_pin) = recovery_namespace_pin.as_ref() {
-            v2::recover_with_namespace_pin(&base_path, &key, &kdf_fingerprint, namespace_pin)
-                .unwrap_or_else(|e| {
-                    eprintln!("zerotrust-drive: error: v2 normal-write recovery failed: {e}");
-                    std::process::exit(1);
-                });
+            v2::recover_with_namespace_pin(
+                &base_path,
+                &key,
+                &kdf_fingerprint,
+                namespace_pin,
+                &mut validated_objects,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("zerotrust-drive: error: v2 normal-write recovery failed: {e}");
+                std::process::exit(1);
+            });
         } else {
             v2::recover(&base_path, &key, &kdf_fingerprint).unwrap_or_else(|e| {
                 eprintln!("zerotrust-drive: error: v2 normal-write recovery failed: {e}");
@@ -2144,6 +2170,7 @@ impl ZeroTrustFs {
                 v2_namespace_pin
                     .as_ref()
                     .expect("v2 format must retain a namespace pin"),
+                &mut validated_objects,
             )
             .unwrap_or_else(|error| {
                 eprintln!("zerotrust-drive: error: {error}");
@@ -9737,5 +9764,59 @@ mod tests {
                 b"source-data"
             );
         }
+    }
+
+    #[test]
+    fn v2_mount_reuses_recovery_validated_object_cache() {
+        let dir = crate::remote::TestDir::new("v2-mount-memoize");
+        {
+            let mut ztfs = ZeroTrustFs::new_v2("pw", dir.path().to_path_buf());
+            ztfs.stop_debounce_thread_for_test();
+
+            // Create an unchanged 3-chunk file (`big.bin`) and a 1-chunk file
+            // (`small.txt`) updated across 6 flushed generations.
+            let big = add_v2_file(&ztfs, "big.bin");
+            let small = add_v2_file(&ztfs, "small.txt");
+            ztfs.open_inode(big).unwrap();
+            for (chunk_idx, marker) in [(0u64, b'A'), (1, b'B'), (2, b'C')] {
+                ztfs.write_inode_content(big, chunk_idx * v2::CHUNK_SIZE as u64, &[marker; 64])
+                    .unwrap();
+            }
+            ztfs.open_inode(small).unwrap();
+            ztfs.write_inode_content(small, 0, b"gen-1").unwrap();
+            ztfs.flush_state().unwrap();
+            ztfs.release_inode(big).unwrap();
+
+            for gen_num in 2..=6u8 {
+                let payload = format!("gen-{gen_num}");
+                ztfs.write_inode_content(small, 0, payload.as_bytes())
+                    .unwrap();
+                ztfs.flush_state().unwrap();
+            }
+            ztfs.release_inode(small).unwrap();
+        }
+
+        // Mounting the 6-generation store runs recovery audit AND startup
+        // snapshot validation. Every unique chunk, tree node, and file root
+        // should be read and decrypted once:
+        // - Data: 3 (big.bin) + 6 (small.txt x 6) = 9
+        // - Tree: 1 (big.bin) + 6 (small.txt x 6) = 7
+        // - FileRoot: 1 (big.bin) + 6 (small.txt x 6) = 7
+        let counter = v2::ObjectReadCounterGuard::start();
+        let mut reopened = ZeroTrustFs::new_v2("pw", dir.path().to_path_buf());
+        reopened.stop_debounce_thread_for_test();
+        let counts = counter.snapshot();
+        assert_eq!(counts.data, 9);
+        assert_eq!(counts.tree, 7);
+        assert_eq!(counts.file_root, 7);
+
+        let small = {
+            let state = reopened.inner.state.read().unwrap();
+            ZeroTrustFs::find_child(&state, 1, "small.txt").unwrap()
+        };
+        assert_eq!(
+            reopened.read_v2_inode_range(small, 0, 16).unwrap(),
+            b"gen-6"
+        );
     }
 }

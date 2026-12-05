@@ -1323,8 +1323,15 @@ pub(crate) fn migrate_v1_to_v2(passphrase: &str, base_path: &Path) -> Result<(),
         v2::V2NamespacePin::capture(base_path)
             .map_err(|error| format!("pin new immutable v2 migration namespace: {error}"))?
     };
-    v2::recover_with_namespace_pin(base_path, &key, &kdf_fingerprint, &namespace_pin)
-        .map_err(|error| format!("recover interrupted v2 root commit: {error}"))?;
+    let mut validated_objects = v2::ValidatedObjectCache::new();
+    v2::recover_with_namespace_pin(
+        base_path,
+        &key,
+        &kdf_fingerprint,
+        &namespace_pin,
+        &mut validated_objects,
+    )
+    .map_err(|error| format!("recover interrupted v2 root commit: {error}"))?;
     let (plan, plan_ciphertext) = match read_plan(base_path, &key)? {
         Some((plan, ciphertext)) => {
             validate_plan(&plan, &index)?;

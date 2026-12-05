@@ -1026,7 +1026,8 @@ pub(crate) fn execute(
         ))
     })?;
     let pin = V2NamespacePin::capture(base)?;
-    v2::recover_with_namespace_pin(base, &key, &fingerprint, &pin)?;
+    let mut validated_objects = v2::ValidatedObjectCache::new();
+    v2::recover_with_namespace_pin(base, &key, &fingerprint, &pin, &mut validated_objects)?;
     let local = LocalStore {
         base,
         key: &key,

@@ -503,7 +503,9 @@ pub(crate) fn finish_bootstrap(
         write_new_file(&root_path, root_bytes, "publish replicated v2 root")?;
     }
     let (index, state) = load_with_pin(staging, key, pin)?;
-    validate_reachable_v2_files_with_pin(staging, key, &index, pin).map_err(io_invalid)?;
+    let mut validated_objects = ValidatedObjectCache::new();
+    validate_reachable_v2_files_with_pin(staging, key, &index, pin, &mut validated_objects)
+        .map_err(io_invalid)?;
     Ok(state)
 }
 

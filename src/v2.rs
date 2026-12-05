@@ -7,7 +7,7 @@
 //! are immutable objects too. `_root.age` is the only mutable visibility
 //! pointer and is atomically switched after every referenced object is durable.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -32,7 +32,8 @@ use crate::crypto::{
 use crate::fault::{self, DurabilityEvent};
 use crate::fs::{
     DiskIndex, backing_entry_exists, ensure_no_index_siblings, read_bounded_backing_file,
-    validate_disk_index_v2, validate_reachable_v2_files, validate_reachable_v2_files_with_pin,
+    validate_disk_index_v2, validate_reachable_v2_files_with_cache,
+    validate_reachable_v2_files_with_pin,
 };
 use crate::storage::{AccessIntent, RelativeStorePath, StoreRoot};
 
@@ -135,6 +136,7 @@ const MAX_METADATA_OBJECT: u64 = 64 * 1024;
 pub(crate) const MAX_ROOT_CIPHERTEXT: u64 = MAX_METADATA_OBJECT + V1_CIPHERTEXT_OVERHEAD;
 const MAX_MANIFEST_CIPHERTEXT: u64 = 256 * 1024;
 const MAX_EVIDENCE_ENTRIES: usize = 250_000;
+const MAX_VALIDATED_OBJECT_CACHE_ENTRIES: usize = 131_072;
 
 fn max_evidence_entries() -> usize {
     #[cfg(test)]
@@ -1025,6 +1027,176 @@ pub(crate) fn arm_namespace_test_hook(
     namespace_test_hook::Guard::arm(context, action)
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ObjectReadCounts {
+    pub(crate) data: usize,
+    pub(crate) tree: usize,
+    pub(crate) file_root: usize,
+    pub(crate) index: usize,
+    pub(crate) generation: usize,
+}
+
+#[cfg(test)]
+mod object_read_counter {
+    use super::{ObjectKind, ObjectReadCounts};
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNTS: Cell<ObjectReadCounts> = const {
+            Cell::new(ObjectReadCounts {
+                data: 0,
+                tree: 0,
+                file_root: 0,
+                index: 0,
+                generation: 0,
+            })
+        };
+    }
+
+    pub(crate) struct Guard {
+        previous: ObjectReadCounts,
+    }
+
+    impl Guard {
+        pub(crate) fn start() -> Self {
+            let previous = COUNTS.with(|cell| cell.replace(ObjectReadCounts::default()));
+            Self { previous }
+        }
+
+        pub(crate) fn snapshot(&self) -> ObjectReadCounts {
+            COUNTS.with(Cell::get)
+        }
+
+        pub(crate) fn reset(&self) {
+            COUNTS.with(|cell| cell.set(ObjectReadCounts::default()));
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            COUNTS.with(|cell| cell.set(self.previous));
+        }
+    }
+
+    pub(super) fn record(kind: ObjectKind) {
+        COUNTS.with(|cell| {
+            let mut counts = cell.get();
+            match kind {
+                ObjectKind::Data => counts.data += 1,
+                ObjectKind::Tree => counts.tree += 1,
+                ObjectKind::FileRoot => counts.file_root += 1,
+                ObjectKind::Index => counts.index += 1,
+                ObjectKind::Generation => counts.generation += 1,
+            }
+            cell.set(counts);
+        });
+    }
+}
+
+#[cfg(test)]
+pub(crate) use object_read_counter::Guard as ObjectReadCounterGuard;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ValidatedTreeSummary {
+    max_rel_chunk: u64,
+    rightmost_chunk_len: u32,
+}
+
+/// Per-pass memoization cache of immutable v2 objects already authenticated
+/// during one audit, recovery, or mount validation pass.
+///
+/// Entries are keyed by immutable `ObjectRef` (plus file size for file roots
+/// and height for tree nodes) so objects shared across retained generations or
+/// revisited during mount validation are not re-read and re-decrypted. Total
+/// entries stay strictly bounded by `max_entries`; past that bound validation
+/// falls back to reading and authenticating objects from disk.
+pub(crate) struct ValidatedObjectCache {
+    file_roots: HashSet<(ObjectRef, u64)>,
+    trees: HashMap<(ObjectRef, u8), ValidatedTreeSummary>,
+    data_chunks: HashMap<ObjectRef, u32>,
+    max_entries: usize,
+}
+
+impl Default for ValidatedObjectCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ValidatedObjectCache {
+    pub(crate) fn new() -> Self {
+        Self::with_max_entries(MAX_VALIDATED_OBJECT_CACHE_ENTRIES)
+    }
+
+    pub(crate) fn with_max_entries(max_entries: usize) -> Self {
+        Self {
+            file_roots: HashSet::new(),
+            trees: HashMap::new(),
+            data_chunks: HashMap::new(),
+            max_entries,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.file_roots.len() + self.trees.len() + self.data_chunks.len()
+    }
+
+    fn has_capacity(&self) -> bool {
+        self.len() < self.max_entries
+    }
+
+    fn contains_file_root(&self, reference: ObjectRef, size: u64) -> bool {
+        self.file_roots.contains(&(reference, size))
+    }
+
+    fn insert_file_root(&mut self, reference: ObjectRef, size: u64) {
+        if self.file_roots.contains(&(reference, size)) || self.max_entries == 0 {
+            return;
+        }
+        if !self.has_capacity() {
+            // Keep file-root memoization available even when a very large
+            // store's chunks saturate the overall entry budget.
+            if self.file_roots.len() < self.max_entries / 4
+                && let Some(&evict) = self.data_chunks.keys().next()
+            {
+                self.data_chunks.remove(&evict);
+            } else {
+                return;
+            }
+        }
+        if self.file_roots.try_reserve(1).is_ok() {
+            self.file_roots.insert((reference, size));
+        }
+    }
+
+    fn get_tree(&self, reference: ObjectRef, height: u8) -> Option<ValidatedTreeSummary> {
+        self.trees.get(&(reference, height)).copied()
+    }
+
+    fn insert_tree(&mut self, reference: ObjectRef, height: u8, summary: ValidatedTreeSummary) {
+        if self.trees.contains_key(&(reference, height)) || !self.has_capacity() {
+            return;
+        }
+        if self.trees.try_reserve(1).is_ok() {
+            self.trees.insert((reference, height), summary);
+        }
+    }
+
+    fn get_data_chunk_len(&self, reference: ObjectRef) -> Option<u32> {
+        self.data_chunks.get(&reference).copied()
+    }
+
+    fn insert_data_chunk_len(&mut self, reference: ObjectRef, len: u32) {
+        if self.data_chunks.contains_key(&reference) || !self.has_capacity() {
+            return;
+        }
+        if self.data_chunks.try_reserve(1).is_ok() {
+            self.data_chunks.insert(reference, len);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Hash)]
 pub(crate) struct ObjectRef {
     id: [u8; 16],
@@ -1414,6 +1586,8 @@ fn read_object_with_pin(
     reference: &ObjectRef,
     namespace_pin: Option<&V2NamespacePin>,
 ) -> std::io::Result<Vec<u8>> {
+    #[cfg(test)]
+    object_read_counter::record(kind);
     let max_ciphertext = kind
         .max_plaintext_len()
         .checked_add(V1_CIPHERTEXT_OVERHEAD)
@@ -2315,6 +2489,7 @@ fn audit_manifest_evidence(
     base_path: &Path,
     key: &[u8; 32],
     namespace_pin: Option<&V2NamespacePin>,
+    validated_objects: &mut ValidatedObjectCache,
 ) -> std::io::Result<()> {
     let evidence = namespace_pin.map_or_else(
         || selected_object_directory(base_path).map(|path| path.join(EVIDENCE_DIRECTORY)),
@@ -2330,6 +2505,7 @@ fn audit_manifest_evidence(
                 raw_name,
                 Some(pin),
                 &mut validated_generations,
+                validated_objects,
             )
         })
     } else {
@@ -2347,6 +2523,7 @@ fn audit_manifest_evidence(
                 &raw_name,
                 None,
                 &mut validated_generations,
+                validated_objects,
             )?;
         }
         Ok(())
@@ -2360,6 +2537,7 @@ fn audit_manifest_evidence_entry(
     raw_name: &OsStr,
     namespace_pin: Option<&V2NamespacePin>,
     validated_generations: &mut HashSet<ObjectRef>,
+    validated_objects: &mut ValidatedObjectCache,
 ) -> std::io::Result<()> {
     let Some(name) = raw_name.to_str().map(str::to_string) else {
         return Err(io_invalid(
@@ -2420,6 +2598,7 @@ fn audit_manifest_evidence_entry(
                 &manifest,
                 namespace_pin,
                 validated_generations,
+                validated_objects,
             )
             .map_err(|error| {
                 io_invalid(format!(
@@ -2482,6 +2661,7 @@ fn audit_manifest_evidence_entry(
             &old_state,
             namespace_pin,
             validated_generations,
+            validated_objects,
         )
         .map_err(|error| {
             io_invalid(format!(
@@ -2496,6 +2676,7 @@ fn audit_manifest_evidence_entry(
         &manifest,
         namespace_pin,
         validated_generations,
+        validated_objects,
     )
     .map_err(|error| {
         io_invalid(format!(
@@ -3301,9 +3482,10 @@ pub(crate) fn authenticate_recovery_intent_before_probe(
     key: &[u8; 32],
     kdf_fingerprint: &RecoveryFingerprint,
     namespace_pin: &V2NamespacePin,
+    validated_objects: &mut ValidatedObjectCache,
 ) -> std::io::Result<()> {
     namespace_pin.verify(base_path)?;
-    audit_manifest_evidence(base_path, key, Some(namespace_pin))?;
+    audit_manifest_evidence(base_path, key, Some(namespace_pin), validated_objects)?;
     let Some((manifest, _)) = read_manifest(base_path, key)? else {
         return Err(io_invalid(
             "v2 recovery intent disappeared before atomic-exchange preflight",
@@ -3426,6 +3608,7 @@ fn validate_manifest_new_lineage(
     manifest: &WriteManifest,
     namespace_pin: Option<&V2NamespacePin>,
     validated_generations: &mut HashSet<ObjectRef>,
+    validated_objects: &mut ValidatedObjectCache,
 ) -> std::io::Result<()> {
     let (generation, index) =
         load_generation_with_pin(base_path, key, manifest.new_generation, namespace_pin)?;
@@ -3452,9 +3635,11 @@ fn validate_manifest_new_lineage(
         expected_origin,
         namespace_pin,
         validated_generations,
+        validated_objects,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_completed_manifest_old_lineage(
     base_path: &Path,
     key: &[u8; 32],
@@ -3463,6 +3648,7 @@ fn validate_completed_manifest_old_lineage(
     old_state: &CommitState,
     namespace_pin: Option<&V2NamespacePin>,
     validated_generations: &mut HashSet<ObjectRef>,
+    validated_objects: &mut ValidatedObjectCache,
 ) -> std::io::Result<()> {
     let expected_previous = manifest
         .previous_generation
@@ -3491,6 +3677,7 @@ fn validate_completed_manifest_old_lineage(
         expected_origin,
         namespace_pin,
         validated_generations,
+        validated_objects,
     )
 }
 
@@ -3506,11 +3693,16 @@ fn validate_complete_generation_lineage(
     expected_origin: ObjectRef,
     namespace_pin: Option<&V2NamespacePin>,
     validated_generations: &mut HashSet<ObjectRef>,
+    validated_objects: &mut ValidatedObjectCache,
 ) -> std::io::Result<()> {
-    let validate_files = |index: &DiskIndex| {
+    let validate_files = |index: &DiskIndex, validated_objects: &mut ValidatedObjectCache| {
         match namespace_pin {
-            Some(pin) => validate_reachable_v2_files_with_pin(base_path, key, index, pin),
-            None => validate_reachable_v2_files(base_path, key, index),
+            Some(pin) => {
+                validate_reachable_v2_files_with_pin(base_path, key, index, pin, validated_objects)
+            }
+            None => {
+                validate_reachable_v2_files_with_cache(base_path, key, index, validated_objects)
+            }
         }
         .map_err(io_invalid)
     };
@@ -3537,7 +3729,7 @@ fn validate_complete_generation_lineage(
     if !remember(current_reference, validated_generations)? {
         return Ok(());
     }
-    validate_files(first_index)?;
+    validate_files(first_index, validated_objects)?;
     loop {
         if current_number == 1 {
             if current_reference != expected_origin || current_previous.is_some() {
@@ -3564,13 +3756,14 @@ fn validate_complete_generation_lineage(
         if !remember(parent_reference, validated_generations)? {
             return Ok(());
         }
-        validate_files(&parent_index)?;
+        validate_files(&parent_index, validated_objects)?;
         current_reference = parent_reference;
         current_number = parent.number;
         current_previous = parent.previous;
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_pending_manifest_lineages(
     base_path: &Path,
     key: &[u8; 32],
@@ -3579,6 +3772,7 @@ fn validate_pending_manifest_lineages(
     root_ready: &Path,
     root_evidence_stem: &str,
     namespace_pin: &V2NamespacePin,
+    validated_objects: &mut ValidatedObjectCache,
 ) -> std::io::Result<()> {
     if current != &manifest.old_root && current.as_ref() != Some(&manifest.new_root) {
         return Err(io_invalid(
@@ -3636,6 +3830,7 @@ fn validate_pending_manifest_lineages(
             &old_state,
             Some(namespace_pin),
             &mut validated_generations,
+            validated_objects,
         )
         .map_err(|error| {
             io_invalid(format!(
@@ -3649,6 +3844,7 @@ fn validate_pending_manifest_lineages(
         manifest,
         Some(namespace_pin),
         &mut validated_generations,
+        validated_objects,
     )
     .map_err(|error| {
         io_invalid(format!(
@@ -4316,7 +4512,14 @@ pub(crate) fn recover(
     key: &[u8; 32],
     kdf_fingerprint: &RecoveryFingerprint,
 ) -> std::io::Result<bool> {
-    recover_with_optional_pin(base_path, key, kdf_fingerprint, None)
+    let mut validated_objects = ValidatedObjectCache::new();
+    recover_with_optional_pin(
+        base_path,
+        key,
+        kdf_fingerprint,
+        None,
+        &mut validated_objects,
+    )
 }
 
 pub(crate) fn recover_with_namespace_pin(
@@ -4324,8 +4527,15 @@ pub(crate) fn recover_with_namespace_pin(
     key: &[u8; 32],
     kdf_fingerprint: &RecoveryFingerprint,
     namespace_pin: &V2NamespacePin,
+    validated_objects: &mut ValidatedObjectCache,
 ) -> std::io::Result<bool> {
-    recover_with_optional_pin(base_path, key, kdf_fingerprint, Some(namespace_pin))
+    recover_with_optional_pin(
+        base_path,
+        key,
+        kdf_fingerprint,
+        Some(namespace_pin),
+        validated_objects,
+    )
 }
 
 fn recover_with_optional_pin(
@@ -4333,6 +4543,7 @@ fn recover_with_optional_pin(
     key: &[u8; 32],
     kdf_fingerprint: &RecoveryFingerprint,
     namespace_pin: Option<&V2NamespacePin>,
+    validated_objects: &mut ValidatedObjectCache,
 ) -> std::io::Result<bool> {
     let audit_owned_pin = if namespace_pin.is_none()
         && backing_entry_exists(&selected_object_directory(base_path)?)?
@@ -4342,7 +4553,7 @@ fn recover_with_optional_pin(
         None
     };
     let namespace_pin = namespace_pin.or(audit_owned_pin.as_ref());
-    audit_manifest_evidence(base_path, key, namespace_pin)?;
+    audit_manifest_evidence(base_path, key, namespace_pin, validated_objects)?;
     let Some((manifest, manifest_ciphertext)) = read_manifest(base_path, key)? else {
         return Ok(false);
     };
@@ -4375,6 +4586,7 @@ fn recover_with_optional_pin(
         &root_ready,
         &root_evidence_stem,
         namespace_pin,
+        validated_objects,
     )?;
     fault::checkpoint(
         DurabilityEvent::Recovery,
@@ -4425,13 +4637,10 @@ fn recover_with_optional_pin(
             ));
         }
         validate_disk_index_v2(&ready_index).map_err(io_invalid)?;
-        validate_reachable_v2_files_with_pin(base_path, key, &ready_index, namespace_pin).map_err(
-            |error| {
-                io_invalid(format!(
-                    "staged v2 recovery generation is not completely materialized: {error}"
-                ))
-            },
-        )?;
+        // `validate_pending_manifest_lineages` already authenticated the
+        // complete reachable object graph for `manifest.new_generation` under
+        // this same `namespace_pin`, and `state.generation == manifest.new_generation`
+        // above binds `ready_index` to that exact immutable generation.
         namespace_pin.verify_at(base_path, "after staged recovery generation validation")?;
         fault::checkpoint(DurabilityEvent::Recovery, "validate old v2 generation")?;
         namespace_pin.verify_at(base_path, "before v2 recovery root publication")?;
@@ -4485,13 +4694,20 @@ fn recover_with_optional_pin(
     fault::checkpoint(DurabilityEvent::Recovery, "validate new v2 generation")?;
     let (index, state) = load_with_pin(base_path, key, namespace_pin)?;
     validate_disk_index_v2(&index).map_err(io_invalid)?;
-    validate_reachable_v2_files_with_pin(base_path, key, &index, namespace_pin).map_err(
-        |error| {
+    if state.root_fingerprint != manifest.new_root || state.generation != manifest.new_generation {
+        validate_reachable_v2_files_with_pin(
+            base_path,
+            key,
+            &index,
+            namespace_pin,
+            validated_objects,
+        )
+        .map_err(|error| {
             io_invalid(format!(
                 "canonical v2 recovery generation is not completely materialized: {error}"
             ))
-        },
-    )?;
+        })?;
+    }
     if state.generation != manifest.new_generation
         || state.number != manifest.generation_number
         || state.lineage_id != manifest.lineage_id
@@ -4575,7 +4791,24 @@ pub(crate) fn validate_reachable_file(
     encoded_root: &str,
     size: u64,
 ) -> std::io::Result<()> {
-    validate_reachable_file_internal(base_path, key, encoded_root, size, None)
+    validate_reachable_file_internal(base_path, key, encoded_root, size, None, None)
+}
+
+pub(crate) fn validate_reachable_file_with_cache(
+    base_path: &Path,
+    key: &[u8; 32],
+    encoded_root: &str,
+    size: u64,
+    validated_objects: &mut ValidatedObjectCache,
+) -> std::io::Result<()> {
+    validate_reachable_file_internal(
+        base_path,
+        key,
+        encoded_root,
+        size,
+        None,
+        Some(validated_objects),
+    )
 }
 
 pub(crate) fn validate_reachable_file_with_pin(
@@ -4585,7 +4818,32 @@ pub(crate) fn validate_reachable_file_with_pin(
     size: u64,
     namespace_pin: &V2NamespacePin,
 ) -> std::io::Result<()> {
-    validate_reachable_file_internal(base_path, key, encoded_root, size, Some(namespace_pin))
+    validate_reachable_file_internal(
+        base_path,
+        key,
+        encoded_root,
+        size,
+        Some(namespace_pin),
+        None,
+    )
+}
+
+pub(crate) fn validate_reachable_file_with_pin_cached(
+    base_path: &Path,
+    key: &[u8; 32],
+    encoded_root: &str,
+    size: u64,
+    namespace_pin: &V2NamespacePin,
+    validated_objects: &mut ValidatedObjectCache,
+) -> std::io::Result<()> {
+    validate_reachable_file_internal(
+        base_path,
+        key,
+        encoded_root,
+        size,
+        Some(namespace_pin),
+        Some(validated_objects),
+    )
 }
 
 fn validate_reachable_file_internal(
@@ -4594,15 +4852,25 @@ fn validate_reachable_file_internal(
     encoded_root: &str,
     size: u64,
     namespace_pin: Option<&V2NamespacePin>,
+    mut validated_objects: Option<&mut ValidatedObjectCache>,
 ) -> std::io::Result<()> {
+    let decoded_ref = if encoded_root.is_empty() {
+        None
+    } else {
+        let reference = decode_file_root(encoded_root)
+            .ok_or_else(|| io_invalid("v2 file has an invalid authenticated root reference"))?;
+        if validated_objects
+            .as_deref()
+            .is_some_and(|cache| cache.contains_file_root(reference, size))
+        {
+            return Ok(());
+        }
+        Some(reference)
+    };
     let root = load_file_root_with_pin(base_path, key, encoded_root, size, namespace_pin)?;
     if size == 0 && root.tree.is_some() {
         return Err(io_invalid("empty v2 file retains a data tree"));
     }
-    let Some(last_chunk) = size.checked_sub(1).map(|last| last / CHUNK_SIZE as u64) else {
-        return Ok(());
-    };
-    let tail_len = ((size - 1) % CHUNK_SIZE as u64 + 1) as usize;
     #[allow(clippy::too_many_arguments)]
     fn visit(
         base_path: &Path,
@@ -4613,34 +4881,75 @@ fn validate_reachable_file_internal(
         last_chunk: u64,
         tail_len: usize,
         namespace_pin: Option<&V2NamespacePin>,
-    ) -> std::io::Result<()> {
+        mut validated_objects: Option<&mut ValidatedObjectCache>,
+    ) -> std::io::Result<ValidatedTreeSummary> {
+        if let Some(summary) = validated_objects
+            .as_deref()
+            .and_then(|cache| cache.get_tree(reference, height))
+        {
+            let max_chunk = prefix | summary.max_rel_chunk;
+            if max_chunk > last_chunk {
+                return Err(io_invalid("v2 file tree references data beyond EOF"));
+            }
+            if max_chunk == last_chunk && summary.rightmost_chunk_len as usize > tail_len {
+                return Err(io_invalid(
+                    "v2 file tree references a noncanonical or oversized data chunk",
+                ));
+            }
+            return Ok(summary);
+        }
         let node = read_tree_with_pin(base_path, key, &reference, height, namespace_pin)?;
+        let mut summary: Option<ValidatedTreeSummary> = None;
         for slot in node.slots {
-            let chunk_prefix = prefix | (u64::from(slot.slot) << (u32::from(height) * 8));
+            let rel_prefix = u64::from(slot.slot) << (u32::from(height) * 8);
+            let chunk_prefix = prefix | rel_prefix;
             if chunk_prefix > last_chunk {
                 return Err(io_invalid("v2 file tree references data beyond EOF"));
             }
-            if height == 0 {
-                let chunk = read_object_with_pin(
-                    base_path,
-                    key,
-                    ObjectKind::Data,
-                    &slot.child,
-                    namespace_pin,
-                )?;
+            let slot_summary = if height == 0 {
                 let maximum = if chunk_prefix == last_chunk {
                     tail_len
                 } else {
                     CHUNK_SIZE
                 };
-                if chunk.is_empty() || chunk.len() > maximum || chunk.iter().all(|byte| *byte == 0)
+                let chunk_len = if let Some(len) = validated_objects
+                    .as_deref()
+                    .and_then(|cache| cache.get_data_chunk_len(slot.child))
                 {
-                    return Err(io_invalid(
-                        "v2 file tree references a noncanonical or oversized data chunk",
-                    ));
+                    if len as usize > maximum {
+                        return Err(io_invalid(
+                            "v2 file tree references a noncanonical or oversized data chunk",
+                        ));
+                    }
+                    len
+                } else {
+                    let chunk = read_object_with_pin(
+                        base_path,
+                        key,
+                        ObjectKind::Data,
+                        &slot.child,
+                        namespace_pin,
+                    )?;
+                    if chunk.is_empty()
+                        || chunk.len() > maximum
+                        || chunk.iter().all(|byte| *byte == 0)
+                    {
+                        return Err(io_invalid(
+                            "v2 file tree references a noncanonical or oversized data chunk",
+                        ));
+                    }
+                    let len = chunk.len() as u32;
+                    if let Some(cache) = validated_objects.as_deref_mut() {
+                        cache.insert_data_chunk_len(slot.child, len);
+                    }
+                    len
+                };
+                ValidatedTreeSummary {
+                    max_rel_chunk: rel_prefix,
+                    rightmost_chunk_len: chunk_len,
                 }
             } else {
-                visit(
+                let child_summary = visit(
                     base_path,
                     key,
                     slot.child,
@@ -4649,22 +4958,39 @@ fn validate_reachable_file_internal(
                     last_chunk,
                     tail_len,
                     namespace_pin,
+                    validated_objects.as_deref_mut(),
                 )?;
-            }
+                ValidatedTreeSummary {
+                    max_rel_chunk: rel_prefix | child_summary.max_rel_chunk,
+                    rightmost_chunk_len: child_summary.rightmost_chunk_len,
+                }
+            };
+            summary = Some(slot_summary);
         }
-        Ok(())
+        let summary = summary.ok_or_else(|| io_invalid("v2 tree node has an invalid fanout"))?;
+        if let Some(cache) = validated_objects {
+            cache.insert_tree(reference, height, summary);
+        }
+        Ok(summary)
     }
-    if let Some(tree) = root.tree {
-        visit(
-            base_path,
-            key,
-            tree,
-            root.height,
-            0,
-            last_chunk,
-            tail_len,
-            namespace_pin,
-        )?;
+    if let Some(last_chunk) = size.checked_sub(1).map(|last| last / CHUNK_SIZE as u64) {
+        let tail_len = ((size - 1) % CHUNK_SIZE as u64 + 1) as usize;
+        if let Some(tree) = root.tree {
+            visit(
+                base_path,
+                key,
+                tree,
+                root.height,
+                0,
+                last_chunk,
+                tail_len,
+                namespace_pin,
+                validated_objects.as_deref_mut(),
+            )?;
+        }
+    }
+    if let (Some(reference), Some(cache)) = (decoded_ref, validated_objects) {
+        cache.insert_file_root(reference, size);
     }
     Ok(())
 }
@@ -5394,7 +5720,13 @@ mod tests {
             namespace_test_hook::Guard::arm("before pinned v2 evidence inventory", move || {
                 replace_evidence_directory(&action_directory);
             });
-        let error = audit_manifest_evidence(&directory, &test_key(), Some(&pin)).unwrap_err();
+        let error = audit_manifest_evidence(
+            &directory,
+            &test_key(),
+            Some(&pin),
+            &mut ValidatedObjectCache::new(),
+        )
+        .unwrap_err();
         drop(hook);
         assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(
@@ -5719,8 +6051,14 @@ mod tests {
             namespace_test_hook::Guard::arm("before v2 recovery root publication", move || {
                 replace_selected_namespace(&action_directory);
             });
-        let error =
-            recover_with_namespace_pin(&directory, &key, &kdf_fingerprint(), &pin).unwrap_err();
+        let error = recover_with_namespace_pin(
+            &directory,
+            &key,
+            &kdf_fingerprint(),
+            &pin,
+            &mut ValidatedObjectCache::new(),
+        )
+        .unwrap_err();
         drop(hook);
         assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(directory.join(ROOT_FILE)).unwrap(), old_root);
@@ -6795,8 +7133,23 @@ mod tests {
         let pin = V2NamespacePin::capture(&directory).unwrap();
         {
             let _cap = evidence_entry_limit_override::Guard::set(count_at_cap);
-            audit_manifest_evidence(&directory, &key, Some(&pin)).unwrap();
-            assert!(!recover_with_namespace_pin(&directory, &key, &kdf, &pin).unwrap());
+            audit_manifest_evidence(
+                &directory,
+                &key,
+                Some(&pin),
+                &mut ValidatedObjectCache::new(),
+            )
+            .unwrap();
+            assert!(
+                !recover_with_namespace_pin(
+                    &directory,
+                    &key,
+                    &kdf,
+                    &pin,
+                    &mut ValidatedObjectCache::new(),
+                )
+                .unwrap()
+            );
         }
 
         let _state3 =
@@ -6806,15 +7159,516 @@ mod tests {
 
         {
             let _cap = evidence_entry_limit_override::Guard::set(count_at_cap);
-            let audit_err = audit_manifest_evidence(&directory, &key, Some(&pin)).unwrap_err();
+            let audit_err = audit_manifest_evidence(
+                &directory,
+                &key,
+                Some(&pin),
+                &mut ValidatedObjectCache::new(),
+            )
+            .unwrap_err();
             assert_eq!(audit_err.raw_os_error(), Some(libc::EFBIG));
-            let recover_err = recover_with_namespace_pin(&directory, &key, &kdf, &pin).unwrap_err();
+            let recover_err = recover_with_namespace_pin(
+                &directory,
+                &key,
+                &kdf,
+                &pin,
+                &mut ValidatedObjectCache::new(),
+            )
+            .unwrap_err();
             assert_eq!(recover_err.raw_os_error(), Some(libc::EFBIG));
         }
 
         // Restoring the default cap permits audit and recovery again.
-        audit_manifest_evidence(&directory, &key, Some(&pin)).unwrap();
-        assert!(!recover_with_namespace_pin(&directory, &key, &kdf, &pin).unwrap());
+        audit_manifest_evidence(
+            &directory,
+            &key,
+            Some(&pin),
+            &mut ValidatedObjectCache::new(),
+        )
+        .unwrap();
+        assert!(
+            !recover_with_namespace_pin(
+                &directory,
+                &key,
+                &kdf,
+                &pin,
+                &mut ValidatedObjectCache::new(),
+            )
+            .unwrap()
+        );
+
+        drop(pin);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn index_with_v2_files(files: &[(&str, &str, u64)]) -> DiskIndex {
+        let root = InodeEntry {
+            name: String::new(),
+            kind: InodeKind::Directory,
+            disk_filename: String::new(),
+            size: 0,
+            perm: 0o755,
+            uid: 501,
+            gid: 20,
+            atime_secs: 1,
+            mtime_secs: 1,
+            ctime_secs: 1,
+            nlink: 2,
+            parent: 1,
+        };
+        let mut inodes = HashMap::from([(1u64, root)]);
+        let mut children = Vec::with_capacity(files.len());
+        for (idx, (name, disk_filename, size)) in files.iter().enumerate() {
+            let inode = (idx as u64) + 2;
+            inodes.insert(
+                inode,
+                InodeEntry {
+                    name: (*name).to_string(),
+                    kind: InodeKind::File,
+                    disk_filename: (*disk_filename).to_string(),
+                    size: *size,
+                    perm: 0o600,
+                    uid: 501,
+                    gid: 20,
+                    atime_secs: 1,
+                    mtime_secs: 1,
+                    ctime_secs: 1,
+                    nlink: 1,
+                    parent: 1,
+                },
+            );
+            children.push(DirChild {
+                name: (*name).to_string(),
+                inode,
+            });
+        }
+        DiskIndex {
+            next_inode: (files.len() as u64) + 2,
+            next_file_id: 1,
+            inodes,
+            children: HashMap::from([(1u64, children)]),
+        }
+    }
+
+    #[test]
+    fn mount_audit_and_recovery_memoize_authenticated_objects_across_generations() {
+        let directory = test_directory("audit-recovery-memoize");
+        fs::create_dir_all(&directory).unwrap();
+        ensure_layout(&directory).unwrap();
+        let key = test_key();
+        let kdf = kdf_fingerprint();
+
+        // Build a multi-chunk, height-1 file `big.bin` with 4 chunks across
+        // two height-0 subtrees (chunks 0, 1, 2 in subtree 0; chunk 256 in
+        // subtree 1 -> 4 data chunks, 3 tree nodes, 1 file root).
+        let mut big_root = String::new();
+        let mut big_size = 0u64;
+        for (chunk_idx, marker) in [(0u64, b'A'), (1, b'B'), (2, b'C'), (256, b'D')] {
+            let payload = vec![marker; 64];
+            (big_root, big_size) = write_file_range(
+                &directory,
+                &key,
+                &big_root,
+                big_size,
+                chunk_idx * CHUNK_SIZE as u64,
+                &payload,
+            )
+            .unwrap();
+        }
+
+        // Commit 5 generations that each touch only `small.txt` while `big.bin`
+        // remains completely unchanged.
+        let mut state: Option<CommitState> = None;
+        for gen_num in 1..=5u8 {
+            let (small_root, small_size) =
+                write_file_range(&directory, &key, "", 0, 0, &[gen_num; 32]).unwrap();
+            let index = index_with_v2_files(&[
+                ("big.bin", &big_root, big_size),
+                ("small.txt", &small_root, small_size),
+            ]);
+            state = Some(commit_index(&directory, &key, &index, state.as_ref()).unwrap());
+        }
+
+        // Generation 6 updates only chunk 256 of `big.bin` (reusing subtree 0
+        // and chunks 0, 1, 2) plus a fresh `small.txt`.
+        let (big_root_v2, big_size_v2) = write_file_range(
+            &directory,
+            &key,
+            &big_root,
+            big_size,
+            256 * CHUNK_SIZE as u64,
+            &[b'Z'; 64],
+        )
+        .unwrap();
+        let (small_root_6, small_size_6) =
+            write_file_range(&directory, &key, "", 0, 0, &[6u8; 32]).unwrap();
+        let index_6 = index_with_v2_files(&[
+            ("big.bin", &big_root_v2, big_size_v2),
+            ("small.txt", &small_root_6, small_size_6),
+        ]);
+        let state_6 = commit_index(&directory, &key, &index_6, state.as_ref()).unwrap();
+
+        // Unique objects across generations 1..=6:
+        // - Data: 4 (initial big.bin) + 1 (chunk 256 update) + 6 (small.txt) = 11
+        // - Tree: 3 (initial big.bin) + 2 (updated root + subtree 1) + 6 (small.txt) = 11
+        // - FileRoot: 2 (big.bin) + 6 (small.txt) = 8
+        let pin = V2NamespacePin::capture(&directory).unwrap();
+        let counter = ObjectReadCounterGuard::start();
+        let mut cache = ValidatedObjectCache::new();
+        assert!(!recover_with_namespace_pin(&directory, &key, &kdf, &pin, &mut cache).unwrap());
+        let (loaded_index, _loaded_state) = load_with_pin(&directory, &key, &pin).unwrap();
+        validate_reachable_v2_files_with_pin(&directory, &key, &loaded_index, &pin, &mut cache)
+            .unwrap();
+        let counts = counter.snapshot();
+        assert_eq!(
+            counts.data, 11,
+            "data chunks should be read once per unique chunk across all 6 generations and mount"
+        );
+        assert_eq!(
+            counts.tree, 11,
+            "tree nodes should be read once per unique tree node"
+        );
+        assert_eq!(
+            counts.file_root, 8,
+            "file roots should be read once per unique (ref, size)"
+        );
+
+        // Now create a pending generation 7 (manifest published, root not yet
+        // switched) and run the full mount recovery pass:
+        // authenticate_recovery_intent_before_probe -> recover_with_namespace_pin
+        // -> load_with_pin -> validate_reachable_v2_files_with_pin.
+        let (small_root_7, small_size_7) =
+            write_file_range(&directory, &key, "", 0, 0, &[7u8; 32]).unwrap();
+        let index_7 = index_with_v2_files(&[
+            ("big.bin", &big_root_v2, big_size_v2),
+            ("small.txt", &small_root_7, small_size_7),
+        ]);
+        let injector = FaultInjectionGuard::fail_at_matching(
+            crate::fault::DurabilityCheckpoint::new(
+                DurabilityEvent::Rename,
+                "publish authenticated v2 manifest",
+            ),
+            1,
+        );
+        let commit_err = commit_index(&directory, &key, &index_7, Some(&state_6)).unwrap_err();
+        drop(injector);
+        assert!(fault::is_injected_crash(&commit_err), "{commit_err}");
+        assert!(directory.join(WRITE_MANIFEST).exists());
+
+        counter.reset();
+        let mut recovery_cache = ValidatedObjectCache::new();
+        authenticate_recovery_intent_before_probe(
+            &directory,
+            &key,
+            &kdf,
+            &pin,
+            &mut recovery_cache,
+        )
+        .unwrap();
+        assert!(
+            recover_with_namespace_pin(&directory, &key, &kdf, &pin, &mut recovery_cache).unwrap()
+        );
+        let (recovered_index, recovered_state) = load_with_pin(&directory, &key, &pin).unwrap();
+        validate_reachable_v2_files_with_pin(
+            &directory,
+            &key,
+            &recovered_index,
+            &pin,
+            &mut recovery_cache,
+        )
+        .unwrap();
+        assert_eq!(recovered_state.number, 7);
+        assert_eq!(recovered_index, index_7);
+
+        let recovery_counts = counter.snapshot();
+        assert_eq!(
+            recovery_counts.data, 12,
+            "pending-manifest recovery + mount must read each unique data chunk once (11 prior + 1 new)"
+        );
+        assert_eq!(recovery_counts.tree, 12);
+        assert_eq!(recovery_counts.file_root, 9);
+
+        drop(pin);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn validated_object_cache_respects_entry_cap_and_falls_back_to_revalidation() {
+        let directory = test_directory("cache-cap-fallback");
+        fs::create_dir_all(&directory).unwrap();
+        ensure_layout(&directory).unwrap();
+        let key = test_key();
+        let kdf = kdf_fingerprint();
+
+        // 3-chunk unchanged file + 1-chunk small file updated across 6 generations.
+        // Unique data chunks = 3 + 6 = 9.
+        let mut big_root = String::new();
+        let mut big_size = 0u64;
+        for (chunk_idx, marker) in [(0u64, b'1'), (1, b'2'), (2, b'3')] {
+            (big_root, big_size) = write_file_range(
+                &directory,
+                &key,
+                &big_root,
+                big_size,
+                chunk_idx * CHUNK_SIZE as u64,
+                &[marker; 64],
+            )
+            .unwrap();
+        }
+        let mut state: Option<CommitState> = None;
+        for gen_num in 1..=6u8 {
+            let (small_root, small_size) =
+                write_file_range(&directory, &key, "", 0, 0, &[gen_num; 32]).unwrap();
+            let index = index_with_v2_files(&[
+                ("big.bin", &big_root, big_size),
+                ("small.txt", &small_root, small_size),
+            ]);
+            state = Some(commit_index(&directory, &key, &index, state.as_ref()).unwrap());
+        }
+
+        let pin = V2NamespacePin::capture(&directory).unwrap();
+        let counter = ObjectReadCounterGuard::start();
+
+        // Default cache: each unique chunk read once (9 total).
+        let mut default_cache = ValidatedObjectCache::new();
+        assert!(
+            !recover_with_namespace_pin(&directory, &key, &kdf, &pin, &mut default_cache).unwrap()
+        );
+        let (index, _) = load_with_pin(&directory, &key, &pin).unwrap();
+        validate_reachable_v2_files_with_pin(&directory, &key, &index, &pin, &mut default_cache)
+            .unwrap();
+        let cached_counts = counter.snapshot();
+        assert_eq!(cached_counts.data, 9);
+
+        // Zero-entry cap: falls back to full uncached revalidation across all
+        // 6 generations plus mount validation (7 * 3 for big.bin + 6 + 1 for small.txt >= 28).
+        counter.reset();
+        let mut zero_cache = ValidatedObjectCache::with_max_entries(0);
+        assert!(
+            !recover_with_namespace_pin(&directory, &key, &kdf, &pin, &mut zero_cache).unwrap()
+        );
+        validate_reachable_v2_files_with_pin(&directory, &key, &index, &pin, &mut zero_cache)
+            .unwrap();
+        let uncached_counts = counter.snapshot();
+        assert_eq!(zero_cache.len(), 0);
+        assert_eq!(
+            uncached_counts.data,
+            7 * 3 + 7,
+            "zero-cap cache should fall back to validating every generation and mount without memoizing"
+        );
+
+        // Bounded small cap (5 entries): stays strictly bounded regardless of
+        // HashMap iteration order and falls back cleanly for uncached entries.
+        counter.reset();
+        let mut tiny_cache = ValidatedObjectCache::with_max_entries(5);
+        assert!(
+            !recover_with_namespace_pin(&directory, &key, &kdf, &pin, &mut tiny_cache).unwrap()
+        );
+        validate_reachable_v2_files_with_pin(&directory, &key, &index, &pin, &mut tiny_cache)
+            .unwrap();
+        let tiny_counts = counter.snapshot();
+        assert!(tiny_cache.len() <= 5);
+        assert!(
+            tiny_counts.data > cached_counts.data && tiny_counts.data < uncached_counts.data,
+            "tiny cache ({}) should sit strictly between full memoization ({}) and uncached ({})",
+            tiny_counts.data,
+            cached_counts.data,
+            uncached_counts.data
+        );
+
+        drop(pin);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn validated_object_cache_keeps_size_tail_and_historical_tamper_fail_closed() {
+        let directory = test_directory("cache-fail-closed");
+        fs::create_dir_all(&directory).unwrap();
+        ensure_layout(&directory).unwrap();
+        let key = test_key();
+        let kdf = kdf_fingerprint();
+
+        // Create a 2-chunk file: chunk 0 = 100 bytes, chunk 1 (tail) = 80 bytes.
+        let (root_a, size_a) = write_file_range(&directory, &key, "", 0, 0, &[b'X'; 100]).unwrap();
+        let (root_a, size_a) = write_file_range(
+            &directory,
+            &key,
+            &root_a,
+            size_a,
+            CHUNK_SIZE as u64,
+            &[b'Y'; 80],
+        )
+        .unwrap();
+        assert_eq!(size_a, CHUNK_SIZE as u64 + 80);
+
+        let pin = V2NamespacePin::capture(&directory).unwrap();
+        let mut cache = ValidatedObjectCache::new();
+        validate_reachable_file_with_pin_cached(
+            &directory, &key, &root_a, size_a, &pin, &mut cache,
+        )
+        .unwrap();
+
+        // 1. Reusing the same FileRoot ref with a different size must fail closed.
+        assert!(
+            validate_reachable_file_with_pin_cached(
+                &directory,
+                &key,
+                &root_a,
+                size_a - 1,
+                &pin,
+                &mut cache,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_reachable_file_with_pin_cached(
+                &directory,
+                &key,
+                &root_a,
+                size_a + 1,
+                &pin,
+                &mut cache,
+            )
+            .is_err()
+        );
+
+        // Load root_a's tree and chunk 0 ref so we can craft edge-case file roots
+        // reusing already-cached tree and data chunk refs.
+        let parsed_root_a =
+            load_file_root_with_pin(&directory, &key, &root_a, size_a, Some(&pin)).unwrap();
+        let tree_a_ref = parsed_root_a.tree.unwrap();
+        let tree_a = read_tree_with_pin(&directory, &key, &tree_a_ref, 0, Some(&pin)).unwrap();
+        let chunk_0_ref = tree_a.slots[0].child;
+
+        // 2. Reusing cached chunk 0 (len=100) as a tail chunk with tail_len=50
+        //    must still be rejected as oversized.
+        let single_chunk_tree = write_tree_with_pin(
+            &directory,
+            &key,
+            &TreeNode {
+                format_version: FORMAT_VERSION,
+                height: 0,
+                slots: vec![TreeSlot {
+                    slot: 0,
+                    child: chunk_0_ref,
+                }],
+            },
+            Some(&pin),
+        )
+        .unwrap();
+        let oversized_tail_root = write_file_root_with_pin(
+            &directory,
+            &key,
+            &FileRoot {
+                format_version: FORMAT_VERSION,
+                size: 50,
+                height: 0,
+                tree: Some(single_chunk_tree),
+            },
+            Some(&pin),
+        )
+        .unwrap();
+        let err = validate_reachable_file_with_pin_cached(
+            &directory,
+            &key,
+            &oversized_tail_root,
+            50,
+            &pin,
+            &mut cache,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("noncanonical or oversized"),
+            "unexpected error: {err}"
+        );
+
+        // 3. Reusing cached tree_a (slots 0 and 1, rightmost len=80) in a file
+        //    with size=100 (last_chunk=0 < 1) must fail closed as beyond EOF.
+        let beyond_eof_root = write_file_root_with_pin(
+            &directory,
+            &key,
+            &FileRoot {
+                format_version: FORMAT_VERSION,
+                size: 100,
+                height: 0,
+                tree: Some(tree_a_ref),
+            },
+            Some(&pin),
+        )
+        .unwrap();
+        let err = validate_reachable_file_with_pin_cached(
+            &directory,
+            &key,
+            &beyond_eof_root,
+            100,
+            &pin,
+            &mut cache,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("beyond EOF"),
+            "unexpected error: {err}"
+        );
+
+        // 4. Reusing cached tree_a with size=CHUNK_SIZE+40 (last_chunk=1,
+        //    tail_len=40 < rightmost_chunk_len=80) must fail closed as oversized.
+        let shrunk_tail_size = CHUNK_SIZE as u64 + 40;
+        let shrunk_tail_root = write_file_root_with_pin(
+            &directory,
+            &key,
+            &FileRoot {
+                format_version: FORMAT_VERSION,
+                size: shrunk_tail_size,
+                height: 0,
+                tree: Some(tree_a_ref),
+            },
+            Some(&pin),
+        )
+        .unwrap();
+        let err = validate_reachable_file_with_pin_cached(
+            &directory,
+            &key,
+            &shrunk_tail_root,
+            shrunk_tail_size,
+            &pin,
+            &mut cache,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("noncanonical or oversized"),
+            "unexpected error: {err}"
+        );
+
+        // 5. Tampering with a data chunk referenced only by an older generation
+        //    must still fail audit/recovery closed.
+        let (hist_root, hist_size) =
+            write_file_range(&directory, &key, "", 0, 0, b"historical-only-data").unwrap();
+        let hist_parsed =
+            load_file_root_with_pin(&directory, &key, &hist_root, hist_size, Some(&pin)).unwrap();
+        let hist_tree =
+            read_tree_with_pin(&directory, &key, &hist_parsed.tree.unwrap(), 0, Some(&pin))
+                .unwrap();
+        let hist_chunk_ref = hist_tree.slots[0].child;
+
+        let g1_index = index_with_v2_files(&[("hist.txt", &hist_root, hist_size)]);
+        let g1_state = commit_index(&directory, &key, &g1_index, None).unwrap();
+        let g2_index = index_with_v2_files(&[("a.bin", &root_a, size_a)]);
+        let _g2_state = commit_index(&directory, &key, &g2_index, Some(&g1_state)).unwrap();
+
+        let hist_chunk_path = object_path(&directory, &hist_chunk_ref).unwrap();
+        let mut tampered = fs::read(&hist_chunk_path).unwrap();
+        tampered[0] ^= 0xff;
+        fs::write(&hist_chunk_path, tampered).unwrap();
+
+        let err = recover_with_namespace_pin(
+            &directory,
+            &key,
+            &kdf,
+            &pin,
+            &mut ValidatedObjectCache::new(),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
 
         drop(pin);
         fs::remove_dir_all(directory).unwrap();

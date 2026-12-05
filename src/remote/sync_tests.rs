@@ -209,7 +209,9 @@ impl Store {
         let base = dir.path().join("store");
         let (_, fingerprint) = load_kdf_with_fingerprint(&base).unwrap().unwrap();
         let pin = V2NamespacePin::capture(&base).unwrap();
-        v2::recover_with_namespace_pin(&base, &key, &fingerprint, &pin).unwrap();
+        let mut validated_objects = v2::ValidatedObjectCache::new();
+        v2::recover_with_namespace_pin(&base, &key, &fingerprint, &pin, &mut validated_objects)
+            .unwrap();
         let (head, _) = replica::local_head(&base, &key, &pin).unwrap();
         let mut store = Self {
             kdf_bytes: std::fs::read(base.join("_kdf.json")).unwrap(),
