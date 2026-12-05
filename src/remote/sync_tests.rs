@@ -1835,3 +1835,257 @@ fn bootstrap_with_wrong_passphrase_still_fails_with_auth_when_no_root_authentica
     assert_eq!(env.status(&origin).relation, Relation::Equal);
     assert_eq!(env.status(&origin).damaged_roots, 1);
 }
+
+#[test]
+fn consumed_incoming_packs_are_evicted_during_bootstrap_and_pull() {
+    let env = Env::new();
+    let mut origin = Store::origin("r3-evict-origin");
+    env.push(&origin).unwrap();
+    let mut older = env.clone_store("r3-evict-older");
+    let first_pack_bytes: u64 = env
+        .named(".zpk")
+        .iter()
+        .map(|file| file.content.len() as u64)
+        .sum();
+
+    for gen_idx in 0u8..7 {
+        origin.write(
+            &format!("gen-{gen_idx}.bin"),
+            content(70 + gen_idx, 4096 + usize::from(gen_idx) * 1024),
+        );
+        env.push(&origin).unwrap();
+    }
+    let packs = env.named(".zpk");
+    assert!(packs.len() >= 8, "expected >= 8 packs, got {}", packs.len());
+    let total_pack_bytes: u64 = packs.iter().map(|file| file.content.len() as u64).sum();
+    let pulled_pack_bytes = total_pack_bytes - first_pack_bytes;
+
+    // Bootstrap: each consumed pack is deleted from incoming/ during the walk.
+    let probe = IncomingProbeGuard::new();
+    let fresh = env.clone_store("r3-evict-fresh");
+    let snap = probe.snapshot();
+    drop(probe);
+    assert_eq!(fresh.contents(), origin.contents());
+    assert_eq!(snap.evictions, packs.len(), "{snap:?}");
+    assert_eq!(snap.files_before_clear, 0, "{snap:?}");
+    assert_eq!(snap.bytes_before_clear, 0, "{snap:?}");
+    assert_eq!(snap.incoming_after_eviction.len(), packs.len(), "{snap:?}");
+    assert!(
+        snap.incoming_after_eviction[0] < total_pack_bytes,
+        "first eviction should shrink incoming/ below total {total_pack_bytes}: {snap:?}"
+    );
+    assert!(
+        snap.incoming_after_eviction
+            .windows(2)
+            .all(|pair| pair[1] < pair[0]),
+        "incoming/ should shrink strictly after each pack eviction: {snap:?}"
+    );
+    assert_eq!(snap.incoming_after_eviction.last(), Some(&0), "{snap:?}");
+    assert!(
+        snap.peak_combined_bytes < total_pack_bytes + snap.installed_bytes,
+        "peak combined incoming + installed ({}) should stay well below 2x ({}): {snap:?}",
+        snap.peak_combined_bytes,
+        total_pack_bytes + snap.installed_bytes
+    );
+
+    // Pull: older replica catches up and evicts each consumed pack during the walk.
+    let probe = IncomingProbeGuard::new();
+    let report = env.pull(&mut older).unwrap();
+    let snap = probe.snapshot();
+    drop(probe);
+    assert_eq!(report.outcome, PullOutcome::Advanced);
+    assert!(report.packs >= 7, "{report:?}");
+    assert_eq!(older.contents(), origin.contents());
+    assert_eq!(snap.evictions, report.packs, "{snap:?}");
+    assert_eq!(snap.files_before_clear, 0, "{snap:?}");
+    assert_eq!(snap.bytes_before_clear, 0, "{snap:?}");
+    assert!(
+        snap.incoming_after_eviction[0] < pulled_pack_bytes,
+        "first pull eviction should shrink incoming/ below pulled total {pulled_pack_bytes}: {snap:?}"
+    );
+    assert!(
+        snap.incoming_after_eviction
+            .windows(2)
+            .all(|pair| pair[1] < pair[0]),
+        "incoming/ should shrink strictly during pull: {snap:?}"
+    );
+    assert_eq!(snap.incoming_after_eviction.last(), Some(&0), "{snap:?}");
+    assert!(
+        snap.peak_combined_bytes < pulled_pack_bytes + snap.installed_bytes,
+        "pull peak combined ({}) should stay below 2x ({}): {snap:?}",
+        snap.peak_combined_bytes,
+        pulled_pack_bytes + snap.installed_bytes
+    );
+}
+
+#[test]
+fn pull_and_bootstrap_refuse_early_on_low_free_space_and_account_for_resumed_bytes() {
+    let env = Env::new();
+    let mut origin = Store::origin("r3-space-origin");
+    env.push(&origin).unwrap();
+    let mut older = env.clone_store("r3-space-older");
+    let old_contents = older.contents();
+    let first_pack_bytes: u64 = env
+        .named(".zpk")
+        .iter()
+        .map(|file| file.content.len() as u64)
+        .sum();
+
+    origin.write("b.bin", content(81, 8_192));
+    env.push(&origin).unwrap();
+    origin.write("c.bin", content(82, 12_288));
+    env.push(&origin).unwrap();
+
+    let packs = env.named(".zpk");
+    assert!(packs.len() >= 3, "expected >= 3 packs, got {}", packs.len());
+    let total_pack_bytes: u64 = packs.iter().map(|file| file.content.len() as u64).sum();
+    let pull_pack_bytes = total_pack_bytes - first_pack_bytes;
+
+    // 1. Bootstrap refuses early with Local naming required vs available bytes.
+    let dir = TestDir::new("r3-low-space-bootstrap");
+    let base = dir.path().join("store");
+    std::fs::create_dir_all(&base).unwrap();
+    let kdf_remote = remote_kdf(&env.remote()).unwrap();
+    let kdf: KdfParams = serde_json::from_slice(&kdf_remote.bytes).unwrap();
+    let key = try_derive_key(PASSPHRASE, &kdf).unwrap();
+    let mut state = RemoteState::open(&dir.path().join("state"), &env.folder).unwrap();
+
+    let low = FreeBytesGuard::new(1024);
+    let err = bootstrap(
+        &env.remote(),
+        &base,
+        "replica",
+        &key,
+        &kdf_remote,
+        &mut state,
+    )
+    .unwrap_err();
+    let expected_required = total_pack_bytes + INCOMING_FREE_RESERVE;
+    match &err {
+        RemoteError::Local(message) => {
+            assert!(
+                message.contains(&expected_required.to_string()) && message.contains("1024"),
+                "expected required ({expected_required}) and available (1024) in: {message}"
+            );
+        }
+        other => panic!("expected RemoteError::Local, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read_dir(state.incoming_dir()).unwrap().count(),
+        0,
+        "no pack file may be created in incoming/ on early refusal"
+    );
+    assert!(
+        object_files(&base).is_empty(),
+        "no object may be installed on early refusal"
+    );
+
+    // Retry with pack headers now cached: zero pack bodies are fetched.
+    let media_before = env.fake.count(Op::Media);
+    let err = bootstrap(
+        &env.remote(),
+        &base,
+        "replica",
+        &key,
+        &kdf_remote,
+        &mut state,
+    )
+    .unwrap_err();
+    assert!(matches!(err, RemoteError::Local(_)), "{err:?}");
+    let media_delta = env.fake.count(Op::Media) - media_before;
+    assert!(
+        media_delta <= 1,
+        "expected at most 1 media read for the root record and 0 pack downloads, got {media_delta}"
+    );
+    assert_eq!(std::fs::read_dir(state.incoming_dir()).unwrap().count(), 0);
+    drop(low);
+
+    // 2. Partial pack already in incoming/ reduces required bytes on resume.
+    let partial_pack = &packs[0];
+    let partial_len: u64 = 256.min(partial_pack.content.len() as u64 / 2);
+    assert!(partial_len > 0);
+    std::fs::write(
+        state
+            .incoming_dir()
+            .join(format!("{}.zpk", partial_pack.id)),
+        &partial_pack.content[..partial_len as usize],
+    )
+    .unwrap();
+    let remaining_bytes = total_pack_bytes - partial_len;
+    let resume_required = remaining_bytes + INCOMING_FREE_RESERVE;
+
+    let just_short = FreeBytesGuard::new(resume_required - 1);
+    let err = bootstrap(
+        &env.remote(),
+        &base,
+        "replica",
+        &key,
+        &kdf_remote,
+        &mut state,
+    )
+    .unwrap_err();
+    match &err {
+        RemoteError::Local(message) => {
+            assert!(
+                message.contains(&resume_required.to_string())
+                    && message.contains(&remaining_bytes.to_string())
+                    && message.contains(&(resume_required - 1).to_string()),
+                "unexpected resume refusal message: {message}"
+            );
+        }
+        other => panic!("expected RemoteError::Local, got {other:?}"),
+    }
+    drop(just_short);
+
+    // Exactly enough for the remaining bytes plus reserve (less than full total + reserve) succeeds.
+    let exact_fit = FreeBytesGuard::new(resume_required);
+    let report = bootstrap(
+        &env.remote(),
+        &base,
+        "replica",
+        &key,
+        &kdf_remote,
+        &mut state,
+    )
+    .unwrap();
+    drop(exact_fit);
+    drop(state);
+    assert_eq!(report.outcome, PullOutcome::Bootstrapped);
+    assert_eq!(Store::open(dir, key).contents(), origin.contents());
+
+    // 3. Pull refuses early before any pack download and succeeds once space is freed.
+    let low_pull = FreeBytesGuard::new(512);
+    let err = env.pull(&mut older).unwrap_err();
+    let pull_required = pull_pack_bytes + INCOMING_FREE_RESERVE;
+    match &err {
+        RemoteError::Local(message) => {
+            assert!(
+                message.contains(&pull_required.to_string()) && message.contains("512"),
+                "expected required ({pull_required}) and available (512) in: {message}"
+            );
+        }
+        other => panic!("expected RemoteError::Local, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read_dir(older.state(&env.folder).incoming_dir())
+            .unwrap()
+            .count(),
+        0,
+        "pull refusal must leave incoming/ empty"
+    );
+    assert_eq!(older.contents(), old_contents);
+
+    let media_before = env.fake.count(Op::Media);
+    let err = env.pull(&mut older).unwrap_err();
+    assert!(matches!(err, RemoteError::Local(_)), "{err:?}");
+    let media_delta = env.fake.count(Op::Media) - media_before;
+    assert!(
+        media_delta <= 1,
+        "cached-header pull refusal must download 0 packs, got {media_delta} media calls"
+    );
+    drop(low_pull);
+
+    let report = env.pull(&mut older).unwrap();
+    assert_eq!(report.outcome, PullOutcome::Advanced);
+    assert_eq!(older.contents(), origin.contents());
+}

@@ -58,6 +58,9 @@ const DOWNLOAD_PARALLELISM: usize = 4;
 /// Open pack handles kept cached during pull and bootstrap; stays well below
 /// default per-process file-descriptor limits such as macOS's 256 soft limit.
 const PACK_HANDLES: usize = 32;
+/// Free space kept on the `incoming/` volume when downloading packs, matching
+/// plain sync's 1 GiB download reserve.
+const INCOMING_FREE_RESERVE: u64 = 1 << 30;
 /// Sealed packs waiting for an upload worker; bounds outgoing disk use.
 const PIPELINE_DEPTH: usize = 2;
 /// First read of a pack header; covers about 1,100 entries.
@@ -1869,15 +1872,7 @@ fn pull_unrecorded(
         local.base,
         local.pin,
     );
-    let mut wanted = Vec::new();
-    for (position, pack) in index.packs.iter().enumerate() {
-        for entry in &pack.entries {
-            if !replica::object_exists(local.base, local.pin, &entry.reference)? {
-                wanted.push(position);
-                break;
-            }
-        }
-    }
+    let wanted = fetcher.plan_wanted(true)?;
     fetcher.prefetch(&wanted)?;
     let mut ensure =
         |reference: ObjectRef, _bound: u64| fetcher.ensure(reference).map_err(std::io::Error::from);
@@ -1898,6 +1893,7 @@ fn pull_unrecorded(
         walker.generation(info, &mut ensure)?;
     }
     drop(walker);
+    fetcher.release_handles();
     // One authentication of every changed file of the final generation
     // replaces a per-generation pass over files later generations replace.
     replica::validate_generation_delta(
@@ -1936,6 +1932,8 @@ fn pull_unrecorded(
     report.objects = fetcher.installed;
     report.packs = fetcher.downloaded;
     report.bytes = fetcher.downloaded_bytes;
+    #[cfg(test)]
+    record_incoming_before_clear(&state.incoming_dir());
     state.clear_incoming()?;
     record_synced(
         state,
@@ -1974,10 +1972,105 @@ enum PackStatus {
 }
 
 #[cfg(test)]
+#[derive(Clone, Debug, Default)]
+struct IncomingProbe {
+    evictions: usize,
+    incoming_after_eviction: Vec<u64>,
+    peak_combined_bytes: u64,
+    installed_bytes: u64,
+    files_before_clear: usize,
+    bytes_before_clear: u64,
+}
+
+#[cfg(test)]
 std::thread_local! {
     static TEST_PACK_HANDLE_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static TEST_PEAK_PACK_HANDLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TEST_PACK_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_FREE_BYTES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static TEST_INCOMING_PROBE: std::cell::RefCell<Option<IncomingProbe>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+struct FreeBytesGuard {
+    previous: Option<u64>,
+}
+
+#[cfg(test)]
+impl FreeBytesGuard {
+    fn new(bytes: u64) -> Self {
+        let previous = TEST_FREE_BYTES.with(|cell| cell.replace(Some(bytes)));
+        Self { previous }
+    }
+}
+
+#[cfg(test)]
+impl Drop for FreeBytesGuard {
+    fn drop(&mut self) {
+        TEST_FREE_BYTES.with(|cell| cell.set(self.previous));
+    }
+}
+
+#[cfg(test)]
+struct IncomingProbeGuard {
+    previous: Option<IncomingProbe>,
+}
+
+#[cfg(test)]
+impl IncomingProbeGuard {
+    fn new() -> Self {
+        let previous =
+            TEST_INCOMING_PROBE.with(|cell| cell.replace(Some(IncomingProbe::default())));
+        Self { previous }
+    }
+
+    fn snapshot(&self) -> IncomingProbe {
+        TEST_INCOMING_PROBE.with(|cell| cell.borrow().clone().unwrap_or_default())
+    }
+}
+
+#[cfg(test)]
+impl Drop for IncomingProbeGuard {
+    fn drop(&mut self) {
+        TEST_INCOMING_PROBE.with(|cell| cell.replace(self.previous.take()));
+    }
+}
+
+#[cfg(test)]
+fn dir_usage(dir: &Path) -> (u64, usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    let mut bytes = 0u64;
+    let mut files = 0usize;
+    for entry in entries.flatten() {
+        if let Ok(meta) = entry.metadata()
+            && meta.is_file()
+        {
+            bytes = bytes.saturating_add(meta.len());
+            files += 1;
+        }
+    }
+    (bytes, files)
+}
+
+#[cfg(test)]
+fn record_incoming_before_clear(dir: &Path) {
+    TEST_INCOMING_PROBE.with(|cell| {
+        if let Some(probe) = cell.borrow_mut().as_mut() {
+            let (bytes, files) = dir_usage(dir);
+            probe.bytes_before_clear = bytes;
+            probe.files_before_clear = files;
+        }
+    });
+}
+
+fn incoming_free_bytes(path: &Path) -> std::io::Result<u64> {
+    #[cfg(test)]
+    if let Some(bytes) = TEST_FREE_BYTES.with(std::cell::Cell::get) {
+        return Ok(bytes);
+    }
+    crate::plain::free_space(path)
 }
 
 #[cfg(test)]
@@ -2039,8 +2132,15 @@ struct Fetcher<'a> {
     /// Bounded LRU cache of open pack handles (front = least recently used).
     handles: VecDeque<(usize, File)>,
     max_handles: usize,
+    /// Objects not yet locally present when the walk began.
+    missing: HashSet<ObjectRef>,
+    /// Remaining missing objects per pack; when a pack reaches zero, its handle
+    /// is closed and its `incoming/` file is deleted.
+    remaining: Vec<usize>,
     #[cfg(test)]
     peak_handles: usize,
+    #[cfg(test)]
+    installed_bytes: u64,
     installed: usize,
     downloaded: usize,
     downloaded_bytes: u64,
@@ -2086,12 +2186,34 @@ impl<'a> Fetcher<'a> {
             packs: HashMap::new(),
             handles: VecDeque::with_capacity(max_handles),
             max_handles,
+            missing: HashSet::new(),
+            remaining: vec![0; index.packs.len()],
             #[cfg(test)]
             peak_handles: 0,
+            #[cfg(test)]
+            installed_bytes: 0,
             installed: 0,
             downloaded: 0,
             downloaded_bytes: 0,
         }
+    }
+
+    /// Counts each pack's not-yet-present entries and returns the indices of
+    /// packs that hold at least one missing object.
+    fn plan_wanted(&mut self, check_existing: bool) -> Result<Vec<usize>, RemoteError> {
+        self.missing.clear();
+        self.remaining.fill(0);
+        for (&reference, locations) in &self.index.locations {
+            if !check_existing || !replica::object_exists(self.base, self.pin, &reference)? {
+                self.missing.insert(reference);
+                for &(pack, _) in locations {
+                    self.remaining[pack] += 1;
+                }
+            }
+        }
+        Ok((0..self.index.packs.len())
+            .filter(|&pack| self.remaining[pack] > 0)
+            .collect())
     }
 
     fn path(&self, pack: usize) -> PathBuf {
@@ -2099,10 +2221,114 @@ impl<'a> Fetcher<'a> {
             .join(format!("{}.zpk", self.index.packs[pack].file.id))
     }
 
+    /// Bytes still to transfer into `incoming/` for `packs`, subtracting any
+    /// partial or complete files already present on disk from an earlier run.
+    fn needed_download_bytes(&self, packs: &[usize]) -> u64 {
+        let mut needed = 0u64;
+        for &pack in packs {
+            let size = self.index.packs[pack].file.size().unwrap_or(0);
+            let on_disk = match std::fs::metadata(self.path(pack)) {
+                Ok(meta) if meta.is_file() && meta.len() <= size => meta.len(),
+                _ => 0,
+            };
+            needed = needed.saturating_add(size - on_disk);
+        }
+        needed
+    }
+
+    /// Refuses early before downloading when `incoming/` lacks space for the
+    /// remaining bytes of `packs` plus [`INCOMING_FREE_RESERVE`].
+    fn check_free_space(&self, packs: &[usize]) -> Result<(), RemoteError> {
+        let needed = self.needed_download_bytes(packs);
+        if needed == 0 {
+            return Ok(());
+        }
+        let Ok(free) = incoming_free_bytes(&self.incoming) else {
+            return Ok(());
+        };
+        let required = needed.saturating_add(INCOMING_FREE_RESERVE);
+        if free < required {
+            return Err(RemoteError::Local(format!(
+                "not enough free space in {} to download {} pack(s): need {required} bytes ({needed} bytes remaining plus {INCOMING_FREE_RESERVE} bytes reserve), only {free} bytes available; free space and retry",
+                self.incoming.display(),
+                packs.len(),
+            )));
+        }
+        Ok(())
+    }
+
     fn download(&self, pack: usize) -> Result<(), RemoteError> {
         self.remote
             .drive
             .download_to(&self.index.packs[pack].file, &self.path(pack))
+    }
+
+    /// Closes any cached handle for `pack` and deletes its `incoming/` file.
+    /// Removes a ready pack from `self.packs` so an unexpected later repair
+    /// (e.g. a torn local object) can re-download it cleanly on demand.
+    fn evict_pack(&mut self, pack: usize) -> Result<(), RemoteError> {
+        if self.packs.get(&pack) != Some(&PackStatus::Ready) {
+            return Ok(());
+        }
+        if let Some(pos) = self.handles.iter().position(|(id, _)| *id == pack) {
+            self.handles.remove(pos);
+        }
+        self.packs.remove(&pack);
+        let path = self.path(pack);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        #[cfg(test)]
+        TEST_INCOMING_PROBE.with(|cell| {
+            if let Some(probe) = cell.borrow_mut().as_mut() {
+                probe.evictions += 1;
+                probe
+                    .incoming_after_eviction
+                    .push(dir_usage(&self.incoming).0);
+            }
+        });
+        Ok(())
+    }
+
+    /// Records that `reference` is now installed locally, decrementing every
+    /// pack that held it and evicting any pack with no remaining needed entries.
+    fn note_installed(
+        &mut self,
+        reference: &ObjectRef,
+        used_pack: usize,
+    ) -> Result<(), RemoteError> {
+        if self.missing.remove(reference)
+            && let Some(locations) = self.index.locations.get(reference)
+        {
+            for &(pack, _) in locations {
+                self.remaining[pack] = self.remaining[pack].saturating_sub(1);
+                if self.remaining[pack] == 0 {
+                    self.evict_pack(pack)?;
+                }
+            }
+        } else if self.remaining[used_pack] == 0 {
+            self.evict_pack(used_pack)?;
+        }
+        Ok(())
+    }
+
+    fn release_handles(&mut self) {
+        self.handles.clear();
+    }
+
+    #[cfg(test)]
+    fn record_peak_combined(&self) {
+        TEST_INCOMING_PROBE.with(|cell| {
+            if let Some(probe) = cell.borrow_mut().as_mut() {
+                let combined = dir_usage(&self.incoming)
+                    .0
+                    .saturating_add(self.installed_bytes);
+                probe.installed_bytes = self.installed_bytes;
+                probe.peak_combined_bytes = probe.peak_combined_bytes.max(combined);
+            }
+        });
     }
 
     fn opened(&mut self, pack: usize, result: Result<(), RemoteError>) -> Result<(), RemoteError> {
@@ -2152,6 +2378,7 @@ impl<'a> Fetcher<'a> {
         if packs.is_empty() {
             return Ok(());
         }
+        self.check_free_space(packs)?;
         self.remote
             .note(&format!("downloading {} pack(s)", packs.len()));
         let results = parallel_map(packs, DOWNLOAD_PARALLELISM, &|&pack| self.download(pack));
@@ -2179,6 +2406,7 @@ impl<'a> Fetcher<'a> {
         })?;
         for &(pack, slot) in locations {
             if !self.packs.contains_key(&pack) {
+                self.check_free_space(&[pack])?;
                 let result = self.download(pack);
                 self.opened(pack, result)?;
             }
@@ -2198,7 +2426,13 @@ impl<'a> Fetcher<'a> {
             }
             if replica::install_ciphertext(self.base, self.pin, &reference, &bytes)? {
                 self.installed += 1;
+                #[cfg(test)]
+                {
+                    self.installed_bytes += bytes.len() as u64;
+                    self.record_peak_combined();
+                }
             }
+            self.note_installed(&reference, pack)?;
             return Ok(());
         }
         Err(RemoteError::Integrity(format!(
@@ -2370,8 +2604,8 @@ fn bootstrap_unrecorded(
         base,
         &pin,
     );
-    let all: Vec<usize> = (0..index.packs.len()).collect();
-    fetcher.prefetch(&all)?;
+    let wanted = fetcher.plan_wanted(resuming)?;
+    fetcher.prefetch(&wanted)?;
     let mut walker = ClosureWalker::new(base, key, &pin);
     let mut ensure =
         |reference: ObjectRef, _bound: u64| fetcher.ensure(reference).map_err(std::io::Error::from);
@@ -2388,6 +2622,7 @@ fn bootstrap_unrecorded(
         walker.generation(info, &mut ensure)?;
     }
     drop(walker);
+    fetcher.release_handles();
     replica::sync_installed(base, &pin)?;
     let root = head_bytes(remote, &found)?;
     let head = replica::finish_bootstrap(base, key, &root, &pin)?;
@@ -2406,6 +2641,8 @@ fn bootstrap_unrecorded(
         bytes: fetcher.downloaded_bytes,
     };
     finish_pending(base, &pending)?;
+    #[cfg(test)]
+    record_incoming_before_clear(&state.incoming_dir());
     state.clear_incoming()?;
     record_synced(state, display, head.number, &head.generation, &found.record)?;
     Ok(report)
