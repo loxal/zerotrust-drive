@@ -6,7 +6,7 @@ use super::*;
 use crate::fs::ZeroTrustFs;
 use crate::remote::TestDir;
 use crate::remote::fake::{FakeDrive, Fault, Op};
-use crate::remote::gdrive::TokenSource;
+use crate::remote::gdrive::{GoogleDrive, TokenSource};
 use crate::remote::sync::tests::{Env, PASSPHRASE, Store, content};
 use crate::v2;
 
@@ -37,7 +37,7 @@ fn prepared_with(env: &Env, store: &Store, drive: GoogleDrive) -> Prepared {
     Prepared {
         name: name(),
         display: "test-store".to_string(),
-        drive,
+        provider: Box::new(drive),
         folder_id: env.folder.clone(),
         state,
         passphrase: PASSPHRASE.to_string(),
@@ -484,8 +484,8 @@ fn startup_catch_up_goes_offline_within_shared_deadline() {
     );
     assert_eq!(local_number(&store), base_gen);
     assert_eq!(prepared.read_only, None);
-    assert!(prepared.drive.deadline().is_none());
-    assert_eq!(prepared.drive.retry_policy().attempts, PUSH_ATTEMPTS);
+    assert!(prepared.provider.deadline().is_none());
+    assert_eq!(prepared.provider.retry_policy().attempts, PUSH_ATTEMPTS);
 
     // Case 2: multiple individually-fast stages share one cumulative deadline.
     let state_root = TestDir::new("mount-startup-multistage-state");
@@ -514,7 +514,7 @@ fn startup_catch_up_goes_offline_within_shared_deadline() {
         "multi-stage catch-up took {elapsed:?}"
     );
     assert_eq!(local_number(&store), base_gen);
-    assert!(prepared.drive.deadline().is_none());
+    assert!(prepared.provider.deadline().is_none());
     env.fake.set_delay(None);
 }
 
@@ -555,11 +555,70 @@ fn bootstrap_uses_production_retry_policy_instead_of_startup_cap() {
     )
     .expect("bootstrap must survive transient bursts under full retry policy");
     assert_eq!(env.fake.pending_faults(), 0);
-    assert!(prepared.drive.deadline().is_none());
-    assert_eq!(prepared.drive.retry_policy().attempts, PUSH_ATTEMPTS);
+    assert!(prepared.provider.deadline().is_none());
+    assert_eq!(prepared.provider.retry_policy().attempts, PUSH_ATTEMPTS);
     assert_eq!(
         Store::open(replica_dir, origin.key).contents(),
         origin.contents()
+    );
+}
+
+#[test]
+fn mount_replicates_commits_and_releases_lease_through_non_drive_provider() {
+    use crate::remote::provider::tests::MemoryPathProvider;
+
+    let (provider, folder) = MemoryPathProvider::new(true, false);
+    let store = Store::origin("mount-mem-provider");
+    let state_root = TestDir::new("mount-mem-state");
+    let state_dir = state_root.path().join("state");
+
+    let prepared = prepare_with(
+        Startup {
+            name: name(),
+            folder_id: folder.clone(),
+            folder_hint: "Memory Remote",
+            kind: StoreKind::V2,
+            base: &store.base,
+            display: "mem-store".to_string(),
+            passphrase: PASSPHRASE.to_string(),
+            state_dir: &state_dir,
+            startup_deadline: Duration::from_secs(5),
+        },
+        provider.clone(),
+        || Ok(()),
+    )
+    .expect("prepare_with must work with any RemoteProvider");
+    assert_eq!(prepared.read_only, None);
+
+    let ztfs = mount(&store);
+    let mut replicator = prepared.start_with(ztfs.inner.clone(), FAST).unwrap();
+    edit(&ztfs, &content(21, 512));
+    let expected_gen = local_number(&store);
+    let outcome = replicator.finish(LIMIT);
+    assert_eq!(outcome, Outcome::Synced(expected_gen));
+
+    // Verify lease was created and deleted on release, and remote holds the final generation.
+    let leases_folder = provider
+        .list(&folder)
+        .unwrap()
+        .into_iter()
+        .find(|item| item.name == "leases")
+        .unwrap()
+        .id;
+    assert!(provider.child_names(&leases_folder).is_empty());
+    let roots_folder = provider
+        .list(&folder)
+        .unwrap()
+        .into_iter()
+        .find(|item| item.name == "roots")
+        .unwrap()
+        .id;
+    let prefix = format!("{expected_gen:020}-");
+    assert!(
+        provider
+            .child_names(&roots_folder)
+            .iter()
+            .any(|name| name.starts_with(&prefix) && name.ends_with(".zr"))
     );
 }
 
@@ -588,7 +647,7 @@ fn live_mount_replicates_each_commit_and_releases_its_lease() {
     let prepared = Prepared {
         name: name(),
         display: "test-store".to_string(),
-        drive: live.client(),
+        provider: Box::new(live.client()),
         folder_id: live.folder.clone(),
         state,
         passphrase: PASSPHRASE.to_string(),

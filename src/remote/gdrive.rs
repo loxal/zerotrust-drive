@@ -16,13 +16,16 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
 use ureq::http::Response;
 use ureq::{Body, RequestExt};
 
 use super::format::MARKER_NAME;
 use super::format::valid_file_id;
+pub(crate) use super::provider::{
+    ProviderCapabilities, RemoteFile, RemoteProvider, RetryPolicy, UploadCheckpoint,
+};
 use super::{RemoteError, hex, md5_file, unhex};
 use crate::telemetry::{self, RequestClass};
 
@@ -78,54 +81,6 @@ const MAX_SESSION_RESTARTS: u32 = 3;
 pub(crate) trait TokenSource: Send + Sync {
     /// Obtains a fresh access token and its remaining lifetime.
     fn fetch(&self, agent: &ureq::Agent) -> Result<(String, Duration), RemoteError>;
-}
-
-/// Pacing and retry bounds. Tests shrink the delays; production uses
-/// [`RetryPolicy::PRODUCTION`].
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct RetryPolicy {
-    pub(crate) base: Duration,
-    pub(crate) cap: Duration,
-    pub(crate) attempts: u32,
-    pub(crate) min_interval: Duration,
-    /// Requests that may start together before `min_interval` spacing
-    /// applies, so concurrent listings cost one round trip. The sustained
-    /// rate stays one per `min_interval`; writes are never bursted.
-    pub(crate) burst: u32,
-    pub(crate) write_interval: Duration,
-}
-
-impl RetryPolicy {
-    pub(crate) const PRODUCTION: Self = Self {
-        base: Duration::from_secs(1),
-        cap: Duration::from_secs(64),
-        attempts: 10,
-        min_interval: Duration::from_millis(100),
-        burst: 8,
-        write_interval: Duration::from_millis(400),
-    };
-
-    /// This pacing with a smaller retry budget, for callers that have their
-    /// own fallback: a mount goes offline, the replicator backs off.
-    pub(crate) fn bounded(self, attempts: u32, cap: Duration) -> Self {
-        Self {
-            attempts: self.attempts.min(attempts),
-            cap: self.cap.min(cap),
-            ..self
-        }
-    }
-
-    /// Full jitter: uniform in `[0, min(cap, base * 2^attempt)]`.
-    fn delay(&self, attempt: u32) -> Duration {
-        let ceiling = self
-            .base
-            .saturating_mul(1u32 << attempt.min(16))
-            .min(self.cap);
-        let mut random = [0u8; 8];
-        crate::crypto::fill_random(&mut random);
-        let fraction = (u64::from_le_bytes(random) >> 11) as f64 / (1u64 << 53) as f64;
-        ceiling.mul_f64(fraction)
-    }
 }
 
 struct Pacer {
@@ -319,6 +274,24 @@ impl DriveFile {
     }
 }
 
+impl From<DriveFile> for RemoteFile {
+    fn from(file: DriveFile) -> Self {
+        let is_folder = file.is_folder();
+        let size = file.size();
+        let md5 = file.md5();
+        Self {
+            id: file.id,
+            name: file.name,
+            is_folder,
+            size,
+            md5,
+            parents: file.parents,
+            trashed: file.trashed,
+            properties: file.app_properties,
+        }
+    }
+}
+
 /// One entry of the Drive changes feed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Change {
@@ -479,14 +452,6 @@ fn md5_open(file: &mut File) -> std::io::Result<([u8; 16], u64)> {
         total += read as u64;
     }
     Ok((hasher.finalize().into(), total))
-}
-
-/// Persistent identity of one in-flight upload.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct UploadCheckpoint {
-    pub(crate) file_id: String,
-    #[serde(default)]
-    pub(crate) session_uri: Option<String>,
 }
 
 /// Persistent identity of one resumable upload session tied to a mutable
@@ -1906,28 +1871,33 @@ impl GoogleDrive {
     }
 
     /// Reads a whole small file, bounded by `max_len`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn read_small(
         &self,
         file: &DriveFile,
         max_len: u64,
     ) -> Result<Vec<u8>, RemoteError> {
-        let size = file
-            .size()
-            .ok_or_else(|| RemoteError::Protocol(format!("{} has no size", file.name)))?;
+        self.read_small_meta(&file.id, &file.name, file.size(), file.md5(), max_len)
+    }
+
+    fn read_small_meta(
+        &self,
+        id: &str,
+        name: &str,
+        size: Option<u64>,
+        md5: Option<[u8; 16]>,
+        max_len: u64,
+    ) -> Result<Vec<u8>, RemoteError> {
+        let size = size.ok_or_else(|| RemoteError::Protocol(format!("{name} has no size")))?;
         if size > max_len {
             return Err(RemoteError::Integrity(format!(
-                "{} is {size} bytes; at most {max_len} are allowed",
-                file.name
+                "{name} is {size} bytes; at most {max_len} are allowed"
             )));
         }
-        let bytes = self.read_range(&file.id, 0, size)?;
-        if file
-            .md5()
-            .is_some_and(|md5| md5 != super::md5_bytes(&bytes))
-        {
+        let bytes = self.read_range(id, 0, size)?;
+        if md5.is_some_and(|md5| md5 != super::md5_bytes(&bytes)) {
             return Err(RemoteError::Integrity(format!(
-                "{} does not match its Drive md5",
-                file.name
+                "{name} does not match its Drive md5"
             )));
         }
         Ok(bytes)
@@ -1936,13 +1906,20 @@ impl GoogleDrive {
     /// Downloads a whole file into `dest`, resuming from its current length,
     /// then checks the size and md5 Drive reported for it.
     pub(crate) fn download_to(&self, file: &DriveFile, dest: &Path) -> Result<(), RemoteError> {
-        require_id(&file.id)?;
-        let size = file
-            .size()
-            .ok_or_else(|| RemoteError::Protocol(format!("{} has no size", file.name)))?;
-        let md5 = file
-            .md5()
-            .ok_or_else(|| RemoteError::Protocol(format!("{} has no md5", file.name)))?;
+        self.download_to_meta(&file.id, &file.name, file.size(), file.md5(), dest)
+    }
+
+    fn download_to_meta(
+        &self,
+        id: &str,
+        name: &str,
+        size: Option<u64>,
+        md5: Option<[u8; 16]>,
+        dest: &Path,
+    ) -> Result<(), RemoteError> {
+        require_id(id)?;
+        let size = size.ok_or_else(|| RemoteError::Protocol(format!("{name} has no size")))?;
+        let md5 = md5.ok_or_else(|| RemoteError::Protocol(format!("{name} has no md5")))?;
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true);
         #[cfg(unix)]
@@ -1953,13 +1930,12 @@ impl GoogleDrive {
             output.set_len(0)?;
             have = 0;
         }
-        let url = self.url(&format!("/drive/v3/files/{}", file.id));
+        let url = self.url(&format!("/drive/v3/files/{id}"));
         let mut failures = 0u32;
         while have < size {
             if self.deadline_exceeded() {
                 return Err(RemoteError::Network(format!(
-                    "download {}: operation deadline exceeded",
-                    file.name
+                    "download {name}: operation deadline exceeded"
                 )));
             }
             output.seek(SeekFrom::Start(have))?;
@@ -1995,30 +1971,24 @@ impl GoogleDrive {
                 // A full disk or another local failure: retrying the
                 // transfer cannot help, and it is not a network problem.
                 return Err(RemoteError::Local(format!(
-                    "write the download of {}: {error}",
-                    file.name
+                    "write the download of {name}: {error}"
                 )));
             }
             if let Some(CopyFailure::Read(error)) = copied.1 {
                 if self.deadline_exceeded() {
                     return Err(RemoteError::Network(format!(
-                        "download {}: operation deadline exceeded ({error})",
-                        file.name
+                        "download {name}: operation deadline exceeded ({error})"
                     )));
                 }
                 if copied.0 == 0 {
                     failures += 1;
                     if failures >= self.policy.attempts {
-                        return Err(RemoteError::Network(format!(
-                            "download {}: {error}",
-                            file.name
-                        )));
+                        return Err(RemoteError::Network(format!("download {name}: {error}")));
                     }
                     let delay = self.policy.delay(failures);
                     if !self.sleep_before_retry(RequestClass::Download, "body", delay) {
                         return Err(RemoteError::Network(format!(
-                            "download {}: operation deadline exceeded ({error})",
-                            file.name
+                            "download {name}: operation deadline exceeded ({error})"
                         )));
                     }
                 } else {
@@ -2028,8 +1998,7 @@ impl GoogleDrive {
             }
             if copied.0 == 0 && have < size {
                 return Err(RemoteError::Protocol(format!(
-                    "download of {} ended early",
-                    file.name
+                    "download of {name} ended early"
                 )));
             }
         }
@@ -2040,8 +2009,7 @@ impl GoogleDrive {
         if len != size || actual != md5 {
             std::fs::remove_file(dest)?;
             return Err(RemoteError::Integrity(format!(
-                "downloaded {} does not match its Drive size and md5",
-                file.name
+                "downloaded {name} does not match its Drive size and md5"
             )));
         }
         Ok(())
@@ -2502,6 +2470,101 @@ impl GoogleDrive {
             };
         }
         Ok(current)
+    }
+}
+
+impl RemoteProvider for GoogleDrive {
+    fn display_name(&self) -> &'static str {
+        "Google Drive"
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities {
+            reserved_ids: true,
+            resumable_uploads: true,
+            list_md5: true,
+            properties: true,
+        }
+    }
+
+    fn get(&self, id: &str) -> Result<RemoteFile, RemoteError> {
+        GoogleDrive::get(self, id).map(RemoteFile::from)
+    }
+
+    fn list(&self, parent: &str) -> Result<Vec<RemoteFile>, RemoteError> {
+        GoogleDrive::list(self, parent, false)
+            .map(|files| files.into_iter().map(RemoteFile::from).collect())
+    }
+
+    fn reserve_ids(&self, count: usize) -> Result<Vec<String>, RemoteError> {
+        GoogleDrive::generate_ids(self, count)
+    }
+
+    fn create_folder(&self, parent: &str, name: &str, id: &str) -> Result<RemoteFile, RemoteError> {
+        GoogleDrive::create_folder(self, parent, name, id).map(RemoteFile::from)
+    }
+
+    fn upload_small(
+        &self,
+        parent: &str,
+        name: &str,
+        id: &str,
+        bytes: &[u8],
+        props: &BTreeMap<String, String>,
+    ) -> Result<RemoteFile, RemoteError> {
+        GoogleDrive::create_small(self, parent, name, id, bytes, props).map(RemoteFile::from)
+    }
+
+    fn upload_file(
+        &self,
+        parent: &str,
+        name: &str,
+        source: &Path,
+        checkpoint: &mut UploadCheckpoint,
+        persist: &mut dyn FnMut(&UploadCheckpoint) -> std::io::Result<()>,
+    ) -> Result<RemoteFile, RemoteError> {
+        GoogleDrive::upload_file(self, parent, name, source, checkpoint, persist)
+            .map(RemoteFile::from)
+    }
+
+    fn download_range(&self, id: &str, offset: u64, len: u64) -> Result<Vec<u8>, RemoteError> {
+        GoogleDrive::read_range(self, id, offset, len)
+    }
+
+    fn download_bytes(&self, file: &RemoteFile, max_len: u64) -> Result<Vec<u8>, RemoteError> {
+        self.read_small_meta(&file.id, &file.name, file.size, file.md5, max_len)
+    }
+
+    fn download_to(&self, file: &RemoteFile, dest: &Path) -> Result<(), RemoteError> {
+        self.download_to_meta(&file.id, &file.name, file.size, file.md5, dest)
+    }
+
+    fn set_properties(
+        &self,
+        id: &str,
+        props: &BTreeMap<String, String>,
+    ) -> Result<RemoteFile, RemoteError> {
+        GoogleDrive::set_app_properties(self, id, props).map(RemoteFile::from)
+    }
+
+    fn delete(&self, id: &str) -> Result<(), RemoteError> {
+        GoogleDrive::trash(self, id).map(drop)
+    }
+
+    fn retry_policy(&self) -> RetryPolicy {
+        GoogleDrive::retry_policy(self)
+    }
+
+    fn set_retry_policy(&mut self, policy: RetryPolicy) {
+        GoogleDrive::set_retry_policy(self, policy);
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        GoogleDrive::deadline(self)
+    }
+
+    fn set_deadline(&mut self, deadline: Option<Instant>) {
+        GoogleDrive::set_deadline(self, deadline);
     }
 }
 

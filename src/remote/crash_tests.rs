@@ -78,7 +78,7 @@ fn crash_child() {
         drive = drive.with_upload_sizes(RESUMABLE, RESUMABLE);
     }
     let remote = Remote {
-        drive: &drive,
+        provider: &drive,
         folder_id: folder,
         log: &quiet,
     };

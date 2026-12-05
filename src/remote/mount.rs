@@ -29,9 +29,9 @@ use crate::telemetry::{self, Field, Level};
 use super::RemoteError;
 use super::cli::{self, Action, StoreKind};
 use super::config::{Paths, RemoteConfig, RemoteMode, RemoteName};
-use super::gdrive::GoogleDrive;
 use super::lease;
 use super::oauth;
+use super::provider::RemoteProvider;
 use super::state::RemoteState;
 use super::sync::{self, LocalStore, PushReport, Relation, Remote, Watch};
 
@@ -100,7 +100,7 @@ fn note(name: &RemoteName, message: &str) {
 pub(crate) struct Prepared {
     name: RemoteName,
     display: String,
-    drive: GoogleDrive,
+    provider: Box<dyn RemoteProvider>,
     folder_id: String,
     state: RemoteState,
     passphrase: String,
@@ -185,9 +185,9 @@ struct Startup<'a> {
     startup_deadline: Duration,
 }
 
-fn prepare_with(
+fn prepare_with<P: RemoteProvider + 'static>(
     startup: Startup<'_>,
-    mut drive: GoogleDrive,
+    mut provider: P,
     revalidate: impl FnOnce() -> Result<(), String>,
 ) -> Result<Prepared, Failure> {
     let Startup {
@@ -201,20 +201,20 @@ fn prepare_with(
         state_dir,
         startup_deadline,
     } = startup;
-    let policy = drive.retry_policy();
+    let policy = provider.retry_policy();
     if kind == StoreKind::V2 {
-        drive.set_retry_policy(policy.bounded(STARTUP_ATTEMPTS, STARTUP_RETRY_CAP));
-        drive.set_deadline(Some(Instant::now() + startup_deadline));
+        provider.set_retry_policy(policy.bounded(STARTUP_ATTEMPTS, STARTUP_RETRY_CAP));
+        provider.set_deadline(Some(Instant::now() + startup_deadline));
     } else {
         // A first pull is resumable and the mount cannot start offline without
         // it, so it runs under the production retry policy without the short
         // catch-up deadline.
-        drive.set_deadline(None);
+        provider.set_deadline(None);
     }
     let mut online = true;
     let log = |message: &str| note(&name, message);
     let remote = Remote {
-        drive: &drive,
+        provider: &provider,
         folder_id: &folder_id,
         log: &log,
     };
@@ -236,10 +236,10 @@ fn prepare_with(
         }
         Err(RemoteError::Network(error)) if kind == StoreKind::V2 => {
             online = false;
-            offline(&name, &error);
+            offline(&name, provider.display_name(), &error);
         }
         Err(RemoteError::NotFound(_)) if kind != StoreKind::PendingBootstrap => {
-            match drive.get(&folder_id) {
+            match provider.get(&folder_id) {
                 Ok(folder) if !folder.trashed => note(
                     &name,
                     "the remote holds no store yet; the first upload creates it",
@@ -248,13 +248,13 @@ fn prepare_with(
                     return Err(Failure::refused(
                         Class::DriveFolder,
                         format!(
-                            "the Drive folder of remote {name} ({folder_hint}) no longer exists; choose another with `zdrive remote auth --remote {name}`"
+                            "the remote folder of remote {name} ({folder_hint}) no longer exists; choose another with `zdrive remote auth --remote {name}`"
                         ),
                     ));
                 }
                 Err(RemoteError::Network(error)) if kind == StoreKind::V2 => {
                     online = false;
-                    offline(&name, &error);
+                    offline(&name, provider.display_name(), &error);
                 }
                 Err(error) => return Err(refusal(&name, &error)),
             }
@@ -266,19 +266,19 @@ fn prepare_with(
     // Offline, the leases are unreadable as well; fork detection still
     // protects the remote once it is reachable. When bootstrapping, keep
     // the advisory lease check bounded so it cannot stall the mount.
-    if online && drive.deadline().is_none() {
-        drive.set_retry_policy(policy.bounded(STARTUP_ATTEMPTS, STARTUP_RETRY_CAP));
-        drive.set_deadline(Some(Instant::now() + startup_deadline));
+    if online && provider.deadline().is_none() {
+        provider.set_retry_policy(policy.bounded(STARTUP_ATTEMPTS, STARTUP_RETRY_CAP));
+        provider.set_deadline(Some(Instant::now() + startup_deadline));
     }
     let read_only = online
-        .then(|| foreign_lease(&drive, &state, &name))
+        .then(|| foreign_lease(&provider, &state, &name))
         .flatten();
-    drive.set_deadline(None);
-    drive.set_retry_policy(policy.bounded(PUSH_ATTEMPTS, PUSH_RETRY_CAP));
+    provider.set_deadline(None);
+    provider.set_retry_policy(policy.bounded(PUSH_ATTEMPTS, PUSH_RETRY_CAP));
     Ok(Prepared {
         name,
         display,
-        drive,
+        provider: Box::new(provider),
         folder_id,
         state,
         passphrase,
@@ -286,11 +286,11 @@ fn prepare_with(
     })
 }
 
-fn offline(name: &RemoteName, error: &str) {
+fn offline(name: &RemoteName, provider_name: &str, error: &str) {
     offline_event("mount");
     note(
         name,
-        &format!("{error}; mounting offline - changes upload once Google Drive is reachable"),
+        &format!("{error}; mounting offline - changes upload once {provider_name} is reachable"),
     );
 }
 
@@ -355,10 +355,14 @@ fn refusal(name: &RemoteName, error: &RemoteError) -> Failure {
 
 /// Why the mount must stay read-only: another replica renewed its lease
 /// recently. A failed lookup only warns; fork detection still protects.
-fn foreign_lease(drive: &GoogleDrive, state: &RemoteState, name: &RemoteName) -> Option<String> {
+fn foreign_lease<P: RemoteProvider + ?Sized>(
+    provider: &P,
+    state: &RemoteState,
+    name: &RemoteName,
+) -> Option<String> {
     let folder = state.record.layout.as_ref()?.leases.clone();
     match lease::fresh_peers(
-        drive,
+        provider,
         &folder,
         state.record.lease.as_ref(),
         lease::unix_now(),
@@ -392,7 +396,7 @@ impl Prepared {
         let Prepared {
             name,
             display,
-            drive,
+            provider,
             folder_id,
             state,
             read_only,
@@ -416,7 +420,7 @@ impl Prepared {
         let worker = Worker::new(
             name.clone(),
             display.clone(),
-            drive,
+            provider,
             folder_id,
             state,
             inner,
@@ -625,7 +629,7 @@ struct Plan {
 struct Worker {
     name: RemoteName,
     display: String,
-    drive: GoogleDrive,
+    provider: Box<dyn RemoteProvider>,
     folder_id: String,
     state: RemoteState,
     inner: Arc<FsInner>,
@@ -639,7 +643,7 @@ impl Worker {
     fn new(
         name: RemoteName,
         display: String,
-        drive: GoogleDrive,
+        provider: Box<dyn RemoteProvider>,
         folder_id: String,
         state: RemoteState,
         inner: Arc<FsInner>,
@@ -658,7 +662,7 @@ impl Worker {
         Ok(Self {
             name,
             display,
-            drive,
+            provider,
             folder_id,
             state,
             inner,
@@ -684,7 +688,7 @@ impl Worker {
         let Self {
             name,
             display,
-            drive,
+            provider,
             folder_id,
             state,
             inner,
@@ -698,7 +702,7 @@ impl Worker {
         let name = &*name;
         let log = |message: &str| note(name, message);
         let remote = Remote {
-            drive,
+            provider: provider.as_ref(),
             folder_id,
             log: &log,
         };
@@ -735,7 +739,10 @@ impl Worker {
                     match pushed {
                         Ok(report) => {
                             if plan.failing {
-                                note(&self.name, "Google Drive is reachable again");
+                                note(
+                                    &self.name,
+                                    &format!("{} is reachable again", self.provider.display_name()),
+                                );
                                 telemetry::event(Level::Standard, "remote.online", &[]);
                             }
                             self.pushed(&report);
@@ -982,7 +989,7 @@ impl Worker {
             return true;
         };
         let renewed =
-            lease::acquire(&self.drive, &folder, &mut self.state, lease::unix_now()).is_ok();
+            lease::acquire(&self.provider, &folder, &mut self.state, lease::unix_now()).is_ok();
         self.leased |= renewed;
         renewed
     }
@@ -992,7 +999,7 @@ impl Worker {
             return;
         }
         if let Some(record) = &self.state.record.lease
-            && let Err(error) = lease::release(&self.drive, record, lease::unix_now())
+            && let Err(error) = lease::release(&self.provider, record, lease::unix_now())
         {
             note(&self.name, &format!("cannot release the lease: {error}"));
         }

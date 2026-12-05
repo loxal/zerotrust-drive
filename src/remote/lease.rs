@@ -12,7 +12,8 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::gdrive::{DriveFile, GoogleDrive};
+use super::format::MAX_SMALL_FILE;
+use super::provider::{RemoteFile, RemoteProvider};
 use super::state::{LeaseRecord, RemoteState};
 use super::{RemoteError, hex};
 
@@ -41,33 +42,67 @@ pub(crate) struct Peer {
 }
 
 /// The fresh active leases in `folder` other than this replica's own.
-pub(crate) fn fresh_peers(
-    drive: &GoogleDrive,
+pub(crate) fn fresh_peers<P: RemoteProvider + ?Sized>(
+    provider: &P,
     folder: &str,
     own: Option<&LeaseRecord>,
     now: u64,
 ) -> Result<Vec<Peer>, RemoteError> {
     let own = own.map(|lease| lease.file_id.as_str());
-    Ok(drive
-        .list(folder, false)?
-        .iter()
-        .filter(|file| Some(file.id.as_str()) != own)
-        .filter_map(|file| peer(file, now))
-        .collect())
+    let listing = provider.list(folder)?;
+    if provider.capabilities().properties {
+        return Ok(listing
+            .iter()
+            .filter(|file| Some(file.id.as_str()) != own)
+            .filter_map(|file| peer(file, now))
+            .collect());
+    }
+    let mut peers = Vec::new();
+    for file in &listing {
+        if file.is_folder() || !file.name.ends_with(".json") || Some(file.id.as_str()) == own {
+            continue;
+        }
+        let bytes = match provider.download_bytes(file, MAX_SMALL_FILE) {
+            Ok(bytes) => bytes,
+            // Another replica may replace or remove its lease concurrently.
+            Err(RemoteError::NotFound(_) | RemoteError::Integrity(_)) => continue,
+            Err(error) => return Err(error),
+        };
+        if let Some(found) = peer_from_body(&file.name, &bytes, now) {
+            peers.push(found);
+        }
+    }
+    Ok(peers)
 }
 
-fn peer(file: &DriveFile, now: u64) -> Option<Peer> {
-    if file.app_properties.get(STATE).map(String::as_str) != Some(ACTIVE) {
+fn peer(file: &RemoteFile, now: u64) -> Option<Peer> {
+    let state = file.properties.get(STATE).map(String::as_str)?;
+    let beat: u64 = file.properties.get(BEAT)?.parse().ok()?;
+    fresh_peer(&file.name, state, beat, now)
+}
+
+fn peer_from_body(name: &str, bytes: &[u8], now: u64) -> Option<Peer> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let state = value.get(STATE)?.as_str()?;
+    let beat = match value.get(BEAT)? {
+        serde_json::Value::Number(number) => number.as_u64()?,
+        serde_json::Value::String(text) => text.parse().ok()?,
+        _ => return None,
+    };
+    fresh_peer(name, state, beat, now)
+}
+
+fn fresh_peer(name: &str, state: &str, beat: u64, now: u64) -> Option<Peer> {
+    if state != ACTIVE {
         return None;
     }
-    let beat: u64 = file.app_properties.get(BEAT)?.parse().ok()?;
     let fresh = FRESH.as_secs();
     // Clocks drift, so a heartbeat slightly in the future still counts; one
     // far ahead is implausible and must not lock other replicas out.
     if beat > now.saturating_add(fresh) || now.saturating_sub(beat) >= fresh {
         return None;
     }
-    let replica = file.name.strip_suffix(".json").unwrap_or(&file.name);
+    let replica = name.strip_suffix(".json").unwrap_or(name);
     Some(Peer {
         replica: replica.to_string(),
         age: now.saturating_sub(beat),
@@ -81,14 +116,33 @@ fn properties(state: &str, now: u64) -> BTreeMap<String, String> {
     ])
 }
 
+fn lease_body(replica: &str, inline_state: Option<(&str, u64)>) -> Result<Vec<u8>, RemoteError> {
+    let payload = match inline_state {
+        Some((state, now)) => serde_json::json!({
+            "format": FORMAT,
+            "version": 1,
+            "replica": replica,
+            STATE: state,
+            BEAT: now,
+        }),
+        None => serde_json::json!({
+            "format": FORMAT,
+            "version": 1,
+            "replica": replica,
+        }),
+    };
+    serde_json::to_vec(&payload).map_err(|error| RemoteError::Local(error.to_string()))
+}
+
 /// Creates this replica's lease in `folder`, or renews the existing one, as
 /// active.
-pub(crate) fn acquire(
-    drive: &GoogleDrive,
+pub(crate) fn acquire<P: RemoteProvider + ?Sized>(
+    provider: &P,
     folder: &str,
     state: &mut RemoteState,
     now: u64,
 ) -> Result<(), RemoteError> {
+    let uses_props = provider.capabilities().properties;
     let current = state
         .record
         .lease
@@ -97,10 +151,18 @@ pub(crate) fn acquire(
     if let Some(lease) = &current
         && lease.created
     {
-        match heartbeat(drive, lease, now) {
-            // Someone removed it: a new lease replaces it below.
-            Err(RemoteError::NotFound(_)) => {}
-            other => return other,
+        if uses_props {
+            match heartbeat(provider, lease, now) {
+                // Someone removed it: a new lease replaces it below.
+                Err(RemoteError::NotFound(_)) => {}
+                other => return other,
+            }
+        } else {
+            let created = replace_lease_file(provider, lease, ACTIVE, now)?;
+            if let Some(saved) = state.record.lease.as_mut() {
+                saved.file_id = created.id;
+            }
+            return state.save();
         }
     }
     let lease = match current.filter(|lease| !lease.created) {
@@ -108,10 +170,9 @@ pub(crate) fn acquire(
         None => {
             let mut random = [0u8; 16];
             crate::crypto::fill_random(&mut random);
-            let file_id =
-                drive.generate_ids(1)?.into_iter().next().ok_or_else(|| {
-                    RemoteError::Protocol("Drive generated no file id".to_string())
-                })?;
+            let file_id = provider.reserve_ids(1)?.into_iter().next().ok_or_else(|| {
+                RemoteError::Protocol(format!("{} generated no file id", provider.display_name()))
+            })?;
             let lease = LeaseRecord {
                 replica: hex(&random),
                 file_id,
@@ -123,59 +184,103 @@ pub(crate) fn acquire(
             lease
         }
     };
-    let body = serde_json::to_vec(&serde_json::json!({
-        "format": FORMAT,
-        "version": 1,
-        "replica": lease.replica,
-    }))
-    .map_err(|error| RemoteError::Local(error.to_string()))?;
-    drive.create_small(
+    let (body, props) = if uses_props {
+        (lease_body(&lease.replica, None)?, properties(ACTIVE, now))
+    } else {
+        (
+            lease_body(&lease.replica, Some((ACTIVE, now)))?,
+            BTreeMap::new(),
+        )
+    };
+    let created = provider.upload_small(
         folder,
         &format!("{}.json", lease.replica),
         &lease.file_id,
         &body,
-        &properties(ACTIVE, now),
+        &props,
     )?;
     if let Some(saved) = state.record.lease.as_mut() {
+        saved.file_id = created.id;
         saved.created = true;
     }
     state.save()
 }
 
-/// Refreshes an acquired lease's heartbeat.
-pub(crate) fn heartbeat(
-    drive: &GoogleDrive,
+fn replace_lease_file<P: RemoteProvider + ?Sized>(
+    provider: &P,
     lease: &LeaseRecord,
+    lease_state: &str,
     now: u64,
-) -> Result<(), RemoteError> {
-    drive
-        .set_app_properties(&lease.file_id, &properties(ACTIVE, now))
-        .map(drop)
+) -> Result<RemoteFile, RemoteError> {
+    match provider.delete(&lease.file_id) {
+        Ok(()) | Err(RemoteError::NotFound(_)) => {}
+        Err(error) => return Err(error),
+    }
+    let next_id = provider.reserve_ids(1)?.into_iter().next().ok_or_else(|| {
+        RemoteError::Protocol(format!("{} generated no file id", provider.display_name()))
+    })?;
+    let body = lease_body(&lease.replica, Some((lease_state, now)))?;
+    provider.upload_small(
+        &lease.folder,
+        &format!("{}.json", lease.replica),
+        &next_id,
+        &body,
+        &BTreeMap::new(),
+    )
 }
 
-/// Marks an acquired lease released. The file stays: nothing remote is
-/// ever deleted.
-pub(crate) fn release(
-    drive: &GoogleDrive,
+/// Refreshes an acquired lease's heartbeat.
+pub(crate) fn heartbeat<P: RemoteProvider + ?Sized>(
+    provider: &P,
     lease: &LeaseRecord,
     now: u64,
 ) -> Result<(), RemoteError> {
-    drive
-        .set_app_properties(&lease.file_id, &properties(RELEASED, now))
-        .map(drop)
+    if provider.capabilities().properties {
+        provider
+            .set_properties(&lease.file_id, &properties(ACTIVE, now))
+            .map(drop)
+    } else {
+        replace_lease_file(provider, lease, ACTIVE, now).map(drop)
+    }
+}
+
+/// Marks an acquired lease released. On property-capable backends the file
+/// stays; on backends without mutable properties the lease file is deleted.
+pub(crate) fn release<P: RemoteProvider + ?Sized>(
+    provider: &P,
+    lease: &LeaseRecord,
+    now: u64,
+) -> Result<(), RemoteError> {
+    if provider.capabilities().properties {
+        provider
+            .set_properties(&lease.file_id, &properties(RELEASED, now))
+            .map(drop)
+    } else {
+        match provider.delete(&lease.file_id) {
+            Ok(()) | Err(RemoteError::NotFound(_)) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn file(name: &str, props: &[(&str, &str)]) -> DriveFile {
-        serde_json::from_value(serde_json::json!({
-            "id": "lease-id",
-            "name": name,
-            "appProperties": props.iter().copied().collect::<BTreeMap<_, _>>(),
-        }))
-        .unwrap()
+    fn file(name: &str, props: &[(&str, &str)]) -> RemoteFile {
+        RemoteFile {
+            id: "lease-id".to_string(),
+            name: name.to_string(),
+            is_folder: false,
+            size: None,
+            md5: None,
+            parents: Vec::new(),
+            trashed: false,
+            properties: props
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        }
     }
 
     #[test]

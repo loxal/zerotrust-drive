@@ -43,7 +43,7 @@ use super::format::{
     pack_name, parse_pack_header, parse_pack_name, parse_pack_prefix, parse_root_record_name,
     root_record_name,
 };
-use super::gdrive::{DriveFile, GoogleDrive, UploadCheckpoint};
+use super::provider::{RemoteFile, RemoteProvider, UploadCheckpoint};
 use super::state::{
     CompensatedDamaged, KnownLayout, PackCache, PendingLayout, PendingRoot, RemoteState, SyncedHead,
 };
@@ -71,7 +71,7 @@ const MAX_ID_BATCH: usize = 1000;
 
 /// The provider folder a store replicates into.
 pub(crate) struct Remote<'a> {
-    pub(crate) drive: &'a GoogleDrive,
+    pub(crate) provider: &'a dyn RemoteProvider,
     pub(crate) folder_id: &'a str,
     /// Progress and warnings for the operator; never receives secrets.
     pub(crate) log: &'a (dyn Fn(&str) + Sync),
@@ -145,7 +145,7 @@ impl Layout {
 
     /// Whether `listing` of the remote folder still chooses this layout's
     /// marker and holds its `_kdf.json`, both unchanged.
-    fn listed_in(&self, listing: &[DriveFile]) -> bool {
+    fn listed_in(&self, listing: &[RemoteFile]) -> bool {
         chosen_marker(listing)
             .is_some_and(|marker| marker.id == self.marker && marker.md5() == Some(self.marker_md5))
             && listing.iter().any(|file| {
@@ -160,7 +160,7 @@ impl Layout {
 
 /// Concurrent initializations can leave several markers; every client
 /// picks the smallest id.
-fn chosen_marker(listing: &[DriveFile]) -> Option<&DriveFile> {
+fn chosen_marker(listing: &[RemoteFile]) -> Option<&RemoteFile> {
     listing
         .iter()
         .filter(|file| file.name == MARKER_NAME && !file.is_folder())
@@ -168,7 +168,7 @@ fn chosen_marker(listing: &[DriveFile]) -> Option<&DriveFile> {
 }
 
 /// Reads the layout the chosen marker in `listing` commits to.
-fn read_layout(remote: &Remote<'_>, listing: &[DriveFile]) -> Result<Option<Layout>, RemoteError> {
+fn read_layout(remote: &Remote<'_>, listing: &[RemoteFile]) -> Result<Option<Layout>, RemoteError> {
     let Some(chosen) = chosen_marker(listing) else {
         return Ok(None);
     };
@@ -181,15 +181,23 @@ fn read_layout(remote: &Remote<'_>, listing: &[DriveFile]) -> Result<Option<Layo
             "warning: {markers} remote markers exist; using the one with the smallest id"
         ));
     }
-    let bytes = remote.drive.read_small(chosen, MAX_SMALL_FILE)?;
+    let bytes = remote.provider.download_bytes(chosen, MAX_SMALL_FILE)?;
     let marker = Marker::decode(&bytes).map_err(RemoteError::Protocol)?;
     let kdf_md5 = unhex::<16>(&marker.kdf_md5)
         .ok_or_else(|| RemoteError::Protocol("marker names an invalid kdf md5".to_string()))?;
     let kdf_file = match listing.iter().find(|file| file.id == marker.kdf_file_id) {
         Some(file) => file.clone(),
-        None => remote.drive.get(&marker.kdf_file_id)?,
+        None => remote.provider.get(&marker.kdf_file_id)?,
     };
-    if kdf_file.trashed || kdf_file.md5() != Some(kdf_md5) {
+    let kdf_md5_ok = match kdf_file.md5() {
+        Some(md5) => md5 == kdf_md5,
+        None if !remote.provider.capabilities().list_md5 => {
+            let kdf_bytes = remote.provider.download_bytes(&kdf_file, MAX_SMALL_FILE)?;
+            md5_bytes(&kdf_bytes) == kdf_md5
+        }
+        None => false,
+    };
+    if kdf_file.trashed || !kdf_md5_ok {
         return Err(RemoteError::Integrity(format!(
             "the remote {KDF_NAME} does not match its marker"
         )));
@@ -209,19 +217,19 @@ fn read_layout(remote: &Remote<'_>, listing: &[DriveFile]) -> Result<Option<Layo
 /// `packs/`.
 struct Snapshot {
     layout: Layout,
-    roots: Vec<DriveFile>,
-    packs: Option<Vec<DriveFile>>,
+    roots: Vec<RemoteFile>,
+    packs: Option<Vec<RemoteFile>>,
 }
 
-/// Lists folders on one thread each. Drive answers independent listings
-/// concurrently, so several cost about one round trip.
+/// Lists folders on one thread each. Independent listings run concurrently,
+/// so several cost about one round trip.
 fn list_folders<const N: usize>(
-    drive: &GoogleDrive,
+    provider: &dyn RemoteProvider,
     folders: [&str; N],
-) -> [Result<Vec<DriveFile>, RemoteError>; N] {
+) -> [Result<Vec<RemoteFile>, RemoteError>; N] {
     std::thread::scope(|scope| {
         folders
-            .map(|folder| scope.spawn(move || drive.list(folder, false)))
+            .map(|folder| scope.spawn(move || provider.list(folder)))
             .map(join)
     })
 }
@@ -247,13 +255,13 @@ fn snapshot(
         Some(layout) => {
             let (listing, roots, packs) = if with_packs {
                 let [listing, roots, packs] = list_folders(
-                    remote.drive,
+                    remote.provider,
                     [remote.folder_id, &layout.roots, &layout.packs],
                 );
                 (listing?, roots, Some(packs))
             } else {
                 let [listing, roots] =
-                    list_folders(remote.drive, [remote.folder_id, &layout.roots]);
+                    list_folders(remote.provider, [remote.folder_id, &layout.roots]);
                 (listing?, roots, None)
             };
             if layout.listed_in(&listing) {
@@ -265,7 +273,7 @@ fn snapshot(
             }
             listing
         }
-        None => remote.drive.list(remote.folder_id, false)?,
+        None => remote.provider.list(remote.folder_id)?,
     };
     let layout = read_layout(remote, &listing)?;
     remember_layout(state, layout.as_ref())?;
@@ -280,10 +288,10 @@ fn list_layout(
     with_packs: bool,
 ) -> Result<Snapshot, RemoteError> {
     let (roots, packs) = if with_packs {
-        let [roots, packs] = list_folders(remote.drive, [&layout.roots, &layout.packs]);
+        let [roots, packs] = list_folders(remote.provider, [&layout.roots, &layout.packs]);
         (roots?, Some(packs?))
     } else {
-        (remote.drive.list(&layout.roots, false)?, None)
+        (remote.provider.list(&layout.roots)?, None)
     };
     Ok(Snapshot {
         layout,
@@ -296,11 +304,11 @@ fn list_layout(
 fn packs_listing(
     remote: &Remote<'_>,
     layout: &Layout,
-    packs: Option<Vec<DriveFile>>,
-) -> Result<Vec<DriveFile>, RemoteError> {
+    packs: Option<Vec<RemoteFile>>,
+) -> Result<Vec<RemoteFile>, RemoteError> {
     match packs {
         Some(packs) => Ok(packs),
-        None => remote.drive.list(&layout.packs, false),
+        None => remote.provider.list(&layout.packs),
     }
 }
 
@@ -348,10 +356,10 @@ fn confirm_remote_absent(remote: &Remote<'_>, state: &RemoteState) -> Result<(),
         return Ok(());
     };
     if record_present(remote, &synced.record)? {
-        return Err(RemoteError::Network(
-            "Drive does not list the remote marker yet, although this replica synced it; retry shortly"
-                .to_string(),
-        ));
+        return Err(RemoteError::Network(format!(
+            "{} does not list the remote marker yet, although this replica synced it; retry shortly",
+            remote.provider.display_name()
+        )));
     }
     Ok(())
 }
@@ -359,9 +367,12 @@ fn confirm_remote_absent(remote: &Remote<'_>, state: &RemoteState) -> Result<(),
 /// Whether a root record still exists intact, read by id rather than
 /// through a listing that may lag.
 fn record_present(remote: &Remote<'_>, id: &str) -> Result<bool, RemoteError> {
-    match remote.drive.get(id) {
+    match remote.provider.get(id) {
         Ok(file) => Ok(!file.trashed
-            && parse_root_record_name(&file.name).is_some_and(|(_, md5)| file.md5() == Some(md5))),
+            && parse_root_record_name(&file.name).is_some_and(|(_, md5)| {
+                file.md5() == Some(md5)
+                    || (!remote.provider.capabilities().list_md5 && file.md5().is_none())
+            })),
         Err(RemoteError::NotFound(_)) => Ok(false),
         Err(error) => Err(error),
     }
@@ -378,7 +389,7 @@ fn init_layout(
     let pending = match state.record.pending_layout.clone() {
         Some(pending) => pending,
         None => {
-            let ids = generate_ids(remote.drive, 5)?;
+            let ids = generate_ids(remote.provider, 5)?;
             let pending = PendingLayout {
                 packs: ids[0].clone(),
                 roots: ids[1].clone(),
@@ -393,36 +404,47 @@ fn init_layout(
     };
     remote.note("initializing the remote layout");
     let none = BTreeMap::new();
-    let created = std::thread::scope(|scope| {
-        let mut handles: Vec<_> = [
-            (&pending.packs, PACKS_DIR),
-            (&pending.roots, ROOTS_DIR),
-            (&pending.leases, LEASES_DIR),
-        ]
-        .into_iter()
-        .map(|(id, name)| {
-            scope.spawn(move || remote.drive.create_folder(remote.folder_id, name, id))
-        })
-        .collect();
-        handles.push(scope.spawn(|| {
+    let (packs_folder, roots_folder, leases_folder, kdf_file) = std::thread::scope(|scope| {
+        let packs_handle = scope.spawn(|| {
             remote
-                .drive
-                .create_small(remote.folder_id, KDF_NAME, &pending.kdf, kdf_bytes, &none)
-        }));
-        handles.into_iter().map(join).collect::<Vec<_>>()
+                .provider
+                .create_folder(remote.folder_id, PACKS_DIR, &pending.packs)
+        });
+        let roots_handle = scope.spawn(|| {
+            remote
+                .provider
+                .create_folder(remote.folder_id, ROOTS_DIR, &pending.roots)
+        });
+        let leases_handle = scope.spawn(|| {
+            remote
+                .provider
+                .create_folder(remote.folder_id, LEASES_DIR, &pending.leases)
+        });
+        let kdf_handle = scope.spawn(|| {
+            remote
+                .provider
+                .upload_small(remote.folder_id, KDF_NAME, &pending.kdf, kdf_bytes, &none)
+        });
+        (
+            join(packs_handle),
+            join(roots_handle),
+            join(leases_handle),
+            join(kdf_handle),
+        )
     });
-    for result in created {
-        result?;
-    }
+    let packs_folder = packs_folder?;
+    let roots_folder = roots_folder?;
+    let leases_folder = leases_folder?;
+    let kdf_file = kdf_file?;
     let marker = Marker::new(
-        &pending.packs,
-        &pending.roots,
-        &pending.leases,
-        &pending.kdf,
+        &packs_folder.id,
+        &roots_folder.id,
+        &leases_folder.id,
+        &kdf_file.id,
         &md5_bytes(kdf_bytes),
     )
     .encode();
-    remote.drive.create_small(
+    let marker_file = remote.provider.upload_small(
         remote.folder_id,
         MARKER_NAME,
         &pending.marker,
@@ -432,17 +454,17 @@ fn init_layout(
     state.record.pending_layout = None;
     state.save()?;
     let ours = Layout {
-        marker: pending.marker,
+        marker: marker_file.id,
         marker_md5: md5_bytes(&marker),
-        kdf_file: pending.kdf,
+        kdf_file: kdf_file.id,
         kdf_md5: md5_bytes(kdf_bytes),
-        packs: pending.packs,
-        roots: pending.roots,
-        leases: pending.leases,
+        packs: packs_folder.id,
+        roots: roots_folder.id,
+        leases: leases_folder.id,
     };
     // A concurrent initializer's marker with a smaller id wins. Ours counts
     // even while a lagging listing omits it.
-    let listing = remote.drive.list(remote.folder_id, false)?;
+    let listing = remote.provider.list(remote.folder_id)?;
     let layout = match chosen_marker(&listing) {
         Some(chosen) if chosen.id < ours.marker => read_layout(remote, &listing)?.unwrap_or(ours),
         _ => ours,
@@ -451,14 +473,15 @@ fn init_layout(
     Ok(layout)
 }
 
-fn generate_ids(drive: &GoogleDrive, count: usize) -> Result<Vec<String>, RemoteError> {
+fn generate_ids(provider: &dyn RemoteProvider, count: usize) -> Result<Vec<String>, RemoteError> {
     let mut ids = Vec::with_capacity(count);
     while ids.len() < count {
-        let batch = drive.generate_ids((count - ids.len()).min(MAX_ID_BATCH))?;
+        let batch = provider.reserve_ids((count - ids.len()).min(MAX_ID_BATCH))?;
         if batch.is_empty() {
-            return Err(RemoteError::Protocol(
-                "Drive generated no file ids".to_string(),
-            ));
+            return Err(RemoteError::Protocol(format!(
+                "{} generated no file ids",
+                provider.display_name()
+            )));
         }
         ids.extend(batch);
     }
@@ -471,7 +494,7 @@ fn generate_ids(drive: &GoogleDrive, count: usize) -> Result<Vec<String>, Remote
 struct RemoteHead {
     number: u64,
     generation: ObjectRef,
-    record: DriveFile,
+    record: RemoteFile,
     /// Exact record bytes, unless the generation was already known.
     bytes: Option<Vec<u8>>,
     /// Other generations published under the same number: a fork.
@@ -613,7 +636,7 @@ struct RemoteRoots {
 fn remote_head(
     remote: &Remote<'_>,
     layout: &Layout,
-    mut files: Vec<DriveFile>,
+    mut files: Vec<RemoteFile>,
     key: &[u8; 32],
     known: &[KnownRecord],
     on_none_authenticated: Option<fn(String) -> RemoteError>,
@@ -622,7 +645,7 @@ fn remote_head(
         if files.iter().any(|file| file.id == record.id) {
             continue;
         }
-        match remote.drive.get(&record.id) {
+        match remote.provider.get(&record.id) {
             Ok(file) if !file.trashed && file.parents.contains(&layout.roots) => {
                 files.push(file);
             }
@@ -631,8 +654,9 @@ fn remote_head(
         }
     }
     files.sort_by(|left, right| (&left.name, &left.id).cmp(&(&right.name, &right.id)));
+    let list_md5 = remote.provider.capabilities().list_md5;
     let mut damaged = Vec::new();
-    let mut groups: BTreeMap<u64, Vec<DriveFile>> = BTreeMap::new();
+    let mut groups: BTreeMap<u64, Vec<(RemoteFile, [u8; 16])>> = BTreeMap::new();
     for file in files {
         if file.is_folder() {
             continue;
@@ -641,7 +665,8 @@ fn remote_head(
             continue;
         };
         let size = file.size().unwrap_or(0);
-        if file.md5() != Some(md5) || size == 0 || size > MAX_ROOT_RECORD {
+        let md5_ok = file.md5() == Some(md5) || (!list_md5 && file.md5().is_none());
+        if !md5_ok || size == 0 || size > MAX_ROOT_RECORD {
             let record = DamagedRoot {
                 name: file.name,
                 reason: RootDamage::Metadata(None),
@@ -650,14 +675,14 @@ fn remote_head(
             damaged.push(record);
             continue;
         }
-        groups.entry(number).or_default().push(file);
+        groups.entry(number).or_default().push((file, md5));
     }
 
     let mut head: Option<RemoteHead> = None;
     let mut unauthenticated = Vec::new();
     for (number, group) in groups.into_iter().rev() {
         let mut generations = HashSet::new();
-        for file in group {
+        for (file, expected_md5) in group {
             let authenticated = known
                 .iter()
                 .find(|record| record.id == file.id)
@@ -666,7 +691,7 @@ fn remote_head(
             let (generation, bytes) = match authenticated {
                 Some(known) => (known.generation, None),
                 None => {
-                    let bytes = match remote.drive.read_small(&file, MAX_ROOT_RECORD) {
+                    let bytes = match remote.provider.download_bytes(&file, MAX_ROOT_RECORD) {
                         Ok(bytes) => bytes,
                         Err(RemoteError::Integrity(detail)) => {
                             let record = DamagedRoot {
@@ -679,6 +704,17 @@ fn remote_head(
                         }
                         Err(error) => return Err(error),
                     };
+                    if md5_bytes(&bytes) != expected_md5 {
+                        let record = DamagedRoot {
+                            name: file.name,
+                            reason: RootDamage::Metadata(Some(
+                                "downloaded bytes do not match root record name md5".to_string(),
+                            )),
+                        };
+                        remote.note(&record.warning());
+                        damaged.push(record);
+                        continue;
+                    }
                     match replica::decode_root(key, &bytes) {
                         Ok(generation) => (generation, Some(bytes)),
                         Err(error) => {
@@ -737,7 +773,7 @@ fn refuse_forks(head: &RemoteHead) -> Result<(), RemoteError> {
 
 #[derive(Debug)]
 struct RemotePack {
-    file: DriveFile,
+    file: RemoteFile,
     entries: Vec<PackEntry>,
 }
 
@@ -764,17 +800,19 @@ impl RemoteIndex {
 /// push uploads their objects again.
 fn remote_index(
     remote: &Remote<'_>,
-    listing: Vec<DriveFile>,
+    listing: Vec<RemoteFile>,
     state: &RemoteState,
     fresh: bool,
 ) -> Result<RemoteIndex, RemoteError> {
+    let list_md5 = remote.provider.capabilities().list_md5;
     let mut index = RemoteIndex::default();
     let mut files = Vec::new();
     for file in listing {
         let Some((md5, size)) = parse_pack_name(&file.name) else {
             continue;
         };
-        if file.is_folder() || file.md5() != Some(md5) || file.size() != Some(size) {
+        let md5_ok = file.md5() == Some(md5) || (!list_md5 && file.md5().is_none());
+        if file.is_folder() || !md5_ok || file.size() != Some(size) {
             remote.note(&format!(
                 "warning: pack {} does not match its name; ignoring it",
                 file.name
@@ -786,7 +824,7 @@ fn remote_index(
     }
     files.sort_by(|(left, _), (right, _)| (&left.name, &left.id).cmp(&(&right.name, &right.id)));
     let headers = parallel_map(&files, DOWNLOAD_PARALLELISM, &|(file, size)| {
-        pack_entries(remote.drive, state, file, *size, fresh)
+        pack_entries(remote.provider, state, file, *size, fresh)
     });
     first_fatal(&headers)?;
     for ((file, size), result) in files.into_iter().zip(headers) {
@@ -815,9 +853,9 @@ fn remote_index(
 }
 
 fn pack_entries(
-    drive: &GoogleDrive,
+    provider: &dyn RemoteProvider,
     state: &RemoteState,
-    file: &DriveFile,
+    file: &RemoteFile,
     size: u64,
     fresh: bool,
 ) -> Result<Vec<PackEntry>, RemoteError> {
@@ -828,14 +866,14 @@ fn pack_entries(
         return Ok(entries);
     }
     let damaged = |error: String| RemoteError::Integrity(format!("pack {}: {error}", file.name));
-    let mut header = drive.read_range(&file.id, 0, size.min(HEADER_PROBE))?;
+    let mut header = provider.download_range(&file.id, 0, size.min(HEADER_PROBE))?;
     let header_len = pack_header_len(parse_pack_prefix(&header).map_err(damaged)?);
     if header_len > size {
         return Err(damaged("header is longer than the pack".to_string()));
     }
     let probed = header.len() as u64;
     if probed < header_len {
-        header.extend(drive.read_range(&file.id, probed, header_len - probed)?);
+        header.extend(provider.download_range(&file.id, probed, header_len - probed)?);
     }
     header.truncate(header_len as usize);
     let entries = parse_pack_header(&header, size).map_err(damaged)?;
@@ -921,7 +959,7 @@ fn record_synced(
     display: &str,
     number: u64,
     generation: &ObjectRef,
-    record: &DriveFile,
+    record: &RemoteFile,
 ) -> Result<(), RemoteError> {
     let unix_seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1294,7 +1332,7 @@ fn push_unrecorded(
             .filter(|pack| pack.checkpoint.is_none())
             .count()
         + usize::from(record_id_needed);
-    let mut ids = generate_ids(remote.drive, fresh_ids)?;
+    let mut ids = generate_ids(remote.provider, fresh_ids)?;
     let record_id = if record_id_needed { ids.pop() } else { None };
     let mut ids = ids.into_iter();
     let mut resumed = Vec::with_capacity(queued.len());
@@ -1338,7 +1376,7 @@ fn push_unrecorded(
 
     let mut known = known_records(state);
     known.extend(before.as_ref().map(KnownRecord::of));
-    let pre_roots = remote.drive.list(&layout.roots, false)?;
+    let pre_roots = remote.provider.list(&layout.roots)?;
     let current = remote_head(remote, &layout, pre_roots.clone(), local.key, &known, None)?.head;
     if let Some(found) = &current {
         refuse_forks(found)?;
@@ -1410,8 +1448,9 @@ fn push_unrecorded(
 }
 
 fn next_id(ids: &mut impl Iterator<Item = String>) -> Result<String, RemoteError> {
-    ids.next()
-        .ok_or_else(|| RemoteError::Protocol("Drive generated too few file ids".to_string()))
+    ids.next().ok_or_else(|| {
+        RemoteError::Protocol("remote provider generated too few file ids".to_string())
+    })
 }
 
 fn remote_not_behind(found: &RemoteHead, local: &CommitState) -> RemoteError {
@@ -1602,16 +1641,20 @@ fn upload_pack(
         let mut checkpoint = job.checkpoint;
         let mut persist =
             |checkpoint: &UploadCheckpoint| state.save_checkpoint(&job.name, checkpoint);
-        let file = remote.drive.upload_file(
+        let file = remote.provider.upload_file(
             &layout.packs,
             &job.name,
             &job.path,
             &mut checkpoint,
             &mut persist,
         )?;
-        if parse_pack_name(&job.name).map(|(md5, size)| (Some(md5), Some(size)))
-            != Some((file.md5(), file.size()))
-        {
+        let expected = parse_pack_name(&job.name);
+        let list_md5 = remote.provider.capabilities().list_md5;
+        let matches = expected.is_some_and(|(md5, size)| {
+            file.size() == Some(size)
+                && (file.md5() == Some(md5) || (!list_md5 && file.md5().is_none()))
+        });
+        if !matches {
             state.finish_outgoing(&job.name)?;
             return Err(RemoteError::Integrity(format!(
                 "queued pack {} changed on local disk; it is discarded and resealed by the next push",
@@ -1697,14 +1740,14 @@ fn publish_root(
     state: &mut RemoteState,
     head: &LocalHead,
     fresh: Option<String>,
-) -> Result<DriveFile, RemoteError> {
+) -> Result<RemoteFile, RemoteError> {
     let name = root_record_name(head.state.number, &md5_bytes(&head.root_bytes));
     let file_id = match &state.record.pending_root {
         Some(pending) if pending.name == name => pending.file_id.clone(),
         _ => {
             let id = match fresh {
                 Some(id) => id,
-                None => next_id(&mut generate_ids(remote.drive, 1)?.into_iter())?,
+                None => next_id(&mut generate_ids(remote.provider, 1)?.into_iter())?,
             };
             state.record.pending_root = Some(PendingRoot {
                 name: name.clone(),
@@ -1714,7 +1757,7 @@ fn publish_root(
             id
         }
     };
-    let record = remote.drive.create_small(
+    let record = remote.provider.upload_small(
         &layout.roots,
         &name,
         &file_id,
@@ -1739,14 +1782,15 @@ fn concurrent_publication(number: u64) -> RemoteError {
 /// replica published concurrently on a diverging history.
 fn check_intermediate_roots(
     remote: &Remote<'_>,
-    files: &[DriveFile],
+    files: &[RemoteFile],
     key: &[u8; 32],
     before: u64,
     head_number: u64,
     chain: &HashMap<u64, ObjectRef>,
     known: &[KnownRecord],
 ) -> Result<(), RemoteError> {
-    let mut candidates: Vec<(u64, &DriveFile)> = Vec::new();
+    let list_md5 = remote.provider.capabilities().list_md5;
+    let mut candidates: Vec<(u64, &RemoteFile, [u8; 16])> = Vec::new();
     for file in files {
         if file.is_folder() {
             continue;
@@ -1758,15 +1802,16 @@ fn check_intermediate_roots(
             continue;
         }
         let size = file.size().unwrap_or(0);
-        if file.md5() != Some(md5) || size == 0 || size > MAX_ROOT_RECORD {
+        let md5_ok = file.md5() == Some(md5) || (!list_md5 && file.md5().is_none());
+        if !md5_ok || size == 0 || size > MAX_ROOT_RECORD {
             continue;
         }
-        candidates.push((number, file));
+        candidates.push((number, file, md5));
     }
     candidates.sort_by(|left, right| {
         (left.0, &left.1.name, &left.1.id).cmp(&(right.0, &right.1.name, &right.1.id))
     });
-    for (number, file) in candidates {
+    for (number, file, expected_md5) in candidates {
         let authenticated = known.iter().find_map(|record| {
             if record.id != file.id {
                 return None;
@@ -1778,7 +1823,7 @@ fn check_intermediate_roots(
         let generation = match authenticated {
             Some(known) => known.generation,
             None => {
-                let bytes = match remote.drive.read_small(file, MAX_ROOT_RECORD) {
+                let bytes = match remote.provider.download_bytes(file, MAX_ROOT_RECORD) {
                     Ok(bytes) => bytes,
                     Err(RemoteError::Integrity(detail)) => {
                         remote.note(&format!(
@@ -1789,6 +1834,13 @@ fn check_intermediate_roots(
                     }
                     Err(error) => return Err(error),
                 };
+                if md5_bytes(&bytes) != expected_md5 {
+                    remote.note(&format!(
+                        "warning: ignoring damaged root record {}: downloaded bytes do not match root record name md5",
+                        file.name
+                    ));
+                    continue;
+                }
                 match replica::decode_root(key, &bytes) {
                     Ok(generation) => generation,
                     Err(error) => {
@@ -1820,9 +1872,9 @@ fn confirm_root(
     head: &CommitState,
     chain: &HashMap<u64, ObjectRef>,
     known: &[KnownRecord],
-    record: &DriveFile,
+    record: &RemoteFile,
 ) -> Result<(), RemoteError> {
-    let listing = remote.drive.list(&layout.roots, false)?;
+    let listing = remote.provider.list(&layout.roots)?;
     let ours = KnownRecord {
         id: record.id.clone(),
         authenticated: record.md5().map(|md5| Authenticated {
@@ -1849,13 +1901,18 @@ fn confirm_root(
             return Err(concurrent_publication(found.number));
         }
         _ => {
-            let fetched = remote.drive.get(&record.id)?;
-            if fetched.trashed || fetched.md5() != record.md5() {
+            let fetched = remote.provider.get(&record.id)?;
+            let md5_ok = fetched.md5() == record.md5()
+                || (!remote.provider.capabilities().list_md5 && fetched.md5().is_none());
+            if fetched.trashed || !md5_ok {
                 return Err(RemoteError::Integrity(
                     "the new root record is missing after it was created".to_string(),
                 ));
             }
-            remote.note("Drive does not list the new root record yet; it is confirmed by id");
+            remote.note(&format!(
+                "{} does not list the new root record yet; it is confirmed by id",
+                remote.provider.display_name()
+            ));
         }
     }
     check_intermediate_roots(remote, &listing, key, before, head.number, chain, known)
@@ -1967,12 +2024,7 @@ fn pull_unrecorded(
         }
     }
 
-    let index = remote_index(
-        remote,
-        remote.drive.list(&layout.packs, false)?,
-        state,
-        false,
-    )?;
+    let index = remote_index(remote, remote.provider.list(&layout.packs)?, state, false)?;
     let pack_cache = state.load_pack_cache()?;
     let mut fetcher = Fetcher::new(
         remote,
@@ -2494,7 +2546,7 @@ impl<'a> Fetcher<'a> {
 
     fn download(&self, pack: usize) -> Result<(), RemoteError> {
         self.remote
-            .drive
+            .provider
             .download_to(&self.index.packs[pack].file, &self.path(pack))
     }
 
@@ -2800,13 +2852,13 @@ pub(crate) struct RemoteKdf {
 
 /// Reads the exact `_kdf.json` the remote marker commits to.
 pub(crate) fn remote_kdf(remote: &Remote<'_>) -> Result<RemoteKdf, RemoteError> {
-    let listing = remote.drive.list(remote.folder_id, false)?;
+    let listing = remote.provider.list(remote.folder_id)?;
     let layout = read_layout(remote, &listing)?.ok_or_else(no_remote_store)?;
     let file = match listing.iter().find(|file| file.id == layout.kdf_file) {
         Some(file) => file.clone(),
-        None => remote.drive.get(&layout.kdf_file)?,
+        None => remote.provider.get(&layout.kdf_file)?,
     };
-    let bytes = remote.drive.read_small(&file, MAX_SMALL_FILE)?;
+    let bytes = remote.provider.download_bytes(&file, MAX_SMALL_FILE)?;
     if !layout.holds_kdf(&bytes) {
         return Err(RemoteError::Integrity(format!(
             "the remote {KDF_NAME} does not match its marker"
@@ -2819,7 +2871,9 @@ pub(crate) fn remote_kdf(remote: &Remote<'_>) -> Result<RemoteKdf, RemoteError> 
 fn head_bytes(remote: &Remote<'_>, head: &RemoteHead) -> Result<Vec<u8>, RemoteError> {
     match &head.bytes {
         Some(bytes) => Ok(bytes.clone()),
-        None => remote.drive.read_small(&head.record, MAX_ROOT_RECORD),
+        None => remote
+            .provider
+            .download_bytes(&head.record, MAX_ROOT_RECORD),
     }
 }
 
@@ -2867,7 +2921,7 @@ fn bootstrap_unrecorded(
             ..PullReport::default()
         });
     }
-    let roots = remote.drive.list(&layout.roots, false)?;
+    let roots = remote.provider.list(&layout.roots)?;
     let found = remote_head(
         remote,
         layout,
@@ -2899,12 +2953,7 @@ fn bootstrap_unrecorded(
     }
     replica::prepare_bootstrap(base, kdf_bytes)?;
     let pin = V2NamespacePin::capture(base)?;
-    let index = remote_index(
-        remote,
-        remote.drive.list(&layout.packs, false)?,
-        state,
-        false,
-    )?;
+    let index = remote_index(remote, remote.provider.list(&layout.packs)?, state, false)?;
     let mut fetcher = Fetcher::new(
         remote,
         &index,
@@ -3147,7 +3196,7 @@ pub(crate) fn verify(
     state: &RemoteState,
     full: bool,
 ) -> Result<VerifyReport, RemoteError> {
-    let listing = remote.drive.list(remote.folder_id, false)?;
+    let listing = remote.provider.list(remote.folder_id)?;
     let layout = read_layout(remote, &listing)?.ok_or_else(no_remote_store)?;
     if !layout.holds_kdf(local.kdf_bytes) {
         return Err(RemoteError::Diverged(
@@ -3167,7 +3216,7 @@ pub(crate) fn verify(
         {
             continue;
         }
-        match remote.drive.get(id) {
+        match remote.provider.get(id) {
             Ok(folder)
                 if folder.is_folder()
                     && !folder.trashed
@@ -3192,7 +3241,7 @@ pub(crate) fn verify(
     let roots = remote_head(
         remote,
         &layout,
-        remote.drive.list(&layout.roots, false)?,
+        remote.provider.list(&layout.roots)?,
         local.key,
         &known,
         None,
@@ -3201,12 +3250,7 @@ pub(crate) fn verify(
         report.problems.push(damaged.problem());
     }
     let found = roots.head;
-    let index = remote_index(
-        remote,
-        remote.drive.list(&layout.packs, false)?,
-        state,
-        true,
-    )?;
+    let index = remote_index(remote, remote.provider.list(&layout.packs)?, state, true)?;
     report.packs = index.packs.len();
     report.bytes = index.bytes;
     for name in &index.damaged {
@@ -3262,7 +3306,7 @@ pub(crate) fn verify(
         let packs: Vec<&RemotePack> = index.packs.iter().collect();
         let results = parallel_map(&packs, DOWNLOAD_PARALLELISM, &|pack| {
             verify_pack(
-                remote.drive,
+                remote.provider,
                 pack,
                 &incoming.join(format!("{}.zpk", pack.file.id)),
             )
@@ -3280,12 +3324,12 @@ pub(crate) fn verify(
 
 /// Downloads one pack, checks every entry's digest, and deletes the copy.
 fn verify_pack(
-    drive: &GoogleDrive,
+    provider: &dyn RemoteProvider,
     pack: &RemotePack,
     path: &Path,
 ) -> Result<Vec<String>, RemoteError> {
     let result = (|| -> Result<Vec<String>, RemoteError> {
-        drive.download_to(&pack.file, path)?;
+        provider.download_to(&pack.file, path)?;
         let file = File::open(path)?;
         let mut problems = Vec::new();
         for entry in &pack.entries {

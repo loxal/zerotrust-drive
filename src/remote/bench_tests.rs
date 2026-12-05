@@ -43,6 +43,7 @@ use crate::remote::TestDir;
 use crate::remote::cli::Action;
 use crate::remote::cli::live::{Account, Live, check_mirror, empty_replica};
 use crate::remote::config::test_kdf;
+use crate::remote::gdrive::GoogleDrive;
 use crate::remote::sync::tests::{PASSPHRASE, Store, content};
 use crate::v2;
 
@@ -662,7 +663,7 @@ fn bench_edits() {
                 let prepared = Prepared {
                     name,
                     display: "bench-store".to_string(),
-                    drive: live.client(),
+                    provider: Box::new(live.client()),
                     folder_id: live.folder.clone(),
                     state,
                     passphrase: PASSPHRASE.to_string(),

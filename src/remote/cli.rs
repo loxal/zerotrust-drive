@@ -665,7 +665,7 @@ pub(crate) fn authorize(
         return Ok(Authorized { lines, store: None });
     }
     let remote = Remote {
-        drive: &drive,
+        provider: &drive,
         folder_id: &folder.id,
         log: &note,
     };
@@ -873,7 +873,7 @@ pub(crate) fn store_command(
     let drive = open_drive(client, &paths, &config, &name, Some(&passphrase))
         .map_err(|error| error.to_string())?;
     let remote = Remote {
-        drive: &drive,
+        provider: &drive,
         folder_id: &config.folder_id,
         log: &note,
     };

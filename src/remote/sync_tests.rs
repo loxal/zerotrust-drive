@@ -7,7 +7,7 @@ use crate::fs::{DirChild, DiskIndex, InodeEntry, InodeKind};
 use crate::remote::TestDir;
 use crate::remote::config::test_kdf;
 use crate::remote::fake::{FakeDrive, Fault, Op, REFRESH_TOKEN, ROOT_ID};
-use crate::remote::gdrive::FOLDER_MIME;
+use crate::remote::gdrive::{FOLDER_MIME, GoogleDrive};
 use crate::remote::oauth::{Endpoints, RefreshTokenSource, test_client};
 
 pub(crate) const PASSPHRASE: &str = "sync-test-passphrase";
@@ -60,7 +60,7 @@ impl Env {
 
     pub(crate) fn remote(&self) -> Remote<'_> {
         Remote {
-            drive: &self.drive,
+            provider: &self.drive,
             folder_id: &self.folder,
             log: &quiet,
         }
@@ -228,7 +228,7 @@ impl Store {
     }
 
     /// Re-reads the head and files after a pull.
-    fn reload(&mut self) {
+    pub(crate) fn reload(&mut self) {
         let (index, head) = v2::load(&self.base, &self.key).unwrap();
         self.head = head;
         self.files = index
@@ -610,7 +610,7 @@ fn a_damaged_pack_is_reported_and_its_objects_are_uploaded_again() {
         let notes: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let log = |message: &str| lock(&notes).push(message.to_string());
         let remote = Remote {
-            drive: &env.drive,
+            provider: &env.drive,
             folder_id: &env.folder,
             log: &log,
         };
@@ -1111,7 +1111,7 @@ fn a_revoked_grant_fails_as_auth_and_changes_nothing() {
         FakeDrive::fast_policy(),
     );
     let remote = Remote {
-        drive: &revoked,
+        provider: &revoked,
         folder_id: &env.folder,
         log: &quiet,
     };
@@ -1361,7 +1361,7 @@ fn an_intermediate_record_on_the_same_lineage_does_not_diverge() {
     // Direct helper checks: a matching KnownRecord skips the download, a
     // damaged record is ignored, and an unauthenticatable record is ignored
     // with a warning rather than blocking replication.
-    let listing = env.drive.list(&roots, false).unwrap();
+    let listing = RemoteProvider::list(&env.drive, &roots).unwrap();
     let origin_record = listing
         .iter()
         .find(|file| {
@@ -1413,7 +1413,7 @@ fn an_intermediate_record_on_the_same_lineage_does_not_diverge() {
         None,
         b"truncated-or-mismatched",
     );
-    let listing_with_damaged = env.drive.list(&roots, false).unwrap();
+    let listing_with_damaged = RemoteProvider::list(&env.drive, &roots).unwrap();
     check_intermediate_roots(
         &env.remote(),
         &listing_with_damaged,
@@ -1431,11 +1431,11 @@ fn an_intermediate_record_on_the_same_lineage_does_not_diverge() {
     let bogus = b"not-an-authenticated-root-record";
     let bogus_name = root_record_name(mid_number, &md5_bytes(bogus));
     env.fake.insert(&roots, &bogus_name, None, bogus);
-    let listing_with_bogus = env.drive.list(&roots, false).unwrap();
+    let listing_with_bogus = RemoteProvider::list(&env.drive, &roots).unwrap();
     let notes: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let log = |message: &str| lock(&notes).push(message.to_string());
     let remote = Remote {
-        drive: &env.drive,
+        provider: &env.drive,
         folder_id: &env.folder,
         log: &log,
     };
@@ -1614,7 +1614,7 @@ fn bootstrap_under_low_nofile_child() {
     let tokens = RefreshTokenSource::new(test_client(), REFRESH_TOKEN.to_string(), &endpoints);
     let drive = GoogleDrive::with_endpoint(base_url, Box::new(tokens), FakeDrive::fast_policy());
     let remote = Remote {
-        drive: &drive,
+        provider: &drive,
         folder_id: folder,
         log: &quiet,
     };
@@ -1696,7 +1696,7 @@ fn unauthenticatable_top_root_record_is_skipped_and_reported() {
         let notes: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let log = |message: &str| lock(&notes).push(message.to_string());
         let remote = Remote {
-            drive: &env.drive,
+            provider: &env.drive,
             folder_id: &env.folder,
             log: &log,
         };
@@ -1876,7 +1876,7 @@ fn bootstrap_with_wrong_passphrase_still_fails_with_auth_when_no_root_authentica
     let notes: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let log = |message: &str| lock(&notes).push(message.to_string());
     let remote = Remote {
-        drive: &env.drive,
+        provider: &env.drive,
         folder_id: &env.folder,
         log: &log,
     };

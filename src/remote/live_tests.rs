@@ -127,7 +127,7 @@ impl Live {
 
     fn remote(&self) -> Remote<'_> {
         Remote {
-            drive: &self.drive,
+            provider: &self.drive,
             folder_id: &self.folder,
             log: &progress,
         }

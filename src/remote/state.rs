@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::format::{parse_pack_name, valid_file_id};
-use super::gdrive::UploadCheckpoint;
+use super::provider::UploadCheckpoint;
 use super::{RemoteError, ensure_private_dir, read_private_file, unhex, write_private_file};
 
 const STATE_FORMAT: &str = "zerotrust-drive-remote-state";
