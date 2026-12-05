@@ -236,7 +236,7 @@ impl Record {
 }
 
 /// `YYYY-MM-DD HH:MM UTC`.
-fn utc_text(secs: u64) -> String {
+pub(crate) fn utc_text(secs: u64) -> String {
     let secs = i64::try_from(secs).unwrap_or(i64::MAX);
     let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     let (year, month, day) = crate::telemetry::system::civil_from_days(days);

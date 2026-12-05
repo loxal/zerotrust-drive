@@ -21,8 +21,8 @@ const ID_BATCH: usize = 1000;
 /// Above this many missing synced items at once (that are also more than a
 /// tenth of the index), Drive deletions are held for review.
 const MASS_DELETION: u64 = 50;
-/// With at least this many synced items, losing all of them at once is
-/// held as well.
+/// With at least this many synced items, losing all or nearly all of them
+/// (at least 90%) at once is held as well.
 const ALL_GONE_MIN: u64 = 10;
 /// Drive items inspected below a folder before binning it in one step.
 const SUBTREE_CHECK_LIMIT: usize = 10_000;
@@ -205,9 +205,10 @@ impl Cycle<'_> {
 
     /// Whether to hold this cycle's Drive deletions for review: more than
     /// [`MASS_DELETION`] items that are also more than a tenth of the
-    /// index, every one of at least [`ALL_GONE_MIN`] items, or any number
-    /// while the local folder may not be the one that was synced. An
-    /// emptied, replaced or unmounted folder must not empty Drive.
+    /// index, at least 90% (including all) of [`ALL_GONE_MIN`] or more
+    /// items, or any number while the local folder may not be the one that
+    /// was synced. An emptied, replaced or unmounted folder must not empty
+    /// Drive.
     fn hold_deletions(&mut self, missing: &BTreeSet<String>) -> bool {
         let count = missing.len() as u64;
         if count == 0 {
@@ -218,7 +219,9 @@ impl Cycle<'_> {
             format!("the local folder may not be the one that was synced: {unbound}")
         } else if total >= ALL_GONE_MIN && count == total {
             "every synced item is missing, as when the folder was emptied, replaced or is an unmounted mount point".to_string()
-        } else if count > MASS_DELETION && count * 10 > total {
+        } else if (total >= ALL_GONE_MIN && count.saturating_mul(10) >= total.saturating_mul(9))
+            || (count > MASS_DELETION && count.saturating_mul(10) > total)
+        {
             format!("{count} of {total} synced items are missing at once")
         } else {
             return false;

@@ -447,6 +447,7 @@ pub(crate) fn status(
             .and_then(|restarts| restarts.parse().ok()),
         outdated,
         refusal: None,
+        cycle: None,
     })
 }
 
@@ -866,6 +867,7 @@ WantedBy=default.target
                 restarts: Some(2),
                 outdated: false,
                 refusal: None,
+                cycle: None,
             }
         );
         let wants = wants_dir(&host);

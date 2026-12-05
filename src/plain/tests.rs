@@ -1366,3 +1366,77 @@ fn conflict_and_trash_names() {
     }
     assert!(!local::ignored(".zshrc"));
 }
+
+#[test]
+fn office_and_editor_lock_and_swap_files_are_neither_uploaded_nor_downloaded() {
+    let env = Env::new();
+    let a = env.replica("lock-a");
+    let b = env.replica("lock-b");
+    a.write("a.docx", b"document");
+    a.write("~$a.docx", b"word lock");
+    a.write(".~lock.a.docx#", b"libreoffice lock");
+    a.write(".a.docx.swp", b"vim swap");
+    a.write(".a.docx.swo", b"vim swap 2");
+    a.write(".a.docx.swx", b"vim swap probe");
+    a.write("Icon\r", b"finder icon");
+    a.write(".Trashes/trashed.txt", b"mac trash");
+    a.write(".TemporaryItems/tmp.txt", b"mac temp");
+    // Foreign lock and swap files already on Drive must never be downloaded or binned.
+    let remote_lock = env.remote_file("", "~$remote.docx", b"other host lock");
+    let remote_swap = env.remote_file("", ".remote.swp", b"other host swap");
+
+    let report_a = a.sync(&env.drive);
+    assert_eq!(
+        (report_a.uploaded, report_a.downloaded),
+        (1, 0),
+        "{report_a:?}"
+    );
+    let remote_names: Vec<String> = env
+        .fake
+        .files()
+        .into_iter()
+        .filter(|file| !file.trashed && file.id != env.folder)
+        .map(|file| file.name)
+        .collect();
+    assert!(
+        remote_names.contains(&"a.docx".to_string()),
+        "{remote_names:?}"
+    );
+    assert!(remote_names.contains(&"~$remote.docx".to_string()));
+    assert!(remote_names.contains(&".remote.swp".to_string()));
+    for local_only in [
+        "~$a.docx",
+        ".~lock.a.docx#",
+        ".a.docx.swp",
+        ".a.docx.swo",
+        ".a.docx.swx",
+        "Icon\r",
+        ".Trashes",
+        ".TemporaryItems",
+    ] {
+        assert!(
+            !remote_names.contains(&local_only.to_string()),
+            "{local_only:?} must not be uploaded: {remote_names:?}"
+        );
+    }
+    assert!(
+        a.path("~$a.docx").exists(),
+        "local lock file stays untouched"
+    );
+    assert!(!a.path("~$remote.docx").exists());
+    assert!(!a.path(".remote.swp").exists());
+
+    let report_b = b.sync(&env.drive);
+    assert_eq!(
+        (report_b.uploaded, report_b.downloaded),
+        (0, 1),
+        "{report_b:?}"
+    );
+    assert_eq!(b.read("a.docx"), b"document");
+    assert!(!b.path("~$remote.docx").exists());
+    assert!(!b.path(".remote.swp").exists());
+    // Remote ignored files were never binned.
+    let files = env.fake.files();
+    assert!(files.iter().any(|f| f.id == remote_lock && !f.trashed));
+    assert!(files.iter().any(|f| f.id == remote_swap && !f.trashed));
+}

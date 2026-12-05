@@ -21,8 +21,6 @@
   desktop's `.gdoc`) or an opt-in export.
 * A Drive folder kept because it held items zdrive does not sync is forgotten locally; a later
   full relisting (an expired changes token) brings it back as an empty local folder.
-* `zdrive doctor` does not show held deletions; only the sync's log and service status do.
-  Persist the count in the plain state and report it.
 * Rerun the telemetry overhead benchmark (README "Telemetry > Overhead") on a quiet host: on a
   shared host at load 11-15 the 0.18.0 result was inconclusive against the declared 3% (`standard`)
   and 5% (`full`) margins. Same arms, workloads and pairing; more repeats if the spread stays wide.

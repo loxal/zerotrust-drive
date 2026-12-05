@@ -10,6 +10,7 @@
 
 pub(crate) mod cli;
 pub(crate) mod custody;
+pub(crate) mod cycle;
 pub(crate) mod definition;
 pub(crate) mod launchd;
 pub(crate) mod notify;
@@ -406,6 +407,8 @@ pub(crate) struct ServiceStatus {
     /// The last refusal, or why its record cannot be read: the instance
     /// stays stopped until it is installed again.
     pub(crate) refusal: Option<Result<crate::refusal::Record, String>>,
+    /// The last plain-sync cycle record, or why it cannot be read.
+    pub(crate) cycle: Option<Result<cycle::CycleRecord, String>>,
 }
 
 impl ServiceStatus {
@@ -418,6 +421,20 @@ impl ServiceStatus {
                 "its last refusal cannot be read ({error}); `zdrive service install --name {}` clears it",
                 self.name
             )),
+            None => {}
+        }
+        match &self.cycle {
+            Some(Ok(record)) => {
+                if let Some(held) = record.held_advice() {
+                    lines.push(held);
+                }
+                if let Some(failure) = record.failure_advice() {
+                    lines.push(failure);
+                }
+            }
+            Some(Err(error)) => {
+                lines.push(format!("its last sync status cannot be read ({error})"))
+            }
             None => {}
         }
         if self.outdated {
@@ -443,6 +460,17 @@ impl ServiceStatus {
         if let Some(restarts) = self.restarts {
             parts.push(format!("{restarts} restarts"));
         }
+        if let Some(Ok(record)) = &self.cycle {
+            if record.held_deletions > 0 {
+                parts.push(format!("{} deletion(s) held", record.held_deletions));
+            }
+            if !record.ok && record.consecutive_failures >= cycle::FAILURE_ADVICE_THRESHOLD {
+                parts.push(format!(
+                    "{} consecutive sync failures",
+                    record.consecutive_failures
+                ));
+            }
+        }
         if !self.installed {
             parts.push("auto-start not installed".to_string());
         }
@@ -464,6 +492,7 @@ pub(crate) fn install_on(
     custody::ensure_ready(host, def)?;
     let mut lines = binary_warnings(binary, &std::env::temp_dir());
     lines.extend(cleared_refusal(host, &def.name)?);
+    let _ = cycle::clear(&host.paths, &def.name)?;
     lines.extend(match host.platform {
         Platform::MacOs => launchd::install(host, def, &binary_text, runner)?,
         Platform::Linux => systemd::install(host, def, &binary_text, runner)?,
@@ -501,6 +530,7 @@ pub(crate) fn uninstall_on(
         Platform::Linux => systemd::uninstall(host, name, runner)?,
     };
     lines.extend(cleared_refusal(host, name)?);
+    let _ = cycle::clear(&host.paths, name)?;
     if purge {
         let own_passphrase_file = match Definition::load(&host.paths, name) {
             Ok(def) => match def.instance {
@@ -552,6 +582,18 @@ pub(crate) fn status_on(
         Platform::Linux => systemd::status(host, name, runner),
     }?;
     status.refusal = crate::refusal::read(&host.paths, name).transpose();
+    let mut cycle = cycle::read(&host.paths, name).transpose();
+    if let Some(Ok(record)) = cycle.as_mut()
+        && record.held_deletions > 0
+        && record.rerun.is_none()
+        && let Ok(Definition {
+            instance: definition::Instance::Plain { remote, local_dir },
+            ..
+        }) = Definition::load(&host.paths, name)
+    {
+        record.rerun = Some(crate::plain::cli::rerun_command(&remote, &local_dir));
+    }
+    status.cycle = cycle;
     Ok(status)
 }
 
@@ -751,6 +793,7 @@ mod tests {
             restarts: None,
             outdated: false,
             refusal: None,
+            cycle: None,
         };
         assert_eq!(
             status.summary(),

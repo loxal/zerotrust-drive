@@ -98,11 +98,7 @@ fn sync(args: &SyncArgs) -> Result<(usize, bool), Failure> {
         options.local_dir.display(),
         config.folder_hint
     ));
-    let rerun = format!(
-        "zdrive sync --remote {} --dir {}",
-        name.as_str(),
-        crate::service::shell_path(&options.local_dir)
-    );
+    let rerun = rerun_command(name.as_str(), &options.local_dir);
 
     if !args.watch {
         let result = super::sync_once(&drive, &options);
@@ -116,12 +112,25 @@ fn sync(args: &SyncArgs) -> Result<(usize, bool), Failure> {
     let mut last_errors = 0;
     let mut last_held = 0;
     let service_mode = args.run.service;
+    let mut cycle_recorder = args
+        .run
+        .telemetry_instance
+        .as_deref()
+        .filter(|instance| service_mode && service::definition::validate_name(instance).is_ok())
+        .map(|instance| {
+            service::cycle::CycleRecorder::new(paths.clone(), instance.to_string(), rerun.clone())
+        });
     super::watch_until_signalled(
         &drive,
         &options,
         Duration::from_secs(args.interval),
         &mut |result| {
             record(result);
+            if let Some(recorder) = cycle_recorder.as_mut()
+                && let Err(error) = recorder.record(result)
+            {
+                eprintln!("zerotrust-drive: warning: cannot record sync status: {error}");
+            }
             match result {
                 Ok(report) => {
                     // Quiet cycles every few seconds would only grow the
@@ -223,14 +232,7 @@ pub(crate) fn initial_sync(
     record(&result);
     let report = result?;
     let mut lines = vec![summary(&report)];
-    if let Some(held) = held_warning(
-        &report,
-        &format!(
-            "zdrive sync --remote {} --dir {}",
-            name.as_str(),
-            crate::service::shell_path(dir)
-        ),
-    ) {
+    if let Some(held) = held_warning(&report, &rerun_command(name.as_str(), dir)) {
         lines.push(held);
     }
     if !report.errors.is_empty() {
@@ -493,17 +495,28 @@ fn show_progress(progress: &Progress) {
     let _ = service::notify::status(&line);
 }
 
+/// Command prefix that runs one plain sync cycle for `remote` and `local_dir`.
+pub(crate) fn rerun_command(remote: &str, local_dir: &Path) -> String {
+    format!(
+        "zdrive sync --remote {remote} --dir {}",
+        crate::service::shell_path(local_dir)
+    )
+}
+
+/// Human-readable explanation of held deletions and the command that applies
+/// them after review.
+pub(crate) fn held_warning_parts(count: u64, reason: Option<&str>, rerun: &str) -> String {
+    format!(
+        "{count} item(s) missing locally were NOT moved to the Drive bin: {}. Restore them, or if you deleted them on purpose, run: {rerun} --allow-deletions {count}",
+        reason.unwrap_or("too many at once"),
+    )
+}
+
 /// Why missing items were not binned on Drive, and the command that bins
 /// them after a review.
 fn held_warning(report: &CycleReport, rerun: &str) -> Option<String> {
-    (report.held_deletions > 0).then(|| {
-        format!(
-            "{} item(s) missing locally were NOT moved to the Drive bin: {}. Restore them, or if you deleted them on purpose, run: {rerun} --allow-deletions {}",
-            report.held_deletions,
-            report.held_reason.as_deref().unwrap_or("too many at once"),
-            report.held_deletions
-        )
-    })
+    (report.held_deletions > 0)
+        .then(|| held_warning_parts(report.held_deletions, report.held_reason.as_deref(), rerun))
 }
 
 fn print_report(report: &CycleReport, rerun: &str) {

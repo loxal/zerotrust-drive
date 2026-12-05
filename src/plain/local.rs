@@ -34,10 +34,22 @@ pub(crate) const ROOT_ID_FILE: &str = ".zdrive-root-id";
 /// Longest `.zdrive-root-id` content read back.
 const MAX_ROOT_ID: u64 = 128;
 
-/// Names neither side syncs: Finder metadata, AppleDouble files and
-/// zdrive's own working files.
+/// Names neither side syncs: macOS Finder metadata (`.DS_Store`, `._*`,
+/// `Icon\r`, `.Trashes`, `.TemporaryItems`), Office and Vim lock/swap
+/// files (`~$*`, `.~lock.*#`, `.*.swp`, `.*.swo`, `.*.swx`), and zdrive's
+/// own `.zdrive-*` working files.
 pub(crate) fn ignored(name: &str) -> bool {
-    name == ".DS_Store" || name.starts_with("._") || name.starts_with(OWN_PREFIX)
+    name == ".DS_Store"
+        || name == "Icon\r"
+        || name == ".Trashes"
+        || name == ".TemporaryItems"
+        || name.starts_with("._")
+        || name.starts_with(OWN_PREFIX)
+        || name.starts_with("~$")
+        || (name.starts_with(".~lock.") && name.ends_with('#'))
+        || name.strip_prefix('.').is_some_and(|rest| {
+            rest.ends_with(".swp") || rest.ends_with(".swo") || rest.ends_with(".swx")
+        })
 }
 
 /// Whether a Drive name can be a single local path component.
@@ -718,4 +730,52 @@ pub(crate) fn recover_debris(root: &Path, debris: &[String], trash: &mut Trash<'
         }
     }
     errors
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ignored;
+
+    #[test]
+    fn ignored_matches_finder_office_vim_and_own_artifacts_only() {
+        for name in [
+            ".DS_Store",
+            "._report.docx",
+            ".zdrive-tmp-1.2",
+            ".zdrive-root-id",
+            "~$report.docx",
+            "~$budget.xlsx",
+            ".~lock.report.odt#",
+            ".notes.swp",
+            ".notes.swo",
+            ".notes.swx",
+            "Icon\r",
+            ".Trashes",
+            ".TemporaryItems",
+        ] {
+            assert!(ignored(name), "{name:?} should be ignored");
+        }
+        // Near-misses and ordinary user files must never be ignored.
+        for name in [
+            "report.docx",
+            "~report.docx",
+            "report~$1.docx",
+            ".~lock.report.odt",
+            "~lock.report.odt#",
+            "notes.swp",
+            "notes.swo",
+            "notes.swx",
+            ".swp",
+            ".notes.swp.bak",
+            "Icon",
+            "Icon.png",
+            "Trashes",
+            "TemporaryItems",
+            "draft.tmp",
+            "#notes#",
+            ".zshrc",
+        ] {
+            assert!(!ignored(name), "{name:?} must not be ignored");
+        }
+    }
 }

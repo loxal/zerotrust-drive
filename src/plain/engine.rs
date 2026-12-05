@@ -511,6 +511,18 @@ impl<'a> Session<'a> {
         if let Err(fatal) = cycle.bind_root(&scan) {
             return Err(cycle.abort(fatal));
         }
+        // Entries whose path now matches an ignore rule (synced by an older
+        // zdrive) simply stop syncing without being deleted on either side.
+        let ignored_paths: Vec<String> = cycle
+            .state
+            .entries()
+            .keys()
+            .filter(|rel| rel.split('/').any(local::ignored))
+            .cloned()
+            .collect();
+        for rel in ignored_paths {
+            cycle.state.remove(&rel);
+        }
         cycle.adopt_scan(&scan);
         let remote_started = Instant::now();
         let (latest, token, bootstrap) = match cycle.fetch_delta() {
@@ -534,6 +546,25 @@ impl<'a> Session<'a> {
         }
         cycle.state.start_page_token = Some(token);
         cycle.state.retry = std::mem::take(&mut cycle.retry);
+        cycle.state.held = if cycle.report.held_deletions > 0 {
+            let since = cycle
+                .state
+                .held
+                .as_ref()
+                .filter(|previous| previous.count > 0)
+                .map_or(cycle.now, |previous| previous.since);
+            Some(state::Held {
+                count: cycle.report.held_deletions,
+                reason: cycle
+                    .report
+                    .held_reason
+                    .clone()
+                    .unwrap_or_else(|| "too many at once".to_string()),
+                since,
+            })
+        } else {
+            None
+        };
         cycle.save()?;
         let mut report = cycle.report;
         report.scanned = scan.items.len() as u64;

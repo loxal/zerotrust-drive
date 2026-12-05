@@ -627,6 +627,7 @@ mod tests {
                 restarts: None,
                 outdated: false,
                 refusal: None,
+                cycle: None,
             }
         );
 

@@ -20,7 +20,7 @@ pub(crate) const STATE_FORMAT: &str = "zerotrust-drive-plain-state";
 /// an older zdrive refuses rather than dropping what it cannot keep.
 pub(crate) const STATE_VERSION: u32 = 2;
 const OLDEST_STATE_VERSION: u32 = 1;
-const MAX_STATE_BYTES: u64 = 1 << 30;
+pub(crate) const MAX_STATE_BYTES: u64 = 1 << 30;
 
 fn is_false(value: &bool) -> bool {
     !*value
@@ -51,6 +51,16 @@ pub(crate) struct Entry {
     /// name (a duplicate or a name that cannot be a local one).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) remote_name: Option<String>,
+}
+
+/// Missing items whose deletion on Drive was held back by the mass-deletion
+/// guard on the last finished cycle.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Held {
+    pub(crate) count: u64,
+    pub(crate) reason: String,
+    /// Unix seconds when the current non-zero hold began.
+    pub(crate) since: i64,
 }
 
 /// An item Drive refuses this account a step on: tried again after `until`
@@ -145,6 +155,10 @@ pub(crate) struct State {
     /// see. Nothing below them is synced.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(crate) excluded: BTreeSet<String>,
+    /// Deletions held back by the mass-deletion guard on the last finished
+    /// cycle; cleared once a cycle finishes with none held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) held: Option<Held>,
     #[serde(skip)]
     by_id: HashMap<String, String>,
     #[serde(skip)]
@@ -370,6 +384,7 @@ pub(crate) fn open(options: &PlainOptions) -> Result<(State, File), String> {
             root_id: None,
             parked: BTreeMap::new(),
             excluded: BTreeSet::new(),
+            held: None,
             by_id: HashMap::new(),
             path: options.state_file.clone(),
             saved: std::cell::Cell::new(None),

@@ -21,14 +21,17 @@
 //! - A file modified less than `stable_age` ago is left for a later cycle,
 //!   and an upload whose source changes while it is read never completes.
 //! - Symlinks, sockets, fifos, devices, other file systems and names that
-//!   are not UTF-8 are skipped and counted; `.DS_Store`, `._*` and zdrive's
-//!   own `.zdrive-*` names are ignored on both sides.
+//!   are not UTF-8 are skipped and counted; `.DS_Store`, `._*`, `Icon\r`,
+//!   `.Trashes`, `.TemporaryItems`, Office/LibreOffice locks (`~$*`,
+//!   `.~lock.*#`), Vim swaps (`.*.swp`, `.*.swo`, `.*.swx`) and zdrive's own
+//!   `.zdrive-*` names are ignored on both sides.
 //!
 //! - A cycle moves nothing to the Drive bin when it would bin more than 50
-//!   synced items that are also more than a tenth of the index, when every
-//!   one of ten or more synced items is missing, or when the local folder
-//!   lost its `.zdrive-root-id`: an emptied, replaced or unmounted folder
-//!   must not empty Drive. `allow_deletions` releases one reviewed batch.
+//!   synced items that are also more than a tenth of the index, when at
+//!   least 90% (including all) of ten or more synced items are missing, or
+//!   when the local folder lost its `.zdrive-root-id`: an emptied, replaced
+//!   or unmounted folder must not empty Drive. `allow_deletions` releases
+//!   one reviewed batch.
 //! - A Drive folder is binned in one step only while everything below it is
 //!   synced and unchanged; otherwise its synced contents are binned one by
 //!   one and the folder stays.
@@ -63,7 +66,7 @@ use std::time::Duration;
 
 pub(crate) use engine::{sync_once, watch_until_signalled};
 pub(crate) use local::{OWN_PREFIX, free_bytes as free_space};
-pub(crate) use state::{lock_existing, lock_path};
+pub(crate) use state::{Held, MAX_STATE_BYTES, lock_existing, lock_path};
 
 use crate::remote::RemoteError;
 use crate::remote::format::MARKER_NAME;

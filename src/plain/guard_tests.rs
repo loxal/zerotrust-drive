@@ -44,6 +44,11 @@ fn an_emptied_local_folder_bins_nothing_until_allowed() {
     let before = env.remote();
     remove(&replica, 0..12);
 
+    let read_state = || -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(&replica.options.state_file).expect("read the state"))
+            .expect("json")
+    };
+
     let report = replica.sync(&env.drive);
     assert_eq!((report.held_deletions, report.remote_trashed), (12, 0));
     assert!(
@@ -51,16 +56,185 @@ fn an_emptied_local_folder_bins_nothing_until_allowed() {
         "{report:?}"
     );
     assert_eq!(env.remote(), before);
-    // Held on every cycle, never applied by itself.
+    let held_state = read_state();
+    assert_eq!(held_state["held"]["count"], 12);
+    assert!(
+        held_state["held"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("every synced item is missing")
+    );
+    let since = held_state["held"]["since"].as_i64().unwrap();
+    assert!(since > 0);
+    // Held on every cycle, never applied by itself, and `since` stays the same.
     assert_eq!(replica.sync(&env.drive).held_deletions, 12);
     assert_eq!(env.fake.count(Op::Patch), 0);
+    let second_state = read_state();
+    assert_eq!(second_state["held"]["count"], 12);
+    assert_eq!(second_state["held"]["since"].as_i64(), Some(since));
 
     // Fewer than the missing items are not a review of them.
     assert_eq!(sync_allowing(&env, &replica, 11).held_deletions, 12);
     let report = sync_allowing(&env, &replica, 12);
     assert_eq!((report.held_deletions, report.remote_trashed), (0, 12));
     assert_eq!(env.remote(), tree(&[]));
+    assert!(
+        read_state().get("held").is_none(),
+        "held is cleared once deletions are applied"
+    );
     assert_converged(&env.fake, &env.drive, &replica);
+}
+
+#[test]
+fn a_near_total_deletion_in_a_small_index_is_held_until_allowed() {
+    let env = Env::new();
+    let replica = env.replica("near-total");
+    synced_files(&env, &replica, 50);
+    remove(&replica, 0..49);
+
+    let report = replica.sync(&env.drive);
+    assert_eq!((report.held_deletions, report.remote_trashed), (49, 0));
+    assert!(reason(&report).contains("49 of 50"), "{report:?}");
+    assert_eq!(env.remote().len(), 50);
+
+    let report = sync_allowing(&env, &replica, 49);
+    assert_eq!((report.held_deletions, report.remote_trashed), (0, 49));
+    assert_eq!(env.remote().len(), 1);
+    assert_converged(&env.fake, &env.drive, &replica);
+
+    // Boundary at ALL_GONE_MIN (10): 8 of 10 (80%) proceeds, 9 of 10 (90%) holds.
+    let env_small = Env::new();
+    let small = env_small.replica("small-boundary");
+    synced_files(&env_small, &small, 10);
+    remove(&small, 0..8);
+    let report = small.sync(&env_small.drive);
+    assert_eq!((report.held_deletions, report.remote_trashed), (0, 8));
+
+    let env_ninety = Env::new();
+    let ninety = env_ninety.replica("ninety-boundary");
+    synced_files(&env_ninety, &ninety, 10);
+    remove(&ninety, 0..9);
+    let report = ninety.sync(&env_ninety.drive);
+    assert_eq!((report.held_deletions, report.remote_trashed), (9, 0));
+    assert!(reason(&report).contains("9 of 10"), "{report:?}");
+}
+
+#[test]
+fn held_state_survives_aborted_cycles_and_loads_across_state_versions() {
+    let env = Env::new();
+    let replica = env.replica("held-compat");
+    synced_files(&env, &replica, 10);
+    remove(&replica, 0..10);
+
+    let report = replica.sync(&env.drive);
+    assert_eq!(report.held_deletions, 10);
+    let state_file = &replica.options.state_file;
+    let read_state = || -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(state_file).expect("read")).expect("json")
+    };
+    let before = read_state();
+    assert_eq!(before["held"]["count"], 10);
+
+    // An aborted cycle leaves the previously recorded `held` field intact
+    // (two 401s exhaust the single token-refresh retry and abort the cycle).
+    for _ in 0..2 {
+        env.fake.fault(
+            Op::Changes,
+            crate::remote::fake::Fault::Status(401, "authError"),
+        );
+    }
+    assert!(replica.try_sync(&env.drive).is_err());
+    assert_eq!(read_state()["held"], before["held"]);
+
+    // A state file carrying `held` with OLDEST_STATE_VERSION (1) still loads
+    // and upgrades cleanly to version 2.
+    let mut v1_with_held = read_state();
+    v1_with_held["version"] = 1.into();
+    std::fs::write(state_file, serde_json::to_vec(&v1_with_held).unwrap()).unwrap();
+    let report = replica.sync(&env.drive);
+    assert_eq!(report.held_deletions, 10);
+    let reloaded = read_state();
+    assert_eq!(reloaded["version"], 2);
+    assert_eq!(reloaded["held"]["since"], before["held"]["since"]);
+
+    // An older state file without the `held` field also loads cleanly.
+    let mut without_held = reloaded;
+    without_held["version"] = 1.into();
+    without_held.as_object_mut().unwrap().remove("held");
+    std::fs::write(state_file, serde_json::to_vec(&without_held).unwrap()).unwrap();
+    let report = sync_allowing(&env, &replica, 10);
+    assert_eq!((report.held_deletions, report.remote_trashed), (0, 10));
+    assert!(read_state().get("held").is_none());
+}
+
+#[test]
+fn a_watch_cycle_records_held_deletions_once_without_rewriting_identical_cycles() {
+    use std::cell::Cell;
+    use std::os::unix::fs::MetadataExt;
+
+    let env = Env::new();
+    let replica = env.replica("watch-held");
+    synced_files(&env, &replica, 12);
+    remove(&replica, 0..12);
+
+    let paths = crate::remote::config::Paths {
+        config: replica.options.state_file.parent().unwrap().join("config"),
+        state: replica.options.state_file.parent().unwrap().join("state"),
+        data: replica.options.state_file.parent().unwrap().join("data"),
+    };
+    let rerun = crate::plain::cli::rerun_command("emptied", replica.root());
+    let mut recorder =
+        crate::service::cycle::CycleRecorder::new(paths.clone(), "emptied".to_string(), rerun);
+    let cycle_file = recorder.path();
+
+    let cycles = Cell::new(0u32);
+    let writes = Cell::new(0u32);
+    let first_ino = Cell::new(0u64);
+    watch_with_grace(
+        &env.drive,
+        &replica.options,
+        Duration::from_millis(10),
+        Duration::from_secs(5),
+        &|| cycles.get() >= 1,
+        &mut |result| {
+            let wrote = recorder.record(result).expect("record cycle");
+            if wrote {
+                writes.set(writes.get() + 1);
+            }
+            cycles.set(cycles.get() + 1);
+            if cycles.get() == 1 {
+                first_ino.set(std::fs::metadata(&cycle_file).expect("stat").ino());
+            }
+        },
+    )
+    .expect("watch");
+
+    // Loop runs cycle 1, then stop() triggers the final cycle (cycle 2).
+    assert_eq!(cycles.get(), 2, "expected two identical watch cycles");
+    assert_eq!(writes.get(), 1, "identical second cycle must not rewrite");
+    assert_eq!(
+        std::fs::metadata(&cycle_file).expect("stat").ino(),
+        first_ino.get(),
+        "atomic rename would have replaced the inode"
+    );
+    let stored = crate::service::cycle::read(&paths, "emptied")
+        .unwrap()
+        .expect("cycle record written");
+    assert!(stored.ok);
+    assert_eq!(stored.held_deletions, 12);
+    assert!(
+        stored
+            .held_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("every synced item is missing")
+    );
+    assert!(
+        stored
+            .held_advice()
+            .unwrap()
+            .contains("--remote emptied --dir")
+    );
 }
 
 #[test]

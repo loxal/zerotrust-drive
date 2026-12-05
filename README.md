@@ -565,7 +565,9 @@ Each cycle first applies Drive's change feed, then uploads what changed locally:
 - Files modified less than two seconds ago wait for a later cycle, and an upload whose file
   changes while it is read is retried in the next cycle.
 - Symbolic links, sockets, devices, other file systems and names that are not UTF-8 are skipped
-  and counted; `.DS_Store`, `._*` and zdrive's own `.zdrive-*` names are ignored.
+  and counted; `.DS_Store`, `._*`, `Icon\r`, `.Trashes`, `.TemporaryItems`, Office and LibreOffice
+  lock files (`~$*`, `.~lock.*#`), Vim swap files (`.*.swp`, `.*.swo`, `.*.swx`), and zdrive's own
+  `.zdrive-*` names are ignored on both sides.
 
 The index lives in `~/.local/state/zerotrust-drive/plain/<name>.json` and binds the remote to one
 local folder: a remote has one plain replica per computer. The folder may not contain, or lie
@@ -592,11 +594,14 @@ folder there (Computers) works without zdrive.
 
 A sync never empties Drive because the local folder was emptied. A cycle moves nothing to the
 Drive bin when it would bin more than 50 synced items that are also more than a tenth of all synced
-items, when every one of ten or more synced items is missing, or when the folder lost the
-`.zdrive-root-id` file that binds it to its index (a folder replaced by another file system, or
-restored without it). The missing items stay on Drive, and the warning names the command that
-applies the deletions after you checked them: `zdrive sync --remote NAME --dir DIR
---allow-deletions N`. A service never applies them by itself. A Drive folder is moved to the bin in
+items, when at least 90% (including all) of ten or more synced items are missing, or when the folder
+lost the `.zdrive-root-id` file that binds it to its index (a folder replaced by another file
+system, or restored without it). The missing items stay on Drive, the hold is persisted in the plain
+state, and the warning (as well as `zdrive doctor` and `zdrive service status`) names the command
+that applies the deletions after you checked them: `zdrive sync --remote NAME --dir DIR
+--allow-deletions N`. In `zdrive doctor --json`, held counts appear as the additive
+`held_deletions` field on plain/mirror remote entries (and on plain service entries). A service
+never applies held deletions by itself. A Drive folder is moved to the bin in
 one step only while everything in it is synced; otherwise its synced contents go one by one and
 the folder stays, so Google Docs or files zdrive never saw are not binned along with it. A file
 whose owner does not allow you to download, change or delete it is set aside for an hour (doubling
@@ -682,8 +687,11 @@ Google sign-in or an invalid mount point. The drive records the cause under
 where the LaunchAgent restarts only after an unsuccessful exit. `zdrive service status <name>` and
 `zdrive doctor` show the cause with the exact fix; `zdrive service install --name <name>` clears it
 and starts the service again. Network outages, a busy mount point and I/O errors stay transient and
-are restarted as before. Since 0.19.0; `zdrive doctor` flags an auto-start entry an older zdrive
-generated, and `zdrive service install --name <name>` rewrites it.
+are restarted as before. Plain-sync services also write their last cycle status to
+`~/.local/state/zerotrust-drive/services/<name>.cycle.json` whenever it changes, so `zdrive service
+status` and `zdrive doctor` surface held mass deletions (with the `--allow-deletions` command) and
+repeated sync cycle failures on both macOS and Linux. Since 0.19.0; `zdrive doctor` flags an
+auto-start entry an older zdrive generated, and `zdrive service install --name <name>` rewrites it.
 
 An unattended encrypted drive needs its passphrase without a terminal. On Linux with systemd 256 or
 newer, zdrive encrypts it with `systemd-creds --user`, bound to the machine's TPM or host key,
