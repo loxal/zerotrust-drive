@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use super::tests::{Env, Replica, Tree, assert_converged, conflicts, settle, tree};
-use super::{PlainOptions, sync_once};
+use super::{DEFAULT_UPLOAD_WORKERS, PlainOptions, sync_once};
 use crate::remote::fake::{FakeDrive, Fault, Hold, Op, REFRESH_TOKEN};
 use crate::remote::gdrive::GoogleDrive;
 use crate::remote::oauth::{Endpoints, RefreshTokenSource, test_client};
@@ -59,6 +59,7 @@ fn crash_child() {
         stable_age: Duration::ZERO,
         mirror: mirror == "1",
         allow_deletions: None,
+        upload_workers: DEFAULT_UPLOAD_WORKERS,
         progress: None,
     };
     let result = sync_once(&drive, &options);

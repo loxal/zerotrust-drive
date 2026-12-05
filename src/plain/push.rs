@@ -7,17 +7,24 @@
 //! overwritten or deleted: the item is retried next cycle, whose phase A
 //! sees that change first.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, mpsc};
+use std::time::Duration;
 
 use super::engine::{Cycle, Fatal};
 use super::local::{self, Kind, Scan, Stat, split_rel, within};
-use super::state::{Entry, PlainSession, State};
+use super::state::{Entry, PlainSession};
 use crate::remote::RemoteError;
-use crate::remote::gdrive::{DriveFile, SessionCheckpoint};
+use crate::remote::gdrive::{DriveFile, GoogleDrive, SessionCheckpoint};
 use crate::remote::hex;
 
 /// Ids reserved per `generateIds` request (Drive's maximum).
 const ID_BATCH: usize = 1000;
+/// How often the upload coordinator checks `Cycle::stopped` while waiting
+/// for workers in flight.
+const STOP_POLL: Duration = Duration::from_millis(25);
 /// Above this many missing synced items at once (that are also more than a
 /// tenth of the index), Drive deletions are held for review.
 const MASS_DELETION: u64 = 50;
@@ -35,6 +42,107 @@ enum Trashed {
     /// A folder whose Drive copy holds items zdrive does not sync: its
     /// synced contents are binned one by one and the folder stays.
     Partial,
+}
+
+/// An independent file upload queued during the structural pass, before
+/// missing reserved ids are filled in for creates.
+enum QueuedUpload {
+    Create {
+        rel: String,
+        name: String,
+        parent_id: String,
+        stat: Stat,
+    },
+    Update(UpdateJob),
+}
+
+struct CreateJob {
+    rel: String,
+    name: String,
+    parent_id: String,
+    id: String,
+    stat: Stat,
+    resumed: Option<SessionCheckpoint>,
+}
+
+struct UpdateJob {
+    rel: String,
+    entry: Entry,
+    stat: Stat,
+    resumed: Option<SessionCheckpoint>,
+}
+
+enum UploadJob {
+    Create(CreateJob),
+    Update(UpdateJob),
+}
+
+enum CheckpointError {
+    /// Persisting the state file failed; coordinator already recorded `Fatal`.
+    Save,
+    /// Coordinator is stopping or draining after an earlier `Fatal`.
+    Cancelled,
+}
+
+enum UploadEvent {
+    /// Worker needs a resumable session checkpoint durably saved on the
+    /// coordinator thread before sending chunks (or after clearing a stale
+    /// or expired session).
+    Checkpoint {
+        rel: String,
+        update: bool,
+        checkpoint: SessionCheckpoint,
+        reply: mpsc::SyncSender<Result<(), CheckpointError>>,
+    },
+    Finished(Box<UploadOutcome>),
+}
+
+enum UploadOutcome {
+    Cancelled,
+    SaveFailed,
+    Unstable,
+    ReadError {
+        rel: String,
+        error: String,
+    },
+    ContentUnchanged {
+        rel: String,
+        stat: Stat,
+    },
+    RemoteGone {
+        rel: String,
+    },
+    GetFailed {
+        rel: String,
+        id: String,
+        error: RemoteError,
+    },
+    RemoteChanged {
+        rel: String,
+        id: String,
+    },
+    ReadOnly {
+        rel: String,
+        id: String,
+        version: Option<String>,
+    },
+    Updated {
+        rel: String,
+        stat: Stat,
+        local_md5: String,
+        remote: DriveFile,
+        result: Result<DriveFile, RemoteError>,
+    },
+    Created {
+        rel: String,
+        name: String,
+        parent_id: String,
+        id: String,
+        stat: Stat,
+        result: Result<DriveFile, RemoteError>,
+        /// Metadata read by the worker when `result` is `Err(Conflict)`.
+        adopted: Option<Result<DriveFile, RemoteError>>,
+    },
 }
 
 fn md5_hex(file: &DriveFile) -> Option<String> {
@@ -159,8 +267,12 @@ impl Cycle<'_> {
         if !fresh.is_empty() {
             self.save()?;
         }
-        // Parents sort before their contents.
+        // Structural pass (parents sort before their contents): create
+        // folders, apply moves and kind replacements sequentially so every
+        // parent id exists before child uploads start, and collect
+        // independent file uploads to run concurrently.
         let mut blocked: Vec<String> = Vec::new();
+        let mut queued: Vec<QueuedUpload> = Vec::new();
         for (rel, stat) in &scan.items {
             if blocked.iter().any(|top| within(rel, top)) {
                 continue;
@@ -172,7 +284,7 @@ impl Cycle<'_> {
                             entry.inode = stat.inode;
                         }
                     } else if !entry.unchanged(stat) {
-                        self.push_content(rel, &entry, stat)?;
+                        self.queue_update(rel, entry, *stat, &mut queued);
                     }
                     continue;
                 }
@@ -204,10 +316,23 @@ impl Cycle<'_> {
             {
                 continue;
             }
-            if !self.create(rel, name, &parent_id, stat)? {
-                blocked.push(rel.clone());
+            if stat.kind == Kind::Dir {
+                if !self.create_folder(rel, name, &parent_id, stat)? {
+                    blocked.push(rel.clone());
+                }
+            } else if stat.recent(self.options.stable_age) {
+                self.report.skipped_unstable += 1;
+            } else {
+                queued.push(QueuedUpload::Create {
+                    rel: rel.clone(),
+                    name: name.to_string(),
+                    parent_id,
+                    stat: *stat,
+                });
             }
         }
+        let jobs = self.prepare_uploads(queued)?;
+        self.push_uploads(jobs)?;
         if self.hold_deletions(&missing) {
             return Ok(());
         }
@@ -275,62 +400,21 @@ impl Cycle<'_> {
         true
     }
 
-    /// Uploads new content of the indexed file at `rel`.
-    fn push_content(&mut self, rel: &str, entry: &Entry, stat: &Stat) -> Result<(), Fatal> {
+    /// Queues a content update for the indexed file at `rel`, skipping
+    /// parked or unstable files.
+    fn queue_update(
+        &mut self,
+        rel: &str,
+        entry: Entry,
+        stat: Stat,
+        queued: &mut Vec<QueuedUpload>,
+    ) {
         if self.parked(&entry.id) {
-            return Ok(());
+            return;
         }
         if stat.recent(self.options.stable_age) {
             self.report.skipped_unstable += 1;
-            return Ok(());
-        }
-        let path = self.root.join(rel);
-        let local_md5 = match md5_stable(&path, stat) {
-            Ok(Some(md5)) => md5,
-            Ok(None) => {
-                self.report.skipped_unstable += 1;
-                return Ok(());
-            }
-            Err(error) => {
-                self.report
-                    .errors
-                    .push(format!("cannot read {rel}: {error}"));
-                return Ok(());
-            }
-        };
-        if Some(&local_md5) == entry.md5.as_ref() {
-            self.state.sessions.remove(rel);
-            if let Some(entry) = self.state.entry_mut(rel) {
-                entry.set_stat(stat);
-            }
-            return self.tick();
-        }
-        let remote = match self.drive.get(&entry.id) {
-            Ok(remote) => remote,
-            Err(RemoteError::NotFound(_)) => {
-                // Deleted on Drive for good; uploaded as new next cycle.
-                self.state.remove(rel);
-                self.state.sessions.remove(rel);
-                return Ok(());
-            }
-            Err(error) => {
-                self.fail_item(&format!("read the Drive copy of {rel}"), &entry.id, error)?;
-                return Ok(());
-            }
-        };
-        if remote.trashed || md5_hex(&remote) != entry.md5 {
-            // Changed on Drive too: next cycle's phase A keeps both.
-            self.state.sessions.remove(rel);
-            self.retry.insert(entry.id.clone());
-            return Ok(());
-        }
-        if !remote.can_edit() {
-            self.state.sessions.remove(rel);
-            self.report.errors.push(format!(
-                "{rel} changed here, but this account may not change it on Drive; the edit stays on this computer"
-            ));
-            self.park(&entry.id, remote.version.as_ref());
-            return Ok(());
+            return;
         }
         let resumed = match self.state.sessions.get(rel) {
             Some(session)
@@ -338,8 +422,7 @@ impl Cycle<'_> {
                     && session.id == entry.id
                     && session.size == stat.size
                     && session.mtime_ns == stat.mtime_ns
-                    && session.inode == stat.inode
-                    && session.md5 == local_md5 =>
+                    && session.inode == stat.inode =>
             {
                 Some(session.to_checkpoint())
             }
@@ -349,48 +432,395 @@ impl Cycle<'_> {
             }
             None => None,
         };
-        let mut save_error = None;
-        let result = {
-            let state = &mut *self.state;
-            let mut persist = |checkpoint: &SessionCheckpoint| {
-                apply_session(state, rel, true, checkpoint, &mut save_error)
-            };
-            self.drive
-                .update_content_resumable(&entry.id, &path, resumed, &mut persist)
-        };
-        if let Some(error) = save_error {
-            return Err(Fatal::Transient(format!(
-                "cannot save the sync state: {error}"
-            )));
-        }
-        match result {
-            Ok(updated) => {
-                self.state.sessions.remove(rel);
-                if let Some(indexed) = self.state.entry_mut(rel) {
-                    indexed.md5 = md5_hex(&updated).or(Some(local_md5));
-                    indexed.set_stat(stat);
-                    indexed.version = updated.version.clone();
-                    indexed.modified = updated.modified_time.clone();
+        queued.push(QueuedUpload::Update(UpdateJob {
+            rel: rel.to_string(),
+            entry,
+            stat,
+            resumed,
+        }));
+    }
+
+    /// Ensures every queued file create has a pre-reserved Drive id persisted
+    /// in `state.pending` before any upload starts, and resolves resumable
+    /// checkpoints.
+    fn prepare_uploads(&mut self, queued: Vec<QueuedUpload>) -> Result<Vec<UploadJob>, Fatal> {
+        let missing_ids: Vec<String> = queued
+            .iter()
+            .filter_map(|item| match item {
+                QueuedUpload::Create { rel, .. }
+                    if !self.state.pending.contains_key(rel.as_str()) =>
+                {
+                    Some(rel.clone())
                 }
-                self.report.uploaded += 1;
-                self.report.upload_bytes += updated.size().unwrap_or(stat.size);
-            }
-            Err(RemoteError::Local(message)) => {
-                self.state.sessions.remove(rel);
-                if local::lstat(&path).ok().flatten().as_ref() != Some(stat) {
-                    self.report.skipped_unstable += 1;
-                } else {
-                    self.report.errors.push(format!("upload {rel}: {message}"));
+                _ => None,
+            })
+            .collect();
+        let mut reserved = false;
+        for chunk in missing_ids.chunks(ID_BATCH) {
+            match self.drive.generate_ids(chunk.len()) {
+                Ok(ids) => {
+                    for (rel, id) in chunk.iter().zip(ids) {
+                        self.state.pending.insert(rel.clone(), id);
+                        reserved = true;
+                    }
                 }
-            }
-            Err(error) => {
-                if !matches!(error, RemoteError::Network(_) | RemoteError::Auth(_)) {
-                    self.state.sessions.remove(rel);
+                Err(error) => {
+                    self.fail("reserve Drive ids", error)?;
+                    break;
                 }
-                self.fail_on(&format!("upload {rel}"), &remote, error)?;
             }
         }
-        self.tick()
+        if reserved {
+            self.save()?;
+        }
+        let mut jobs = Vec::with_capacity(queued.len());
+        for item in queued {
+            match item {
+                QueuedUpload::Update(job) => jobs.push(UploadJob::Update(job)),
+                QueuedUpload::Create {
+                    rel,
+                    name,
+                    parent_id,
+                    stat,
+                } => {
+                    let Some(id) = self.state.pending.get(&rel).cloned() else {
+                        continue;
+                    };
+                    let resumed = match self.state.sessions.get(&rel) {
+                        Some(session)
+                            if !session.update
+                                && session.id == id
+                                && session.size == stat.size
+                                && session.mtime_ns == stat.mtime_ns
+                                && session.inode == stat.inode =>
+                        {
+                            Some(session.to_checkpoint())
+                        }
+                        Some(_) => {
+                            self.state.sessions.remove(&rel);
+                            None
+                        }
+                        None => None,
+                    };
+                    jobs.push(UploadJob::Create(CreateJob {
+                        rel,
+                        name,
+                        parent_id,
+                        id,
+                        stat,
+                        resumed,
+                    }));
+                }
+            }
+        }
+        Ok(jobs)
+    }
+
+    /// Runs independent file uploads concurrently up to the configured worker
+    /// bound, keeping all `State` updates, resumable session checkpoints,
+    /// progress reporting and stop checks serialized on this thread.
+    fn push_uploads(&mut self, jobs: Vec<UploadJob>) -> Result<(), Fatal> {
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        if self.stopped() {
+            return Err(Fatal::Stopped);
+        }
+        let drive = self.drive;
+        let root = self.root;
+        let workers = self.options.effective_upload_workers().min(jobs.len());
+        if workers <= 1 {
+            let cancel = AtomicBool::new(false);
+            for job in jobs {
+                let mut checkpoint_fatal = None;
+                let outcome =
+                    run_upload_job(drive, root, job, &cancel, &mut |rel, update, checkpoint| {
+                        match self.apply_checkpoint(rel, update, checkpoint) {
+                            Ok(()) => Ok(()),
+                            Err(err) => {
+                                checkpoint_fatal = Some(err);
+                                Err(CheckpointError::Save)
+                            }
+                        }
+                    });
+                if let Some(err) = checkpoint_fatal {
+                    return Err(err);
+                }
+                self.apply_upload_outcome(outcome, true)?;
+            }
+            return Ok(());
+        }
+
+        let queue = Mutex::new(VecDeque::from(jobs));
+        let cancel = AtomicBool::new(false);
+        let (event_tx, event_rx) = mpsc::channel::<UploadEvent>();
+        let mut fatal: Option<Fatal> = None;
+
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let queue = &queue;
+                let cancel = &cancel;
+                let event_tx = event_tx.clone();
+                scope.spawn(move || {
+                    loop {
+                        if cancel.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let job = queue
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner())
+                            .pop_front();
+                        let Some(job) = job else { break };
+                        let outcome = run_upload_job(
+                            drive,
+                            root,
+                            job,
+                            cancel,
+                            &mut |rel, update, checkpoint| {
+                                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                                if event_tx
+                                    .send(UploadEvent::Checkpoint {
+                                        rel: rel.to_string(),
+                                        update,
+                                        checkpoint: checkpoint.clone(),
+                                        reply: reply_tx,
+                                    })
+                                    .is_err()
+                                {
+                                    return Err(CheckpointError::Cancelled);
+                                }
+                                reply_rx.recv().unwrap_or(Err(CheckpointError::Cancelled))
+                            },
+                        );
+                        if event_tx
+                            .send(UploadEvent::Finished(Box::new(outcome)))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(event_tx);
+
+            loop {
+                match event_rx.recv_timeout(STOP_POLL) {
+                    Ok(UploadEvent::Checkpoint {
+                        rel,
+                        update,
+                        checkpoint,
+                        reply,
+                    }) => {
+                        let response = if fatal.is_some() {
+                            if checkpoint.session_uri.is_none() {
+                                self.state.sessions.remove(&rel);
+                            }
+                            Err(CheckpointError::Cancelled)
+                        } else {
+                            match self.apply_checkpoint(&rel, update, &checkpoint) {
+                                Ok(()) => Ok(()),
+                                Err(err) => {
+                                    fatal = Some(err);
+                                    cancel.store(true, Ordering::SeqCst);
+                                    Err(CheckpointError::Save)
+                                }
+                            }
+                        };
+                        let _ = reply.send(response);
+                    }
+                    Ok(UploadEvent::Finished(outcome)) => {
+                        let should_tick = fatal.is_none();
+                        if let Err(err) = self.apply_upload_outcome(*outcome, should_tick)
+                            && fatal.is_none()
+                        {
+                            fatal = Some(err);
+                            cancel.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if fatal.is_none() && self.stopped() {
+                            fatal = Some(Fatal::Stopped);
+                            cancel.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        });
+
+        if let Some(err) = fatal {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Persists or removes the resumable upload session for `rel` in `state`.
+    fn apply_checkpoint(
+        &mut self,
+        rel: &str,
+        update: bool,
+        checkpoint: &SessionCheckpoint,
+    ) -> Result<(), Fatal> {
+        match &checkpoint.session_uri {
+            Some(uri) => {
+                self.state.sessions.insert(
+                    rel.to_string(),
+                    PlainSession {
+                        id: checkpoint.file_id.clone(),
+                        session_uri: uri.clone(),
+                        size: checkpoint.size,
+                        mtime_ns: checkpoint.mtime_ns,
+                        inode: checkpoint.inode,
+                        md5: checkpoint.md5.clone(),
+                        update,
+                    },
+                );
+            }
+            None => {
+                self.state.sessions.remove(rel);
+            }
+        }
+        self.save()
+    }
+
+    /// Applies one upload worker's outcome to `self.state` and `self.report`.
+    /// When `should_tick` is false (draining after a fatal error or stop),
+    /// completed uploads are still recorded so no work is lost.
+    fn apply_upload_outcome(
+        &mut self,
+        outcome: UploadOutcome,
+        should_tick: bool,
+    ) -> Result<(), Fatal> {
+        let mut tick = false;
+        match outcome {
+            UploadOutcome::Cancelled | UploadOutcome::SaveFailed => {}
+            UploadOutcome::Unstable => {
+                self.report.skipped_unstable += 1;
+            }
+            UploadOutcome::ReadError { rel, error } => {
+                self.report
+                    .errors
+                    .push(format!("cannot read {rel}: {error}"));
+            }
+            UploadOutcome::ContentUnchanged { rel, stat } => {
+                self.state.sessions.remove(&rel);
+                if let Some(entry) = self.state.entry_mut(&rel) {
+                    entry.set_stat(&stat);
+                }
+                tick = true;
+            }
+            UploadOutcome::RemoteGone { rel } => {
+                // Deleted on Drive for good; uploaded as new next cycle.
+                self.state.remove(&rel);
+                self.state.sessions.remove(&rel);
+            }
+            UploadOutcome::GetFailed { rel, id, error } => {
+                self.fail_item(&format!("read the Drive copy of {rel}"), &id, error)?;
+            }
+            UploadOutcome::RemoteChanged { rel, id } => {
+                // Changed on Drive too: next cycle's phase A keeps both.
+                self.state.sessions.remove(&rel);
+                self.retry.insert(id);
+            }
+            UploadOutcome::ReadOnly { rel, id, version } => {
+                self.state.sessions.remove(&rel);
+                self.report.errors.push(format!(
+                    "{rel} changed here, but this account may not change it on Drive; the edit stays on this computer"
+                ));
+                self.park(&id, version.as_ref());
+            }
+            UploadOutcome::Updated {
+                rel,
+                stat,
+                local_md5,
+                remote,
+                result,
+            } => {
+                match result {
+                    Ok(updated) => {
+                        self.state.sessions.remove(&rel);
+                        if let Some(indexed) = self.state.entry_mut(&rel) {
+                            indexed.md5 = md5_hex(&updated).or(Some(local_md5));
+                            indexed.set_stat(&stat);
+                            indexed.version = updated.version.clone();
+                            indexed.modified = updated.modified_time.clone();
+                        }
+                        self.report.uploaded += 1;
+                        self.report.upload_bytes += updated.size().unwrap_or(stat.size);
+                    }
+                    Err(RemoteError::Local(message)) => {
+                        self.state.sessions.remove(&rel);
+                        if local::lstat(&self.root.join(&rel)).ok().flatten().as_ref()
+                            != Some(&stat)
+                        {
+                            self.report.skipped_unstable += 1;
+                        } else {
+                            self.report.errors.push(format!("upload {rel}: {message}"));
+                        }
+                    }
+                    Err(error) => {
+                        if !matches!(error, RemoteError::Network(_) | RemoteError::Auth(_)) {
+                            self.state.sessions.remove(&rel);
+                        }
+                        self.fail_on(&format!("upload {rel}"), &remote, error)?;
+                    }
+                }
+                tick = true;
+            }
+            UploadOutcome::Created {
+                rel,
+                name,
+                parent_id,
+                id,
+                stat,
+                result,
+                adopted,
+            } => {
+                match result {
+                    Ok(created) => {
+                        self.state.pending.remove(&rel);
+                        self.state.sessions.remove(&rel);
+                        let mut entry = Entry {
+                            id,
+                            md5: md5_hex(&created),
+                            version: created.version.clone(),
+                            modified: created.modified_time.clone(),
+                            ..Entry::default()
+                        };
+                        entry.set_stat(&stat);
+                        self.state.insert(&rel, entry);
+                        self.report.uploaded += 1;
+                        self.report.upload_bytes += created.size().unwrap_or(stat.size);
+                    }
+                    Err(RemoteError::Conflict(message)) => {
+                        self.state.sessions.remove(&rel);
+                        let existing = adopted.expect("conflict fetches existing Drive metadata");
+                        self.apply_adopted(&rel, &name, &parent_id, &id, &message, existing)?;
+                    }
+                    Err(RemoteError::Local(message)) => {
+                        self.state.sessions.remove(&rel);
+                        if local::lstat(&self.root.join(&rel)).ok().flatten().as_ref()
+                            != Some(&stat)
+                        {
+                            self.report.skipped_unstable += 1;
+                        } else {
+                            self.report.errors.push(format!("upload {rel}: {message}"));
+                        }
+                    }
+                    Err(error) => {
+                        if !matches!(error, RemoteError::Network(_) | RemoteError::Auth(_)) {
+                            self.state.sessions.remove(&rel);
+                        }
+                        self.fail(&format!("upload {rel}"), error)?;
+                    }
+                }
+                tick = true;
+            }
+        }
+        if tick && should_tick {
+            self.tick()?;
+        }
+        Ok(())
     }
 
     /// The indexed item at `old` was renamed or moved locally to `rel`.
@@ -453,20 +883,15 @@ impl Cycle<'_> {
         Ok(true)
     }
 
-    /// Creates the unindexed local item `rel` on Drive under its reserved
-    /// id. False when a folder could not be created, so its contents wait.
-    fn create(
+    /// Creates the unindexed local folder `rel` on Drive under its reserved
+    /// id. False when the folder could not be created, so its contents wait.
+    fn create_folder(
         &mut self,
         rel: &str,
         name: &str,
         parent_id: &str,
         stat: &Stat,
     ) -> Result<bool, Fatal> {
-        let folder = stat.kind == Kind::Dir;
-        if !folder && stat.recent(self.options.stable_age) {
-            self.report.skipped_unstable += 1;
-            return Ok(true);
-        }
         let id = match self.state.pending.get(rel).cloned() {
             Some(id) => id,
             None => match self.drive.generate_ids(1) {
@@ -484,109 +909,33 @@ impl Cycle<'_> {
                 }
             },
         };
-        let path = self.root.join(rel);
-        if folder {
-            match self.drive.create_folder(parent_id, name, &id) {
-                Ok(created) => {
-                    self.state.pending.remove(rel);
-                    self.state.insert(
-                        rel,
-                        Entry {
-                            id,
-                            dir: true,
-                            inode: stat.inode,
-                            version: created.version,
-                            modified: created.modified_time,
-                            ..Entry::default()
-                        },
-                    );
-                    self.report.folders_created += 1;
-                }
-                Err(RemoteError::Conflict(message)) => {
-                    // The reserved id names something else on Drive.
-                    self.state.pending.remove(rel);
-                    self.report
-                        .errors
-                        .push(format!("create the folder {rel}: {message}"));
-                    return Ok(false);
-                }
-                Err(error) => {
-                    self.fail(&format!("create the folder {rel}"), error)?;
-                    return Ok(false);
-                }
-            }
-            self.tick()?;
-            return Ok(true);
-        }
-        let resumed = match self.state.sessions.get(rel) {
-            Some(session)
-                if !session.update
-                    && session.id == id
-                    && session.size == stat.size
-                    && session.mtime_ns == stat.mtime_ns
-                    && session.inode == stat.inode =>
-            {
-                Some(session.to_checkpoint())
-            }
-            Some(_) => {
-                self.state.sessions.remove(rel);
-                None
-            }
-            None => None,
-        };
-        let mut save_error = None;
-        let result = {
-            let state = &mut *self.state;
-            let mut persist = |checkpoint: &SessionCheckpoint| {
-                apply_session(state, rel, false, checkpoint, &mut save_error)
-            };
-            self.drive.create_file_resumable(
-                parent_id,
-                name,
-                Some(&id),
-                &path,
-                resumed,
-                &mut persist,
-            )
-        };
-        if let Some(error) = save_error {
-            return Err(Fatal::Transient(format!(
-                "cannot save the sync state: {error}"
-            )));
-        }
-        match result {
+        match self.drive.create_folder(parent_id, name, &id) {
             Ok(created) => {
                 self.state.pending.remove(rel);
-                self.state.sessions.remove(rel);
-                let mut entry = Entry {
-                    id,
-                    md5: md5_hex(&created),
-                    version: created.version.clone(),
-                    modified: created.modified_time.clone(),
-                    ..Entry::default()
-                };
-                entry.set_stat(stat);
-                self.state.insert(rel, entry);
-                self.report.uploaded += 1;
-                self.report.upload_bytes += created.size().unwrap_or(stat.size);
+                self.state.insert(
+                    rel,
+                    Entry {
+                        id,
+                        dir: true,
+                        inode: stat.inode,
+                        version: created.version,
+                        modified: created.modified_time,
+                        ..Entry::default()
+                    },
+                );
+                self.report.folders_created += 1;
             }
             Err(RemoteError::Conflict(message)) => {
-                self.state.sessions.remove(rel);
-                self.adopt_created(rel, name, parent_id, &id, &message)?
-            }
-            Err(RemoteError::Local(message)) => {
-                self.state.sessions.remove(rel);
-                if local::lstat(&path).ok().flatten().as_ref() != Some(stat) {
-                    self.report.skipped_unstable += 1;
-                } else {
-                    self.report.errors.push(format!("upload {rel}: {message}"));
-                }
+                // The reserved id names something else on Drive.
+                self.state.pending.remove(rel);
+                self.report
+                    .errors
+                    .push(format!("create the folder {rel}: {message}"));
+                return Ok(false);
             }
             Err(error) => {
-                if !matches!(error, RemoteError::Network(_) | RemoteError::Auth(_)) {
-                    self.state.sessions.remove(rel);
-                }
-                self.fail(&format!("upload {rel}"), error)?;
+                self.fail(&format!("create the folder {rel}"), error)?;
+                return Ok(false);
             }
         }
         self.tick()?;
@@ -597,15 +946,16 @@ impl Cycle<'_> {
     /// earlier create that completed before the file changed. It is
     /// adopted with an unknown local stat, so the next cycle compares and
     /// uploads the current content; anything else releases the id.
-    fn adopt_created(
+    fn apply_adopted(
         &mut self,
         rel: &str,
         name: &str,
         parent_id: &str,
         id: &str,
         message: &str,
+        existing: Result<DriveFile, RemoteError>,
     ) -> Result<(), Fatal> {
-        match self.drive.get(id) {
+        match existing {
             Ok(existing)
                 if !existing.trashed
                     && existing.name == name
@@ -732,38 +1082,146 @@ impl Cycle<'_> {
     }
 }
 
-/// Persists or removes the resumable upload session for `rel` in `state`.
-fn apply_session(
-    state: &mut State,
-    rel: &str,
-    update: bool,
-    checkpoint: &SessionCheckpoint,
-    save_error: &mut Option<String>,
-) -> std::io::Result<()> {
-    match &checkpoint.session_uri {
-        Some(uri) => {
-            state.sessions.insert(
-                rel.to_string(),
-                PlainSession {
-                    id: checkpoint.file_id.clone(),
-                    session_uri: uri.clone(),
-                    size: checkpoint.size,
-                    mtime_ns: checkpoint.mtime_ns,
-                    inode: checkpoint.inode,
-                    md5: checkpoint.md5.clone(),
-                    update,
-                },
-            );
-        }
-        None => {
-            state.sessions.remove(rel);
-        }
+/// Executes one file create or content update against Drive on a worker
+/// thread, routing resumable session checkpoints through `persist`.
+fn run_upload_job(
+    drive: &GoogleDrive,
+    root: &Path,
+    job: UploadJob,
+    cancel: &AtomicBool,
+    persist: &mut dyn FnMut(&str, bool, &SessionCheckpoint) -> Result<(), CheckpointError>,
+) -> UploadOutcome {
+    match job {
+        UploadJob::Update(job) => run_update_job(drive, root, job, cancel, persist),
+        UploadJob::Create(job) => run_create_job(drive, root, job, cancel, persist),
     }
-    if let Err(error) = state.save() {
-        *save_error = Some(error.clone());
-        return Err(std::io::Error::other(error));
+}
+
+fn run_update_job(
+    drive: &GoogleDrive,
+    root: &Path,
+    job: UpdateJob,
+    cancel: &AtomicBool,
+    persist: &mut dyn FnMut(&str, bool, &SessionCheckpoint) -> Result<(), CheckpointError>,
+) -> UploadOutcome {
+    let path = root.join(&job.rel);
+    let local_md5 = match md5_stable(&path, &job.stat) {
+        Ok(Some(md5)) => md5,
+        Ok(None) => return UploadOutcome::Unstable,
+        Err(error) => {
+            return UploadOutcome::ReadError {
+                rel: job.rel,
+                error: error.to_string(),
+            };
+        }
+    };
+    if Some(&local_md5) == job.entry.md5.as_ref() {
+        return UploadOutcome::ContentUnchanged {
+            rel: job.rel,
+            stat: job.stat,
+        };
     }
-    Ok(())
+    if cancel.load(Ordering::SeqCst) {
+        return UploadOutcome::Cancelled;
+    }
+    let remote = match drive.get(&job.entry.id) {
+        Ok(remote) => remote,
+        Err(RemoteError::NotFound(_)) => return UploadOutcome::RemoteGone { rel: job.rel },
+        Err(error) => {
+            return UploadOutcome::GetFailed {
+                rel: job.rel,
+                id: job.entry.id,
+                error,
+            };
+        }
+    };
+    if remote.trashed || md5_hex(&remote) != job.entry.md5 {
+        return UploadOutcome::RemoteChanged {
+            rel: job.rel,
+            id: job.entry.id,
+        };
+    }
+    if !remote.can_edit() {
+        return UploadOutcome::ReadOnly {
+            rel: job.rel,
+            id: job.entry.id,
+            version: remote.version,
+        };
+    }
+    if cancel.load(Ordering::SeqCst) {
+        return UploadOutcome::Cancelled;
+    }
+    let mut checkpoint_error: Option<CheckpointError> = None;
+    let rel = &job.rel;
+    let mut forward = |checkpoint: &SessionCheckpoint| match persist(rel, true, checkpoint) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            checkpoint_error = Some(err);
+            Err(std::io::Error::other("upload checkpoint interrupted"))
+        }
+    };
+    let result = drive.update_content_resumable(&job.entry.id, &path, job.resumed, &mut forward);
+    match checkpoint_error {
+        Some(CheckpointError::Save) => return UploadOutcome::SaveFailed,
+        Some(CheckpointError::Cancelled) => return UploadOutcome::Cancelled,
+        None => {}
+    }
+    UploadOutcome::Updated {
+        rel: job.rel,
+        stat: job.stat,
+        local_md5,
+        remote,
+        result,
+    }
+}
+
+fn run_create_job(
+    drive: &GoogleDrive,
+    root: &Path,
+    job: CreateJob,
+    cancel: &AtomicBool,
+    persist: &mut dyn FnMut(&str, bool, &SessionCheckpoint) -> Result<(), CheckpointError>,
+) -> UploadOutcome {
+    if cancel.load(Ordering::SeqCst) {
+        return UploadOutcome::Cancelled;
+    }
+    let path = root.join(&job.rel);
+    let mut checkpoint_error: Option<CheckpointError> = None;
+    let rel = &job.rel;
+    let mut forward = |checkpoint: &SessionCheckpoint| match persist(rel, false, checkpoint) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            checkpoint_error = Some(err);
+            Err(std::io::Error::other("upload checkpoint interrupted"))
+        }
+    };
+    let result = drive.create_file_resumable(
+        &job.parent_id,
+        &job.name,
+        Some(&job.id),
+        &path,
+        job.resumed,
+        &mut forward,
+    );
+    match checkpoint_error {
+        Some(CheckpointError::Save) => return UploadOutcome::SaveFailed,
+        Some(CheckpointError::Cancelled) => return UploadOutcome::Cancelled,
+        None => {}
+    }
+    let adopted = if matches!(result, Err(RemoteError::Conflict(_))) {
+        Some(drive.get(&job.id))
+    } else {
+        None
+    };
+    UploadOutcome::Created {
+        rel: job.rel,
+        name: job.name,
+        parent_id: job.parent_id,
+        id: job.id,
+        stat: job.stat,
+        result,
+        adopted,
+    }
 }
 
 /// The hex md5 of a file, provided it did not change while it was read.

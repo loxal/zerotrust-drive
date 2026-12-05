@@ -346,3 +346,49 @@ fn my_drive_size_counts_what_a_mirror_downloads() {
         }
     );
 }
+
+#[test]
+fn a_mirror_uploads_in_parallel_after_creating_parent_folders() {
+    let env = Env::mirror();
+    let replica = env.mirror_replica("parallel-upload");
+    replica.sync(&env.drive);
+    for n in 0..12 {
+        replica.write(
+            &format!("Photos/2026/p{n:02}.jpg"),
+            format!("jpeg-{n}").as_bytes(),
+        );
+    }
+    env.fake.hold(Hold {
+        op: Op::Multipart,
+        suffix: ".jpg",
+        skip: 0,
+        commit: false,
+    });
+    let mut peak = 0;
+    std::thread::scope(|scope| {
+        let syncing = scope.spawn(|| replica.try_sync(&env.drive));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while env.fake.held() == 0 || env.fake.count(Op::Multipart) < 12 {
+            if Instant::now() >= deadline {
+                env.fake.release_held();
+                panic!("no parallel mirror uploads");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        peak = env.fake.peak_in_flight(Op::Multipart);
+        env.fake.release_held();
+        let report = syncing.join().expect("sync thread").expect("sync");
+        assert_eq!(report.folders_created, 2, "{report:?}");
+        assert_eq!(report.uploaded, 12, "{report:?}");
+    });
+    assert!(
+        (2..=super::DEFAULT_UPLOAD_WORKERS).contains(&peak),
+        "expected bounded concurrent mirror uploads, observed peak {peak}"
+    );
+    let photos = named(&env, ROOT_REAL_ID, "Photos");
+    assert_eq!(photos.len(), 1);
+    let year = named(&env, &photos[0].id, "2026");
+    assert_eq!(year.len(), 1);
+    assert_eq!(env.fake.children(&year[0].id).len(), 12);
+    assert_quiet(&replica.sync(&env.drive));
+}

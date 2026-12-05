@@ -185,6 +185,10 @@ impl<'a> Cycle<'a> {
         self.state.is_parked(id, self.now)
     }
 
+    pub(super) fn stopped(&self) -> bool {
+        (self.stop)()
+    }
+
     pub(super) fn save(&mut self) -> Result<(), Fatal> {
         self.ops = 0;
         self.saved = Instant::now();

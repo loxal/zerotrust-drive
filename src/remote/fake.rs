@@ -146,6 +146,8 @@ struct State {
     /// [`REFRESH_TOKEN`]'s grant was revoked.
     refresh_revoked: bool,
     counts: HashMap<Op, usize>,
+    in_flight: HashMap<Op, usize>,
+    peak_in_flight: HashMap<Op, usize>,
     next_id: u64,
     quota_limit: Option<u64>,
     page_size: Option<usize>,
@@ -674,6 +676,14 @@ impl FakeDrive {
         self.lock().counts.get(&op).copied().unwrap_or(0)
     }
 
+    pub(crate) fn peak_in_flight(&self, op: Op) -> usize {
+        self.lock().peak_in_flight.get(&op).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn reset_peak_in_flight(&self) {
+        self.lock().peak_in_flight.clear();
+    }
+
     pub(crate) fn revoke_tokens(&self) {
         self.lock().tokens.clear();
     }
@@ -1107,6 +1117,23 @@ fn classify(request: &Request) -> Option<(Op, Option<String>)> {
     }
 }
 
+struct InFlight<'a> {
+    state: &'a Mutex<State>,
+    op: Op,
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(count) = guard.in_flight.get_mut(&self.op) {
+            *count = count.saturating_sub(1);
+        }
+    }
+}
+
 fn serve(mut stream: TcpStream, state: &Mutex<State>, base: &str) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let Ok(request) = read_request(&stream) else {
@@ -1120,6 +1147,8 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>, base: &str) {
         );
         return;
     };
+    // Declared before `guard` so `guard` always drops before `InFlight::drop`.
+    let mut _in_flight = None;
     let mut guard = state.lock().unwrap_or_else(|poison| poison.into_inner());
     *guard.counts.entry(op).or_default() += 1;
     if !matches!(op, Op::Token | Op::DeviceCode | Op::Revoke) {
@@ -1137,6 +1166,14 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>, base: &str) {
             );
             return;
         }
+    }
+    {
+        let active = guard.in_flight.entry(op).or_default();
+        *active += 1;
+        let current = *active;
+        let peak = guard.peak_in_flight.entry(op).or_default();
+        *peak = (*peak).max(current);
+        _in_flight = Some(InFlight { state, op });
     }
     if let Some(delay) = guard.delay
         && !matches!(op, Op::Token | Op::DeviceCode | Op::Revoke)

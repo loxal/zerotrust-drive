@@ -76,6 +76,11 @@ use crate::remote::gdrive::{
 
 /// How old a modification must be before a file is uploaded.
 pub(crate) const DEFAULT_STABLE_AGE: Duration = Duration::from_secs(2);
+/// Concurrent file uploads in a push pass; Drive's request pacing still
+/// bounds them. Mirrors the mirror's four download workers.
+pub(crate) const DEFAULT_UPLOAD_WORKERS: usize = 4;
+/// Upper bound on concurrent file upload workers.
+pub(crate) const MAX_UPLOAD_WORKERS: usize = 16;
 
 #[derive(Clone, Debug)]
 pub(crate) struct PlainOptions {
@@ -101,8 +106,22 @@ pub(crate) struct PlainOptions {
     /// holds them (`zdrive sync --allow-deletions N`); a service never sets
     /// it.
     pub allow_deletions: Option<u64>,
+    /// Concurrent file upload workers; clamped to `1..=MAX_UPLOAD_WORKERS`
+    /// (`0` uses [`DEFAULT_UPLOAD_WORKERS`]).
+    pub upload_workers: usize,
     /// Called every few seconds while a long cycle runs.
     pub progress: Option<fn(&Progress)>,
+}
+
+impl PlainOptions {
+    /// Bounded concurrent file upload worker count for push passes.
+    pub(crate) fn effective_upload_workers(&self) -> usize {
+        if self.upload_workers == 0 {
+            DEFAULT_UPLOAD_WORKERS
+        } else {
+            self.upload_workers.clamp(1, MAX_UPLOAD_WORKERS)
+        }
+    }
 }
 
 /// What a running cycle has done so far.

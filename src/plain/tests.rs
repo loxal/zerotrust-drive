@@ -38,6 +38,7 @@ impl Replica {
             stable_age: Duration::ZERO,
             mirror: false,
             allow_deletions: None,
+            upload_workers: DEFAULT_UPLOAD_WORKERS,
             progress: None,
         };
         Self { _dir: dir, options }
@@ -1439,4 +1440,301 @@ fn office_and_editor_lock_and_swap_files_are_neither_uploaded_nor_downloaded() {
     let files = env.fake.files();
     assert!(files.iter().any(|f| f.id == remote_lock && !f.trashed));
     assert!(files.iter().any(|f| f.id == remote_swap && !f.trashed));
+}
+
+#[test]
+fn parallel_uploads_create_and_update_files_concurrently_within_worker_bound() {
+    let env = Env::new();
+    let replica = env.replica("parallel-uploads");
+    for n in 0..12 {
+        let rel = match n % 3 {
+            0 => format!("f{n:02}.txt"),
+            1 => format!("sub/a/f{n:02}.txt"),
+            _ => format!("sub/b/f{n:02}.txt"),
+        };
+        replica.write(&rel, format!("create-{n}").as_bytes());
+    }
+    // Hold the first upload to arrive so peer workers must finish the other 11
+    // files concurrently while it stays parked.
+    env.fake.hold(Hold {
+        op: Op::Multipart,
+        suffix: ".txt",
+        skip: 0,
+        commit: false,
+    });
+    let mut peak = 0;
+    std::thread::scope(|scope| {
+        let syncing = scope.spawn(|| replica.try_sync(&env.drive));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while env.fake.held() == 0 || env.fake.count(Op::Multipart) < 12 {
+            if Instant::now() >= deadline {
+                env.fake.release_held();
+                panic!("no parallel file creates");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        peak = env.fake.peak_in_flight(Op::Multipart);
+        env.fake.release_held();
+        let report = syncing.join().expect("sync thread").expect("sync");
+        assert_eq!(report.folders_created, 3, "{report:?}");
+        assert_eq!(report.uploaded, 12, "{report:?}");
+    });
+    assert!(
+        (2..=DEFAULT_UPLOAD_WORKERS).contains(&peak),
+        "expected bounded concurrent creates, observed peak {peak}"
+    );
+    assert_converged(&env.fake, &env.drive, &replica);
+
+    // Now edit every file and prove content updates also run concurrently.
+    env.fake.reset_peak_in_flight();
+    for n in 0..12 {
+        let rel = match n % 3 {
+            0 => format!("f{n:02}.txt"),
+            1 => format!("sub/a/f{n:02}.txt"),
+            _ => format!("sub/b/f{n:02}.txt"),
+        };
+        replica.write(&rel, format!("updated-content-{n}").as_bytes());
+    }
+    let held_before = env.fake.held();
+    env.fake.hold(Hold {
+        op: Op::UpdateMedia,
+        suffix: ".txt",
+        skip: 0,
+        commit: false,
+    });
+    let mut update_peak = 0;
+    std::thread::scope(|scope| {
+        let syncing = scope.spawn(|| replica.try_sync(&env.drive));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while env.fake.held() == held_before || env.fake.count(Op::UpdateMedia) < 12 {
+            if Instant::now() >= deadline {
+                env.fake.release_held();
+                panic!("no parallel content updates");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        update_peak = env.fake.peak_in_flight(Op::UpdateMedia);
+        env.fake.release_held();
+        let report = syncing.join().expect("sync thread").expect("sync");
+        assert_eq!(report.uploaded, 12, "{report:?}");
+    });
+    assert!(
+        (2..=DEFAULT_UPLOAD_WORKERS).contains(&update_peak),
+        "expected bounded concurrent updates, observed peak {update_peak}"
+    );
+    assert_converged(&env.fake, &env.drive, &replica);
+}
+
+#[test]
+fn parallel_uploads_respect_configured_worker_limit() {
+    let env = Env::new();
+    let mut replica = env.replica("parallel-limit");
+    replica.options.upload_workers = 2;
+    for n in 0..6 {
+        replica.write(&format!("f{n:02}.txt"), format!("payload-{n}").as_bytes());
+    }
+    env.fake.hold(Hold {
+        op: Op::Multipart,
+        suffix: ".txt",
+        skip: 0,
+        commit: false,
+    });
+    std::thread::scope(|scope| {
+        let syncing = scope.spawn(|| replica.try_sync(&env.drive));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while env.fake.held() == 0 || env.fake.count(Op::Multipart) < 6 {
+            if Instant::now() >= deadline {
+                env.fake.release_held();
+                panic!("worker 2 did not finish queue");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        env.fake.release_held();
+        let report = syncing.join().expect("sync thread").expect("sync");
+        assert_eq!(report.uploaded, 6, "{report:?}");
+    });
+    assert_eq!(
+        env.fake.peak_in_flight(Op::Multipart),
+        2,
+        "peak concurrency must match configured worker bound"
+    );
+    assert_converged(&env.fake, &env.drive, &replica);
+}
+
+#[test]
+fn parallel_uploads_isolate_partial_failures_conflicts_and_denials() {
+    let env = Env::new();
+    let replica = env.replica("parallel-partial-failures");
+    replica.write("edit-a.txt", b"a1");
+    replica.write("edit-b.txt", b"b1");
+    replica.write("readonly.txt", b"ro1");
+    replica.sync(&env.drive);
+    let ro_id = env.id("readonly.txt");
+    env.fake.set_capabilities(&ro_id, false, true, true);
+
+    replica.write("edit-a.txt", b"a2 updated");
+    replica.write("edit-b.txt", b"b2 updated");
+    replica.write("readonly.txt", b"ro2 local");
+    for n in 0..6 {
+        replica.write(&format!("new-{n}.txt"), format!("new-{n}").as_bytes());
+    }
+    // Fail one create and one update with 400; drop one committed create so
+    // it exercises 409 + reserved-id reconciliation alongside peer uploads.
+    env.fake
+        .fault(Op::Multipart, Fault::Status(400, "badRequest"));
+    env.fake.fault(Op::Multipart, Fault::CommitThenDrop);
+    env.fake
+        .fault(Op::UpdateMedia, Fault::Status(400, "badRequest"));
+
+    let report = replica.try_sync(&env.drive).expect("sync finishes");
+    assert_eq!(report.uploaded, 6, "5 creates + 1 update: {report:?}");
+    assert_eq!(report.parked, 1, "readonly edit parked: {report:?}");
+    assert_eq!(report.errors.len(), 3, "{report:?}");
+
+    // Exactly the one failed create remains in `pending`, preserving its id.
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&replica.options.state_file).expect("read state"))
+            .expect("parse state");
+    let pending = saved["pending"].as_object().expect("pending map");
+    assert_eq!(
+        pending.len(),
+        1,
+        "only failed create stays pending: {pending:?}"
+    );
+    let (failed_rel, reserved_id) = pending.iter().next().expect("one pending create");
+    let reserved_id = reserved_id.as_str().expect("string id").to_string();
+    assert!(
+        saved.get("sessions").is_none(),
+        "no stale sessions: {saved}"
+    );
+
+    // Next cycle uploads the failed create under its reserved id and the
+    // failed update, without duplicating any previously completed file.
+    let report = replica.sync(&env.drive);
+    assert_eq!(report.uploaded, 2, "{report:?}");
+    assert_eq!(env.id(failed_rel), reserved_id);
+    assert_eq!(env.fake.file(&ro_id).unwrap().content, b"ro1");
+    assert_eq!(replica.read("edit-a.txt"), b"a2 updated");
+    assert_eq!(replica.read("edit-b.txt"), b"b2 updated");
+    let live_count = env
+        .fake
+        .files()
+        .into_iter()
+        .filter(|file| !file.trashed)
+        .count();
+    // Sync folder + 3 existing + 6 new files, zero duplicates.
+    assert_eq!(live_count, 10);
+}
+
+#[test]
+fn parallel_resumable_uploads_checkpoint_and_converge_concurrently() {
+    let env = Env::resumable();
+    let replica = env.replica("parallel-resumable");
+    let mut expected = Tree::new();
+    for n in 0..6u32 {
+        let name = format!("big-{n:02}.bin");
+        let bytes: Vec<u8> = (0..(512u32 << 10))
+            .map(|idx| ((idx.wrapping_mul(17).wrapping_add(n)) % 251) as u8)
+            .collect();
+        replica.write(&name, &bytes);
+        expected.insert(name, Some(bytes));
+    }
+    // Hold the first chunk to arrive after committing it so peer workers
+    // open, checkpoint, upload and finish the remaining 5 resumable sessions
+    // (10 chunks) concurrently.
+    env.fake.hold(Hold {
+        op: Op::Chunk,
+        suffix: ".bin",
+        skip: 0,
+        commit: true,
+    });
+    let mut chunk_peak = 0;
+    std::thread::scope(|scope| {
+        let syncing = scope.spawn(|| replica.try_sync(&env.drive));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while env.fake.held() == 0 || env.fake.count(Op::Chunk) < 11 {
+            if Instant::now() >= deadline {
+                env.fake.release_held();
+                panic!("peer resumable uploads did not progress concurrently");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        chunk_peak = env.fake.peak_in_flight(Op::Chunk);
+        env.fake.release_held();
+        let report = syncing.join().expect("sync thread").expect("sync");
+        assert_eq!(report.uploaded, 6, "{report:?}");
+    });
+    assert!(
+        (2..=DEFAULT_UPLOAD_WORKERS).contains(&chunk_peak),
+        "expected concurrent resumable chunks, observed peak {chunk_peak}"
+    );
+    let local = assert_converged(&env.fake, &env.drive, &replica);
+    assert_eq!(local, expected);
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&replica.options.state_file).expect("read state"))
+            .expect("parse state");
+    assert!(saved["pending"].as_object().unwrap().is_empty());
+    assert!(saved.get("sessions").is_none());
+}
+
+#[test]
+fn parallel_uploads_stop_promptly_and_keep_completed_work() {
+    let env = Env::new();
+    let mut replica = env.replica("parallel-stop");
+    replica.options.upload_workers = 2;
+    for n in 0..12 {
+        replica.write(&format!("s{n:02}.txt"), format!("stop-{n}").as_bytes());
+    }
+    env.fake.hold(Hold {
+        op: Op::Multipart,
+        suffix: ".txt",
+        skip: 0,
+        commit: false,
+    });
+    let results: RefCell<Vec<Result<CycleReport, String>>> = RefCell::new(Vec::new());
+    std::thread::scope(|scope| {
+        let releaser = scope.spawn(|| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while env.fake.held() == 0 || env.fake.count(Op::Multipart) < 2 {
+                if Instant::now() >= deadline {
+                    env.fake.release_held();
+                    panic!("uploads never started");
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Allow the coordinator to observe the stop signal before freeing the held upload.
+            std::thread::sleep(Duration::from_millis(60));
+            env.fake.release_held();
+        });
+        super::engine::watch_with_grace(
+            &env.drive,
+            &replica.options,
+            Duration::from_millis(10),
+            Duration::ZERO,
+            &|| env.fake.count(Op::Multipart) >= 2,
+            &mut |result| results.borrow_mut().push(result.clone()),
+        )
+        .expect("watch");
+        releaser.join().expect("releaser");
+    });
+    let results = results.into_inner();
+    assert_eq!(results.len(), 1);
+    let error = results[0].as_ref().unwrap_err();
+    assert!(
+        error.contains("stopped before the cycle finished"),
+        "{error}"
+    );
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&replica.options.state_file).expect("read state"))
+            .expect("parse state");
+    let completed = saved["entries"].as_object().expect("entries").len();
+    assert!(
+        (1..12).contains(&completed),
+        "expected partial progress saved before stop, got {completed}"
+    );
+
+    // Follow-up sync finishes only the remaining files without duplicates.
+    let report = replica.sync(&env.drive);
+    assert_eq!(report.uploaded as usize + completed, 12, "{report:?}");
+    assert_converged(&env.fake, &env.drive, &replica);
 }

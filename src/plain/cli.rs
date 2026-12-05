@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::{CycleReport, DEFAULT_STABLE_AGE, PlainOptions, Progress};
+use super::{CycleReport, DEFAULT_STABLE_AGE, DEFAULT_UPLOAD_WORKERS, PlainOptions, Progress};
 use crate::RunOptions;
 use crate::refusal::{self, Class, Failure};
 use crate::remote::cli as remote_cli;
@@ -309,6 +309,7 @@ pub(crate) fn options(
         stable_age: DEFAULT_STABLE_AGE,
         mirror: config.mirror,
         allow_deletions: None,
+        upload_workers: DEFAULT_UPLOAD_WORKERS,
         progress: Some(show_progress),
     }
 }
