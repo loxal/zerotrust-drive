@@ -33,6 +33,9 @@ const STATE_FILE: &str = "state.json";
 const PACK_CACHE_FORMAT: &str = "zerotrust-drive-remote-pack-cache";
 const PACK_CACHE_VERSION: u32 = 1;
 const PACK_CACHE_FILE: &str = "pack-cache.json";
+const PUSH_FENCE_FORMAT: &str = "zerotrust-drive-remote-push-fence";
+const PUSH_FENCE_VERSION: u32 = 1;
+const PUSH_FENCE_FILE: &str = "push-fence.json";
 pub(crate) const LOCK_FILE: &str = "lock";
 const HEADERS_DIR: &str = "headers";
 pub(crate) const OUTGOING_DIR: &str = "outgoing";
@@ -41,6 +44,7 @@ const INCOMING_DIR: &str = "incoming";
 const DAMAGED_DIR: &str = "damaged";
 const MAX_STATE_FILE: u64 = 64 * 1024;
 const MAX_PACK_CACHE_FILE: u64 = 8 << 20;
+const MAX_PUSH_FENCE_FILE: u64 = 16 * 1024;
 const MAX_CHECKPOINT_FILE: u64 = 16 * 1024;
 /// A full header for `MAX_PACK_OBJECTS` entries.
 const MAX_HEADER_FILE: u64 = 15 << 20;
@@ -109,6 +113,44 @@ pub(crate) struct KnownLayout {
 pub(crate) struct PendingRoot {
     pub(crate) name: String,
     pub(crate) file_id: String,
+}
+
+/// Private side-file recording the remote epoch under which an in-flight
+/// `publish_root` planned its object skips, kept outside `state.json` so
+/// `StateRecord` (`#[serde(deny_unknown_fields)]`) stays backward-compatible.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PendingPushFence {
+    format: String,
+    version: u32,
+    pub(crate) root_name: String,
+    pub(crate) root_file_id: String,
+    pub(crate) planned_epoch: u64,
+}
+
+impl PendingPushFence {
+    pub(crate) fn new(root_name: String, root_file_id: String, planned_epoch: u64) -> Self {
+        Self {
+            format: PUSH_FENCE_FORMAT.to_string(),
+            version: PUSH_FENCE_VERSION,
+            root_name,
+            root_file_id,
+            planned_epoch,
+        }
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.format != PUSH_FENCE_FORMAT {
+            return Err(format!("format is not {PUSH_FENCE_FORMAT}"));
+        }
+        if self.version != PUSH_FENCE_VERSION {
+            return Err(format!("version {} is not supported", self.version));
+        }
+        if self.root_name.is_empty() || !valid_file_id(&self.root_file_id) {
+            return Err("names an invalid pending push fence root".to_string());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -348,6 +390,7 @@ impl RemoteState {
                     remove_tree(&dir.join(name))?;
                 }
                 let _ = remove_if_present(&dir.join(PACK_CACHE_FILE))?;
+                let _ = remove_if_present(&dir.join(PUSH_FENCE_FILE))?;
                 StateRecord::new(folder_id)
             }
         };
@@ -399,6 +442,35 @@ impl RemoteState {
 
     pub(crate) fn clear_pack_cache(&self) -> Result<(), RemoteError> {
         if remove_if_present(&self.dir.join(PACK_CACHE_FILE))? {
+            File::open(&self.dir)?.sync_all()?;
+        }
+        Ok(())
+    }
+
+    /// Loads the persisted in-flight push epoch fence, if any. Fails closed
+    /// on malformed content so crash-recovery checks are never silently dropped.
+    pub(crate) fn load_push_fence(&self) -> Result<Option<PendingPushFence>, RemoteError> {
+        let path = self.dir.join(PUSH_FENCE_FILE);
+        let Some(bytes) = read_private_file(&path, MAX_PUSH_FENCE_FILE)? else {
+            return Ok(None);
+        };
+        let fence: PendingPushFence = serde_json::from_slice(&bytes)
+            .map_err(|error| RemoteError::Local(format!("{}: {error}", path.display())))?;
+        fence
+            .validate()
+            .map_err(|error| RemoteError::Local(format!("{}: {error}", path.display())))?;
+        Ok(Some(fence))
+    }
+
+    pub(crate) fn save_push_fence(&self, fence: &PendingPushFence) -> Result<(), RemoteError> {
+        fence.validate().map_err(RemoteError::Local)?;
+        let bytes = serde_json::to_vec_pretty(fence)
+            .map_err(|error| RemoteError::Local(error.to_string()))?;
+        write_private_file(&self.dir.join(PUSH_FENCE_FILE), &bytes)
+    }
+
+    pub(crate) fn clear_push_fence(&self) -> Result<(), RemoteError> {
+        if remove_if_present(&self.dir.join(PUSH_FENCE_FILE))? {
             File::open(&self.dir)?.sync_all()?;
         }
         Ok(())

@@ -11,11 +11,13 @@
 //! <folder>/packs/<md5>-<size>.zpk    append-only object packs
 //! <folder>/roots/<gen:020>-<md5>.zr  append-only exact `_root.age` copies
 //! <folder>/leases/<host>-<id>.json   advisory writer leases
+//! <folder>/epochs/<epoch:016x>-<id:32hex>.ze append-only authenticated GC epoch records (lazy)
 //! ```
 
 use serde::{Deserialize, Serialize};
 
 use super::{hex, unhex};
+use crate::crypto::{decrypt_bytes, encrypt_bytes};
 use crate::v2::ObjectRef;
 use crate::v2::replica::MAX_OBJECT_CIPHERTEXT;
 
@@ -24,7 +26,14 @@ pub(crate) const KDF_NAME: &str = "_kdf.json";
 pub(crate) const PACKS_DIR: &str = "packs";
 pub(crate) const ROOTS_DIR: &str = "roots";
 pub(crate) const LEASES_DIR: &str = "leases";
+pub(crate) const EPOCHS_DIR: &str = "epochs";
 pub(crate) const MAX_SMALL_FILE: u64 = 64 * 1024;
+pub(crate) const MAX_EPOCH_RECORD: u64 = 16 * 1024;
+pub(crate) const EPOCH_RECORD_FORMAT: &str = "zerotrust-drive-remote-epoch";
+pub(crate) const EPOCH_RECORD_VERSION: u32 = 1;
+
+const EPOCH_KEY_DOMAIN: &[u8] = b"zerotrust-drive\0remote-v1\0epoch-key\0";
+const EPOCH_RECORD_AAD_PREFIX: &[u8] = b"zerotrust-drive\0remote-v1\0epoch-record\0";
 
 const MARKER_FORMAT: &str = "zerotrust-drive-remote";
 pub(crate) const REMOTE_FORMAT_VERSION: u32 = 1;
@@ -194,6 +203,174 @@ pub(crate) fn parse_root_record_name(name: &str) -> Option<(u64, [u8; 16])> {
     Some((number, unhex::<16>(md5)?))
 }
 
+pub(crate) fn epoch_record_name(epoch: u64, record_id: &[u8; 16]) -> String {
+    format!("{epoch:016x}-{}.ze", hex(record_id))
+}
+
+/// Strictly parses `<16 lowercase hex>-<32 lowercase hex>.ze`, rejecting epoch == 0.
+pub(crate) fn parse_epoch_record_name(name: &str) -> Option<(u64, [u8; 16])> {
+    let stem = name.strip_suffix(".ze")?;
+    let (epoch_hex, id_hex) = stem.split_once('-')?;
+    if epoch_hex.len() != 16
+        || !epoch_hex
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    {
+        return None;
+    }
+    let epoch = u64::from_str_radix(epoch_hex, 16).ok()?;
+    if epoch == 0 {
+        return None;
+    }
+    Some((epoch, unhex::<16>(id_hex)?))
+}
+
+/// Derives a domain-separated subkey for encrypting and authenticating remote
+/// GC epoch records without reusing the raw v2 store key directly.
+pub(crate) fn derive_remote_epoch_key(store_key: &[u8; 32]) -> [u8; 32] {
+    use blake2::{Blake2s256, Digest};
+    let mut hasher = Blake2s256::new();
+    hasher.update(EPOCH_KEY_DOMAIN);
+    hasher.update(store_key);
+    hasher.finalize().into()
+}
+
+/// Associated data binding an epoch record ciphertext to its filename `(epoch,
+/// record_id)` and the remote store's KDF digest (`kdf_md5`).
+pub(crate) fn epoch_record_aad(epoch: u64, record_id: &[u8; 16], kdf_md5: &[u8; 16]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(EPOCH_RECORD_AAD_PREFIX.len() + 8 + 16 + 16);
+    aad.extend_from_slice(EPOCH_RECORD_AAD_PREFIX);
+    aad.extend_from_slice(&epoch.to_le_bytes());
+    aad.extend_from_slice(record_id);
+    aad.extend_from_slice(kdf_md5);
+    aad
+}
+
+/// Authenticated payload of one append-only `epochs/<epoch>-<id>.ze` record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EpochRecord {
+    pub(crate) format: String,
+    pub(crate) version: u32,
+    pub(crate) epoch: u64,
+    pub(crate) record_id: [u8; 16],
+    pub(crate) previous_epoch: u64,
+    pub(crate) kdf_md5: [u8; 16],
+    pub(crate) actor_id: [u8; 16],
+    pub(crate) created_unix_seconds: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) head_number: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) head_generation: Option<ObjectRef>,
+    /// Lowest generation retained by this GC run (`Some(1)` for default GC,
+    /// `Some(ckpt.number)` for `--prune-pre-checkpoint`, `None` if remote had no roots).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) retained_floor_number: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) retained_floor_generation: Option<ObjectRef>,
+    pub(crate) planned_delete_packs: u64,
+    pub(crate) planned_delete_roots: u64,
+}
+
+impl EpochRecord {
+    pub(crate) fn validate(
+        &self,
+        expected_epoch: u64,
+        expected_id: &[u8; 16],
+        expected_kdf_md5: &[u8; 16],
+    ) -> Result<(), String> {
+        if self.format != EPOCH_RECORD_FORMAT {
+            return Err(format!("epoch record format is not {EPOCH_RECORD_FORMAT}"));
+        }
+        if self.version != EPOCH_RECORD_VERSION {
+            return Err(format!(
+                "epoch record version {} is not supported (expected {EPOCH_RECORD_VERSION})",
+                self.version
+            ));
+        }
+        if self.epoch == 0 || self.epoch != expected_epoch {
+            return Err(format!(
+                "epoch record number {} does not match filename epoch {expected_epoch}",
+                self.epoch
+            ));
+        }
+        if &self.record_id != expected_id {
+            return Err("epoch record id does not match filename id".to_string());
+        }
+        if self.previous_epoch != self.epoch - 1 {
+            return Err(format!(
+                "epoch record previous_epoch {} is not epoch - 1 ({})",
+                self.previous_epoch,
+                self.epoch - 1
+            ));
+        }
+        if &self.kdf_md5 != expected_kdf_md5 {
+            return Err("epoch record kdf_md5 does not match remote store".to_string());
+        }
+        if self.head_number.is_some() != self.head_generation.is_some() {
+            return Err("epoch record head metadata is incomplete".to_string());
+        }
+        if self.head_number.is_some_and(|number| number == 0) {
+            return Err("epoch record head_number must be >= 1".to_string());
+        }
+        if self.retained_floor_number.is_some() != self.retained_floor_generation.is_some() {
+            return Err("epoch record retained floor metadata is incomplete".to_string());
+        }
+        if self.retained_floor_number.is_some_and(|number| number == 0) {
+            return Err("epoch record retained_floor_number must be >= 1".to_string());
+        }
+        if let (Some(head), Some(floor)) = (self.head_number, self.retained_floor_number)
+            && (floor < 1 || floor > head)
+        {
+            return Err(format!(
+                "epoch record retained floor {floor} is outside 1..={head}"
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn encode_epoch_record(
+    epoch_key: &[u8; 32],
+    record: &EpochRecord,
+) -> Result<Vec<u8>, String> {
+    record.validate(record.epoch, &record.record_id, &record.kdf_md5)?;
+    let plaintext = serde_json::to_vec(record)
+        .map_err(|error| format!("serialize remote epoch record: {error}"))?;
+    let aad = epoch_record_aad(record.epoch, &record.record_id, &record.kdf_md5);
+    let ciphertext = encrypt_bytes(epoch_key, &plaintext, &aad)?;
+    if ciphertext.len() as u64 > MAX_EPOCH_RECORD {
+        return Err(format!(
+            "encoded epoch record exceeds {MAX_EPOCH_RECORD} bytes"
+        ));
+    }
+    Ok(ciphertext)
+}
+
+pub(crate) fn decode_epoch_record(
+    epoch_key: &[u8; 32],
+    filename_epoch: u64,
+    filename_id: &[u8; 16],
+    expected_kdf_md5: &[u8; 16],
+    ciphertext: &[u8],
+) -> Result<EpochRecord, String> {
+    if filename_epoch == 0 {
+        return Err("epoch record filename epoch must be >= 1".to_string());
+    }
+    if ciphertext.is_empty() || ciphertext.len() as u64 > MAX_EPOCH_RECORD {
+        return Err(format!(
+            "epoch record size {} is outside 1..={MAX_EPOCH_RECORD}",
+            ciphertext.len()
+        ));
+    }
+    let aad = epoch_record_aad(filename_epoch, filename_id, expected_kdf_md5);
+    let plaintext = decrypt_bytes(epoch_key, ciphertext, &aad)?;
+    let record: EpochRecord = serde_json::from_slice(&plaintext)
+        .map_err(|error| format!("parse authenticated epoch record: {error}"))?;
+    record.validate(filename_epoch, filename_id, expected_kdf_md5)?;
+    Ok(record)
+}
+
 /// One object inside a pack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PackEntry {
@@ -356,5 +533,124 @@ mod tests {
         let mut bad_md5 = marker;
         bad_md5.kdf_md5 = "ABC".to_string();
         assert!(Marker::decode(&serde_json::to_vec(&bad_md5).unwrap()).is_err());
+    }
+
+    #[test]
+    fn epoch_record_names_round_trip_and_reject_invalid() {
+        let id = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
+            0x32, 0x10,
+        ];
+        let name = epoch_record_name(1, &id);
+        assert_eq!(name, "0000000000000001-0123456789abcdeffedcba9876543210.ze");
+        assert_eq!(parse_epoch_record_name(&name), Some((1, id)));
+        let max_name = epoch_record_name(u64::MAX, &id);
+        assert_eq!(parse_epoch_record_name(&max_name), Some((u64::MAX, id)));
+
+        // Reject epoch == 0, uppercase hex, wrong lengths, lookalikes.
+        assert_eq!(parse_epoch_record_name(&epoch_record_name(0, &id)), None);
+        assert_eq!(
+            parse_epoch_record_name("000000000000000A-0123456789abcdeffedcba9876543210.ze"),
+            None
+        );
+        assert_eq!(
+            parse_epoch_record_name("0000000000000001-0123456789ABCDEFFEDCBA9876543210.ze"),
+            None
+        );
+        assert_eq!(
+            parse_epoch_record_name("000000000000001-0123456789abcdeffedcba9876543210.ze"),
+            None
+        );
+        assert_eq!(
+            parse_epoch_record_name("0000000000000001-0123456789abcdef.ze"),
+            None
+        );
+        assert_eq!(parse_epoch_record_name(".DS_Store"), None);
+        assert_eq!(
+            parse_epoch_record_name("0000000000000001-0123456789abcdeffedcba9876543210.ze.tmp"),
+            None
+        );
+    }
+
+    #[test]
+    fn epoch_record_crypto_kat_round_trip_and_tamper_rejection() {
+        let store_key = [0x42u8; 32];
+        let epoch_key = derive_remote_epoch_key(&store_key);
+        // Pin domain-separated Blake2s-256 derivation against accidental drift.
+        assert_ne!(epoch_key, store_key);
+        assert_eq!(
+            hex(&epoch_key),
+            hex(&{
+                use blake2::{Blake2s256, Digest};
+                let mut h = Blake2s256::new();
+                h.update(b"zerotrust-drive\0remote-v1\0epoch-key\0");
+                h.update(store_key);
+                let out: [u8; 32] = h.finalize().into();
+                out
+            })
+        );
+
+        let record_id = [0x11u8; 16];
+        let kdf_md5 = [0x22u8; 16];
+        let aad = epoch_record_aad(3, &record_id, &kdf_md5);
+        assert!(aad.starts_with(b"zerotrust-drive\0remote-v1\0epoch-record\0"));
+        assert_eq!(
+            aad.len(),
+            b"zerotrust-drive\0remote-v1\0epoch-record\0".len() + 8 + 16 + 16
+        );
+        assert_eq!(&aad[aad.len() - 40..aad.len() - 32], &3u64.to_le_bytes());
+        assert_eq!(&aad[aad.len() - 32..aad.len() - 16], &record_id);
+        assert_eq!(&aad[aad.len() - 16..], &kdf_md5);
+
+        let record = EpochRecord {
+            format: EPOCH_RECORD_FORMAT.to_string(),
+            version: EPOCH_RECORD_VERSION,
+            epoch: 3,
+            record_id,
+            previous_epoch: 2,
+            kdf_md5,
+            actor_id: [0x33u8; 16],
+            created_unix_seconds: 1_700_000_000,
+            head_number: Some(7),
+            head_generation: Some(reference(7)),
+            retained_floor_number: Some(5),
+            retained_floor_generation: Some(reference(5)),
+            planned_delete_packs: 2,
+            planned_delete_roots: 4,
+        };
+        let ct = encode_epoch_record(&epoch_key, &record).unwrap();
+        let decoded = decode_epoch_record(&epoch_key, 3, &record_id, &kdf_md5, &ct).unwrap();
+        assert_eq!(decoded, record);
+
+        // Renamed filename (wrong epoch or wrong id) fails AEAD.
+        assert!(decode_epoch_record(&epoch_key, 4, &record_id, &kdf_md5, &ct).is_err());
+        assert!(decode_epoch_record(&epoch_key, 3, &[0x99u8; 16], &kdf_md5, &ct).is_err());
+        // Cross-store transplant (different kdf_md5) fails AEAD.
+        assert!(decode_epoch_record(&epoch_key, 3, &record_id, &[0x88u8; 16], &ct).is_err());
+        // Wrong key fails AEAD.
+        assert!(decode_epoch_record(&[0x01u8; 32], 3, &record_id, &kdf_md5, &ct).is_err());
+        // Bit-flipped ciphertext fails AEAD.
+        let mut flipped = ct.clone();
+        flipped[30] ^= 0x01;
+        assert!(decode_epoch_record(&epoch_key, 3, &record_id, &kdf_md5, &flipped).is_err());
+        // Oversized ciphertext rejected before decryption.
+        let oversized = vec![0u8; (MAX_EPOCH_RECORD as usize) + 1];
+        assert!(decode_epoch_record(&epoch_key, 3, &record_id, &kdf_md5, &oversized).is_err());
+
+        // Tampered JSON field encrypted under right AAD fails validation.
+        let mut bad_prev = record.clone();
+        bad_prev.previous_epoch = 0;
+        let bad_ct =
+            encrypt_bytes(&epoch_key, &serde_json::to_vec(&bad_prev).unwrap(), &aad).unwrap();
+        assert!(decode_epoch_record(&epoch_key, 3, &record_id, &kdf_md5, &bad_ct).is_err());
+        // Unknown JSON field fails deny_unknown_fields.
+        let mut raw: serde_json::Value = serde_json::to_value(&record).unwrap();
+        raw["extra"] = serde_json::json!(true);
+        let extra_ct = encrypt_bytes(&epoch_key, &serde_json::to_vec(&raw).unwrap(), &aad).unwrap();
+        assert!(decode_epoch_record(&epoch_key, 3, &record_id, &kdf_md5, &extra_ct).is_err());
+        // Floor > head rejected.
+        let mut bad_floor = record;
+        bad_floor.retained_floor_number = Some(8);
+        assert!(encode_epoch_record(&epoch_key, &bad_floor).is_err());
     }
 }

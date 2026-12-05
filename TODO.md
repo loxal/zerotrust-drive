@@ -24,11 +24,3 @@
   extension is absent (`--fuse-backend auto`), but W2/W3 were not measured against the kext. The
   macFUSE wiki lists missing features and lower performance; measure, then decide whether `auto`
   should ever prefer FSKit while the kext is loaded.
-* Remote garbage collection: remote packs and root records are append-only, so Drive usage grows
-  with every generation's new objects, like the local store before GC. Findings from the remote
-  format that shape the design: a pack bundles many objects, so a pack is reclaimable only when
-  none of its objects is reachable (or after repacking); no root record names the replica that
-  wrote it; a pusher skips objects that already exist in remote packs, so a GC that deletes a pack
-  between that check and the pusher's root record publishes a root that reaches a deleted object
-  (needs a lease or epoch fence); and a pull fast-forwards one generation at a time, so a lagging
-  replica needs every intermediate generation's objects, not only the head's.

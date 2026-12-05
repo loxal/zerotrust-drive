@@ -1426,6 +1426,7 @@ impl RemoteProvider for YandexDisk {
             resumable_uploads: false,
             list_md5: true,
             properties: false,
+            soft_delete: false,
         }
     }
 

@@ -709,7 +709,7 @@ fn classify(op: &str, result: Result<Response<Body>, ureq::Error>) -> Outcome {
 /// Telemetry class of an operation label; labels never carry names or ids.
 /// The first matching keyword wins, so the specific ones come first.
 pub(crate) fn request_class(op: &str) -> RequestClass {
-    const CLASSES: [(&str, RequestClass); 12] = [
+    const CLASSES: [(&str, RequestClass); 13] = [
         ("update file content", RequestClass::Upload),
         ("update file", RequestClass::Update),
         ("upload", RequestClass::Upload),
@@ -721,6 +721,7 @@ pub(crate) fn request_class(op: &str) -> RequestClass {
         ("metadata", RequestClass::Get),
         ("create", RequestClass::Create),
         ("bin", RequestClass::Trash),
+        ("delete", RequestClass::Trash),
         ("token", RequestClass::Token),
     ];
     CLASSES
@@ -2411,8 +2412,8 @@ impl GoogleDrive {
     }
 
     /// Moves a file or folder to the Drive bin, where it stays recoverable
-    /// for 30 days. Encrypted replication never removes anything; plain
-    /// sync mirrors a local deletion with it.
+    /// for 30 days. Plain sync mirrors a local deletion with it, and remote
+    /// GC uses it by default unless `--permanent` is requested.
     pub(crate) fn trash(&self, id: &str) -> Result<DriveFile, RemoteError> {
         require_id(id)?;
         let url = self.url(&format!("/drive/v3/files/{id}"));
@@ -2426,6 +2427,31 @@ impl GoogleDrive {
                 .query("supportsAllDrives", "true")
                 .send(&body[..])
         })
+    }
+
+    /// Permanently deletes a file or folder, bypassing the Drive bin so
+    /// storage quota is freed immediately. Returns [`RemoteError::NotFound`]
+    /// if absent.
+    pub(crate) fn delete_permanent(&self, id: &str) -> Result<(), RemoteError> {
+        require_id(id)?;
+        let url = self.url(&format!("/drive/v3/files/{id}"));
+        self.run(
+            "delete file permanently",
+            true,
+            |agent, bearer| {
+                agent
+                    .delete(&url)
+                    .header("Authorization", bearer)
+                    .query("supportsAllDrives", "true")
+                    .call()
+            },
+            |response| match response.status().as_u16() {
+                200 | 204 => Step::Done(()),
+                status => Step::Fail(RemoteError::Protocol(format!(
+                    "delete file permanently: unexpected status {status}"
+                ))),
+            },
+        )
     }
 
     /// Resolves `path` (slash-separated folder names) below `parent`,
@@ -2488,6 +2514,7 @@ impl RemoteProvider for GoogleDrive {
             resumable_uploads: true,
             list_md5: true,
             properties: true,
+            soft_delete: true,
         }
     }
 
@@ -2553,6 +2580,10 @@ impl RemoteProvider for GoogleDrive {
 
     fn delete(&self, id: &str) -> Result<(), RemoteError> {
         GoogleDrive::trash(self, id).map(drop)
+    }
+
+    fn delete_permanent(&self, id: &str) -> Result<(), RemoteError> {
+        GoogleDrive::delete_permanent(self, id)
     }
 
     fn retry_policy(&self) -> RetryPolicy {
@@ -3423,6 +3454,7 @@ mod tests {
             ("read changes start token", RequestClass::Changes),
             ("list changes", RequestClass::Changes),
             ("move to the bin", RequestClass::Trash),
+            ("delete file permanently", RequestClass::Trash),
         ];
         for (label, class) in expected {
             assert!(

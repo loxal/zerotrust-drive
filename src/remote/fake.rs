@@ -58,6 +58,8 @@ pub(crate) enum Op {
     UpdateSession,
     ChangesStart,
     Changes,
+    /// Permanent file deletion (`DELETE /drive/v3/files/{id}`).
+    Delete,
     /// OAuth token revocation.
     Revoke,
 }
@@ -1113,6 +1115,9 @@ fn classify(request: &Request) -> Option<(Op, Option<String>)> {
             }
         }
         "PATCH" => Some((Op::Patch, file_id("/drive/v3/files/"))),
+        "DELETE" if path.starts_with("/drive/v3/files/") => {
+            Some((Op::Delete, file_id("/drive/v3/files/")))
+        }
         _ => None,
     }
 }
@@ -1322,7 +1327,7 @@ fn request_name(state: &State, op: Op, target: Option<&str>, request: &Request) 
             }
             session.metadata.clone()
         }
-        Op::Get | Op::Media | Op::Patch | Op::UpdateMedia | Op::UpdateSession => {
+        Op::Get | Op::Media | Op::Patch | Op::Delete | Op::UpdateMedia | Op::UpdateSession => {
             return state.files.get(target?).map(|file| file.name.clone());
         }
         _ => return None,
@@ -1707,6 +1712,33 @@ fn handle(
                     )
                 }
             }
+        }
+        Op::Delete => {
+            let Some(id) = target else {
+                return Reply::error(404, "notFound", "File not found.");
+            };
+            let Some(file) = state.files.get(id).cloned() else {
+                return Reply::error(404, "notFound", "File not found.");
+            };
+            if !file.can_trash {
+                return Reply::error(
+                    403,
+                    "insufficientFilePermissions",
+                    "The user does not have sufficient permissions for this file.",
+                );
+            }
+            let doomed: Vec<String> = state
+                .files
+                .keys()
+                .filter(|candidate| state.is_within(candidate, id))
+                .cloned()
+                .collect();
+            for gone in doomed {
+                state.files.remove(&gone);
+                state.creation_order.retain(|candidate| *candidate != gone);
+                state.log_change(&gone);
+            }
+            Reply::empty(204)
         }
         Op::CreateFolder => match serde_json::from_slice::<Value>(&request.body) {
             Ok(metadata) => state.create(&metadata, Vec::new()),

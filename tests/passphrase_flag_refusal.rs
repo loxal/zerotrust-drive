@@ -162,6 +162,7 @@ fn remote_subcommands_refuse_passphrase_flag_with_exit_2_and_zero_echo() {
             "--passphrase",
             secret,
         ],
+        vec!["remote", "gc", "--remote", "gd", "--passphrase", secret],
     ] {
         let output = run_zdrive(&args, None);
         assert_refused_passphrase_output(&output, &[secret]);
@@ -234,6 +235,7 @@ fn help_hides_retired_passphrase_flags_and_keeps_passphrase_file() {
         &["--help"][..],
         &["remote", "auth", "--help"][..],
         &["remote", "push", "--help"][..],
+        &["remote", "gc", "--help"][..],
     ] {
         let output = run_zdrive(args, None);
         assert!(output.status.success(), "{args:?}: {output:?}");

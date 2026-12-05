@@ -742,3 +742,30 @@ fn live_mount_replicates_each_commit_and_releases_its_lease() {
     assert!(live.run(Action::Pull, &base, &pull_state).unwrap().healthy);
     assert_eq!(Store::open(dir, store.key).contents(), expected);
 }
+
+#[test]
+fn mounted_replicator_retries_automatically_after_gc_epoch_conflict() {
+    let env = Env::new();
+    let store = Store::origin("mount-gc-epoch");
+    env.push(&store).unwrap();
+    let ztfs = mount(&store);
+    let mut worker = Worker::new(
+        RemoteName::parse("test").unwrap(),
+        store.base.display().to_string(),
+        Box::new(env.fake.client()),
+        env.folder.clone(),
+        store.state(&env.folder),
+        ztfs.inner.clone(),
+        FAST,
+    )
+    .unwrap();
+
+    // Advance local generation so sync::watch sees Relation::LocalAhead.
+    edit(&ztfs, &content(42, 256));
+    let conflict = RemoteError::Conflict(
+        "remote GC advanced the epoch from 0 to 1 during this push; retry push".to_string(),
+    );
+    // Worker::classify MUST return Step::Retry instead of blocking the mount read-only!
+    assert!(matches!(worker.classify(conflict, false), Step::Retry(_)));
+    assert!(!blocked(&ztfs));
+}

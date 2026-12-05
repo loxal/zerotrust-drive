@@ -48,8 +48,18 @@ pub(crate) fn fresh_peers<P: RemoteProvider + ?Sized>(
     own: Option<&LeaseRecord>,
     now: u64,
 ) -> Result<Vec<Peer>, RemoteError> {
-    let own = own.map(|lease| lease.file_id.as_str());
     let listing = provider.list(folder)?;
+    fresh_peers_in_listing(provider, &listing, own, now)
+}
+
+/// Evaluates fresh active leases from an already-fetched `leases/` listing.
+pub(crate) fn fresh_peers_in_listing<P: RemoteProvider + ?Sized>(
+    provider: &P,
+    listing: &[RemoteFile],
+    own: Option<&LeaseRecord>,
+    now: u64,
+) -> Result<Vec<Peer>, RemoteError> {
+    let own = own.map(|lease| lease.file_id.as_str());
     if provider.capabilities().properties {
         return Ok(listing
             .iter()
@@ -58,7 +68,7 @@ pub(crate) fn fresh_peers<P: RemoteProvider + ?Sized>(
             .collect());
     }
     let mut peers = Vec::new();
-    for file in &listing {
+    for file in listing {
         if file.is_folder() || !file.name.ends_with(".json") || Some(file.id.as_str()) == own {
             continue;
         }

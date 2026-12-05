@@ -38,14 +38,16 @@ use crate::v2::replica::{
 use crate::v2::{self, ChildFiles, CommitState, ObjectRef, V2NamespacePin};
 
 use super::format::{
-    KDF_NAME, LEASES_DIR, MARKER_NAME, MAX_PACK_OBJECTS, MAX_SMALL_FILE, Marker, PACK_PREFIX_LEN,
-    PACKS_DIR, PackEntry, ROOTS_DIR, TARGET_PACK_BYTES, encode_pack_header, pack_header_len,
-    pack_name, parse_pack_header, parse_pack_name, parse_pack_prefix, parse_root_record_name,
-    root_record_name, valid_gdrive_id,
+    EPOCHS_DIR, KDF_NAME, LEASES_DIR, MARKER_NAME, MAX_PACK_OBJECTS, MAX_SMALL_FILE, Marker,
+    PACK_PREFIX_LEN, PACKS_DIR, PackEntry, ROOTS_DIR, TARGET_PACK_BYTES, encode_pack_header,
+    pack_header_len, pack_name, parse_pack_header, parse_pack_name, parse_pack_prefix,
+    parse_root_record_name, root_record_name, valid_gdrive_id,
 };
+use super::gc::{self, EpochSessionCache, RemoteEpochs};
 use super::provider::{RemoteFile, RemoteProvider, UploadCheckpoint};
 use super::state::{
-    CompensatedDamaged, KnownLayout, PackCache, PendingLayout, PendingRoot, RemoteState, SyncedHead,
+    CompensatedDamaged, KnownLayout, PackCache, PendingLayout, PendingPushFence, PendingRoot,
+    RemoteState, SyncedHead,
 };
 use super::{RemoteError, ensure_private_dir, hex, md5_bytes, md5_file, unhex, write_private_file};
 use crate::telemetry::{self, Field, Level};
@@ -56,17 +58,17 @@ pub(crate) const PULL_PENDING_FILE: &str = "_zdrive-pull.pending";
 /// Concurrent pack uploads. A 1 GiB push measured 42 s with 3, 35-36 s with
 /// 6 and no further gain with 8; chunk PUTs are not write-paced.
 const UPLOAD_PARALLELISM: usize = 6;
-const DOWNLOAD_PARALLELISM: usize = 4;
+pub(crate) const DOWNLOAD_PARALLELISM: usize = 4;
 /// Open pack handles kept cached during pull and bootstrap; stays well below
 /// default per-process file-descriptor limits such as macOS's 256 soft limit.
 const PACK_HANDLES: usize = 32;
 /// Free space kept on the `incoming/` volume when downloading packs, matching
 /// plain sync's 1 GiB download reserve.
-const INCOMING_FREE_RESERVE: u64 = 1 << 30;
+pub(crate) const INCOMING_FREE_RESERVE: u64 = 1 << 30;
 /// Sealed packs waiting for an upload worker; bounds outgoing disk use.
 const PIPELINE_DEPTH: usize = 2;
 /// First read of a pack header; covers about 1,100 entries.
-const HEADER_PROBE: u64 = 64 << 10;
+pub(crate) const HEADER_PROBE: u64 = 64 << 10;
 const MAX_ID_BATCH: usize = 1000;
 
 /// The provider folder a store replicates into.
@@ -78,7 +80,7 @@ pub(crate) struct Remote<'a> {
 }
 
 impl Remote<'_> {
-    fn note(&self, message: &str) {
+    pub(crate) fn note(&self, message: &str) {
         (self.log)(message);
     }
 }
@@ -108,14 +110,14 @@ impl LocalStore<'_> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Layout {
-    marker: String,
-    marker_md5: [u8; 16],
-    kdf_file: String,
-    kdf_md5: [u8; 16],
-    packs: String,
-    roots: String,
-    leases: String,
+pub(crate) struct Layout {
+    pub(crate) marker: String,
+    pub(crate) marker_md5: [u8; 16],
+    pub(crate) kdf_file: String,
+    pub(crate) kdf_md5: [u8; 16],
+    pub(crate) packs: String,
+    pub(crate) roots: String,
+    pub(crate) leases: String,
 }
 
 impl Layout {
@@ -168,7 +170,10 @@ fn chosen_marker(listing: &[RemoteFile]) -> Option<&RemoteFile> {
 }
 
 /// Reads the layout the chosen marker in `listing` commits to.
-fn read_layout(remote: &Remote<'_>, listing: &[RemoteFile]) -> Result<Option<Layout>, RemoteError> {
+pub(crate) fn read_layout(
+    remote: &Remote<'_>,
+    listing: &[RemoteFile],
+) -> Result<Option<Layout>, RemoteError> {
     let Some(chosen) = chosen_marker(listing) else {
         return Ok(None);
     };
@@ -213,10 +218,11 @@ fn read_layout(remote: &Remote<'_>, listing: &[RemoteFile]) -> Result<Option<Lay
     }))
 }
 
-/// The remote layout with listings of its `roots/` and, when asked for,
-/// `packs/`.
+/// The remote layout with listings of the remote folder, `roots/`, and, when
+/// asked for, `packs/`.
 struct Snapshot {
     layout: Layout,
+    folder_listing: Vec<RemoteFile>,
     roots: Vec<RemoteFile>,
     packs: Option<Vec<RemoteFile>>,
 }
@@ -268,6 +274,7 @@ fn snapshot(
                 return Ok(Some(Snapshot {
                     roots: roots?,
                     packs: packs.transpose()?,
+                    folder_listing: listing,
                     layout,
                 }));
             }
@@ -278,13 +285,14 @@ fn snapshot(
     let layout = read_layout(remote, &listing)?;
     remember_layout(state, layout.as_ref())?;
     layout
-        .map(|layout| list_layout(remote, layout, with_packs))
+        .map(|layout| list_layout(remote, layout, listing, with_packs))
         .transpose()
 }
 
 fn list_layout(
     remote: &Remote<'_>,
     layout: Layout,
+    folder_listing: Vec<RemoteFile>,
     with_packs: bool,
 ) -> Result<Snapshot, RemoteError> {
     let (roots, packs) = if with_packs {
@@ -295,6 +303,7 @@ fn list_layout(
     };
     Ok(Snapshot {
         layout,
+        folder_listing,
         roots,
         packs,
     })
@@ -337,8 +346,8 @@ fn push_snapshot(
         }
         None => {
             confirm_remote_absent(remote, state)?;
-            let layout = init_layout(remote, state, kdf_bytes)?;
-            list_layout(remote, layout, true)?
+            let (layout, folder_listing) = init_layout(remote, state, kdf_bytes)?;
+            list_layout(remote, layout, folder_listing, true)?
         }
     };
     if !snapshot.layout.holds_kdf(kdf_bytes) {
@@ -385,7 +394,7 @@ fn init_layout(
     remote: &Remote<'_>,
     state: &mut RemoteState,
     kdf_bytes: &[u8],
-) -> Result<Layout, RemoteError> {
+) -> Result<(Layout, Vec<RemoteFile>), RemoteError> {
     let pending = match state.record.pending_layout.clone() {
         Some(pending) => pending,
         None => {
@@ -470,10 +479,13 @@ fn init_layout(
         _ => ours,
     };
     remember_layout(state, Some(&layout))?;
-    Ok(layout)
+    Ok((layout, listing))
 }
 
-fn generate_ids(provider: &dyn RemoteProvider, count: usize) -> Result<Vec<String>, RemoteError> {
+pub(crate) fn generate_ids(
+    provider: &dyn RemoteProvider,
+    count: usize,
+) -> Result<Vec<String>, RemoteError> {
     let mut ids = Vec::with_capacity(count);
     while ids.len() < count {
         let batch = provider.reserve_ids((count - ids.len()).min(MAX_ID_BATCH))?;
@@ -772,25 +784,27 @@ fn refuse_forks(head: &RemoteHead) -> Result<(), RemoteError> {
 }
 
 #[derive(Debug)]
-struct RemotePack {
-    file: RemoteFile,
-    entries: Vec<PackEntry>,
+pub(crate) struct RemotePack {
+    pub(crate) file: RemoteFile,
+    pub(crate) entries: Vec<PackEntry>,
 }
 
 /// Every object held by an intact remote pack.
 #[derive(Debug, Default)]
-struct RemoteIndex {
-    packs: Vec<RemotePack>,
+pub(crate) struct RemoteIndex {
+    pub(crate) packs: Vec<RemotePack>,
     /// Pack and entry positions of each object; duplicates are alternates.
-    locations: HashMap<ObjectRef, Vec<(usize, usize)>>,
+    pub(crate) locations: HashMap<ObjectRef, Vec<(usize, usize)>>,
     /// Packs whose metadata contradicts their name or whose header is bad.
-    damaged: Vec<String>,
-    names: HashSet<String>,
-    bytes: u64,
+    pub(crate) damaged: Vec<String>,
+    /// Full remote file metadata for damaged packs (for GC `--include-damaged-packs`).
+    pub(crate) damaged_files: Vec<RemoteFile>,
+    pub(crate) names: HashSet<String>,
+    pub(crate) bytes: u64,
 }
 
 impl RemoteIndex {
-    fn contains(&self, reference: &ObjectRef) -> bool {
+    pub(crate) fn contains(&self, reference: &ObjectRef) -> bool {
         self.locations.contains_key(reference)
     }
 }
@@ -804,6 +818,26 @@ fn remote_index(
     state: &RemoteState,
     fresh: bool,
 ) -> Result<RemoteIndex, RemoteError> {
+    remote_index_with_cache(
+        remote,
+        listing,
+        |name| state.cached_header(name),
+        |name, header| state.store_header(name, header),
+        fresh,
+    )
+}
+
+pub(crate) fn remote_index_with_cache<Get, Put>(
+    remote: &Remote<'_>,
+    listing: Vec<RemoteFile>,
+    get_header: Get,
+    put_header: Put,
+    fresh: bool,
+) -> Result<RemoteIndex, RemoteError>
+where
+    Get: Fn(&str) -> Result<Option<Vec<u8>>, RemoteError> + Sync,
+    Put: Fn(&str, &[u8]) -> Result<(), RemoteError> + Sync,
+{
     let list_md5 = remote.provider.capabilities().list_md5;
     let mut index = RemoteIndex::default();
     let mut files = Vec::new();
@@ -817,14 +851,22 @@ fn remote_index(
                 "warning: pack {} does not match its name; ignoring it",
                 file.name
             ));
-            index.damaged.push(file.name);
+            index.damaged.push(file.name.clone());
+            index.damaged_files.push(file);
             continue;
         }
         files.push((file, size));
     }
     files.sort_by(|(left, _), (right, _)| (&left.name, &left.id).cmp(&(&right.name, &right.id)));
     let headers = parallel_map(&files, DOWNLOAD_PARALLELISM, &|(file, size)| {
-        pack_entries(remote.provider, state, file, *size, fresh)
+        pack_entries_with_cache(
+            remote.provider,
+            &get_header,
+            &put_header,
+            file,
+            *size,
+            fresh,
+        )
     });
     first_fatal(&headers)?;
     for ((file, size), result) in files.into_iter().zip(headers) {
@@ -832,7 +874,8 @@ fn remote_index(
             Some(Ok(entries)) => entries,
             Some(Err(error)) => {
                 remote.note(&format!("warning: {error}"));
-                index.damaged.push(file.name);
+                index.damaged.push(file.name.clone());
+                index.damaged_files.push(file);
                 continue;
             }
             None => continue,
@@ -852,15 +895,20 @@ fn remote_index(
     Ok(index)
 }
 
-fn pack_entries(
+fn pack_entries_with_cache<Get, Put>(
     provider: &dyn RemoteProvider,
-    state: &RemoteState,
+    get_header: &Get,
+    put_header: &Put,
     file: &RemoteFile,
     size: u64,
     fresh: bool,
-) -> Result<Vec<PackEntry>, RemoteError> {
+) -> Result<Vec<PackEntry>, RemoteError>
+where
+    Get: Fn(&str) -> Result<Option<Vec<u8>>, RemoteError> + Sync,
+    Put: Fn(&str, &[u8]) -> Result<(), RemoteError> + Sync,
+{
     if !fresh
-        && let Some(cached) = state.cached_header(&file.name)?
+        && let Some(cached) = get_header(&file.name)?
         && let Ok(entries) = parse_pack_header(&cached, size)
     {
         return Ok(entries);
@@ -877,13 +925,13 @@ fn pack_entries(
     }
     header.truncate(header_len as usize);
     let entries = parse_pack_header(&header, size).map_err(damaged)?;
-    state.store_header(&file.name, &header)?;
+    put_header(&file.name, &header)?;
     Ok(entries)
 }
 
 /// Runs `work` for each item on up to `threads` threads. Integrity failures
 /// are per item; any other failure stops items not yet started (`None`).
-fn parallel_map<T: Sync, R: Send>(
+pub(crate) fn parallel_map<T: Sync, R: Send>(
     items: &[T],
     threads: usize,
     work: &(dyn Fn(&T) -> Result<R, RemoteError> + Sync),
@@ -920,7 +968,9 @@ fn parallel_map<T: Sync, R: Send>(
 }
 
 /// The first failure other than a per-item integrity failure.
-fn first_fatal<R>(results: &[Option<Result<R, RemoteError>>]) -> Result<(), RemoteError> {
+pub(crate) fn first_fatal<R>(
+    results: &[Option<Result<R, RemoteError>>],
+) -> Result<(), RemoteError> {
     for result in results.iter().flatten() {
         if let Err(error) = result
             && !matches!(error, RemoteError::Integrity(_))
@@ -974,7 +1024,8 @@ fn record_synced(
         unix_seconds,
     });
     state.record.pending_root = None;
-    state.save()
+    state.save()?;
+    state.clear_push_fence()
 }
 
 /// The local head's number when the remote last held exactly it, so there
@@ -1155,6 +1206,68 @@ fn damaged_already_compensated(
     damaged.iter().all(|name| compensated.packs.contains(name))
 }
 
+/// Parallel refresh of `roots/`, `remote.folder_id`, and all known `epochs`
+/// folders (plus any newly discovered `epochs` folders in `folder_id`).
+fn list_roots_and_epochs(
+    remote: &Remote<'_>,
+    layout: &Layout,
+    known_epoch_folders: &[RemoteFile],
+    store_key: &[u8; 32],
+    epoch_cache: &mut EpochSessionCache,
+) -> Result<(Vec<RemoteFile>, RemoteEpochs), RemoteError> {
+    let (roots, folder_listing, known_listings) = std::thread::scope(|scope| {
+        let roots_h = scope.spawn(|| remote.provider.list(&layout.roots));
+        let folder_h = scope.spawn(|| remote.provider.list(remote.folder_id));
+        let epochs_h = scope.spawn(|| {
+            if known_epoch_folders.is_empty() {
+                Ok(Vec::new())
+            } else {
+                gc::parallel_list_folders(remote.provider, known_epoch_folders)
+            }
+        });
+        (join(roots_h), join(folder_h), join(epochs_h))
+    });
+    let roots = roots?;
+    let folder_listing = folder_listing?;
+    let mut all_listings = known_listings?;
+    let mut all_folders = known_epoch_folders.to_vec();
+
+    let discovered = gc::epochs_folders(&folder_listing);
+    let extra: Vec<RemoteFile> = discovered
+        .into_iter()
+        .filter(|folder| !all_folders.iter().any(|known| known.id == folder.id))
+        .collect();
+    if !extra.is_empty() {
+        let extra_listings = gc::parallel_list_folders(remote.provider, &extra)?;
+        all_folders.extend(extra);
+        all_folders.sort_by(|left, right| left.id.cmp(&right.id));
+        all_listings.extend(extra_listings);
+    }
+    let epochs = if all_folders.is_empty() {
+        RemoteEpochs::default()
+    } else {
+        gc::parse_remote_epochs(
+            remote,
+            all_folders,
+            all_listings,
+            &layout.kdf_md5,
+            store_key,
+            epoch_cache,
+        )?
+    };
+    Ok((roots, epochs))
+}
+
+fn require_intact_epochs(epochs: &RemoteEpochs) -> Result<(), RemoteError> {
+    if let Some(damaged) = epochs.damaged.first() {
+        return Err(RemoteError::Integrity(format!(
+            "remote GC epoch record {} is damaged: {}; refusing push",
+            damaged.name, damaged.reason
+        )));
+    }
+    Ok(())
+}
+
 fn push_unrecorded(
     remote: &Remote<'_>,
     local: &LocalStore<'_>,
@@ -1163,9 +1276,21 @@ fn push_unrecorded(
     let head = local.head()?;
     let Snapshot {
         layout,
+        folder_listing,
         roots,
         packs,
     } = push_snapshot(remote, state, local.kdf_bytes)?;
+    let mut epoch_cache = EpochSessionCache::new();
+    let epochs = gc::read_remote_epochs(
+        remote,
+        &folder_listing,
+        &layout.kdf_md5,
+        local.key,
+        &mut epoch_cache,
+    )?;
+    require_intact_epochs(&epochs)?;
+    let planned_epoch = epochs.current;
+
     let before = remote_head(
         remote,
         &layout,
@@ -1176,45 +1301,64 @@ fn push_unrecorded(
     )?
     .head;
     let mut walker = ClosureWalker::new(local.base, local.key, local.pin);
+    let mut stale_fence_repair_record: Option<RemoteFile> = None;
     let base = match &before {
         None => ChainBase::Origin,
         Some(found) => {
             refuse_forks(found)?;
             if found.generation == head.state.generation {
-                for queued in state.outgoing_packs()? {
-                    state.finish_outgoing(&queued.name)?;
-                }
-                record_synced(
-                    state,
-                    local.display,
-                    found.number,
-                    &found.generation,
-                    &found.record,
-                )?;
-                return Ok(PushReport {
-                    number: found.number,
-                    previous: Some(found.number),
-                    up_to_date: true,
-                    ..PushReport::default()
+                // Crash-recovery check: if a prior push crashed between
+                // `publish_root` and `confirm_root` while GC advanced the
+                // epoch, do NOT treat this head as up-to-date — force an
+                // Origin closure check to re-upload any pack GC deleted.
+                let stale_fence = state.load_push_fence()?.is_some_and(|fence| {
+                    fence.planned_epoch < planned_epoch
+                        && (fence.root_file_id == found.record.id
+                            || fence.root_name == found.record.name)
                 });
-            }
-            if found.number >= head.state.number {
-                return Err(remote_not_behind(found, &head.state));
-            }
-            let remote_exists_locally =
-                replica::object_exists(local.base, local.pin, &found.generation)?;
-            if remote_exists_locally {
-                let info = walker.generation_info(found.generation)?;
-                if info.number != found.number {
-                    return Err(RemoteError::Integrity(format!(
-                        "root record {} holds generation {}",
-                        found.record.name, info.number
-                    )));
+                if stale_fence {
+                    remote.note(
+                        "repairing an unconfirmed root published across a remote GC epoch bump",
+                    );
+                    stale_fence_repair_record = Some(found.record.clone());
+                    ChainBase::Origin
+                } else {
+                    for queued in state.outgoing_packs()? {
+                        state.finish_outgoing(&queued.name)?;
+                    }
+                    record_synced(
+                        state,
+                        local.display,
+                        found.number,
+                        &found.generation,
+                        &found.record,
+                    )?;
+                    return Ok(PushReport {
+                        number: found.number,
+                        previous: Some(found.number),
+                        up_to_date: true,
+                        ..PushReport::default()
+                    });
                 }
-            }
-            ChainBase::Ancestor {
-                number: found.number,
-                reference: found.generation,
+            } else {
+                if found.number >= head.state.number {
+                    return Err(remote_not_behind(found, &head.state));
+                }
+                let remote_exists_locally =
+                    replica::object_exists(local.base, local.pin, &found.generation)?;
+                if remote_exists_locally {
+                    let info = walker.generation_info(found.generation)?;
+                    if info.number != found.number {
+                        return Err(RemoteError::Integrity(format!(
+                            "root record {} holds generation {}",
+                            found.record.name, info.number
+                        )));
+                    }
+                }
+                ChainBase::Ancestor {
+                    number: found.number,
+                    reference: found.generation,
+                }
             }
         }
     };
@@ -1321,11 +1465,12 @@ fn push_unrecorded(
 
     let plans = plan_packs(local, &needed)?;
     let record_name = root_record_name(head.state.number, &md5_bytes(&head.root_bytes));
-    let record_id_needed = state
-        .record
-        .pending_root
-        .as_ref()
-        .is_none_or(|pending| pending.name != record_name);
+    let record_id_needed = stale_fence_repair_record.is_none()
+        && state
+            .record
+            .pending_root
+            .as_ref()
+            .is_none_or(|pending| pending.name != record_name);
     let fresh_ids = plans.len()
         + queued
             .iter()
@@ -1376,7 +1521,22 @@ fn push_unrecorded(
 
     let mut known = known_records(state);
     known.extend(before.as_ref().map(KnownRecord::of));
-    let pre_roots = remote.provider.list(&layout.roots)?;
+    #[cfg(test)]
+    fire_before_pre_publish_hook();
+    let (pre_roots, pre_epochs) = list_roots_and_epochs(
+        remote,
+        &layout,
+        &epochs.folders,
+        local.key,
+        &mut epoch_cache,
+    )?;
+    require_intact_epochs(&pre_epochs)?;
+    if pre_epochs.current != planned_epoch {
+        return Err(RemoteError::Conflict(format!(
+            "remote GC advanced the epoch from {planned_epoch} to {} during this push; retry push",
+            pre_epochs.current
+        )));
+    }
     let current = remote_head(remote, &layout, pre_roots.clone(), local.key, &known, None)?.head;
     if let Some(found) = &current {
         refuse_forks(found)?;
@@ -1398,16 +1558,25 @@ fn push_unrecorded(
         &chain,
         &known,
     )?;
-    let record = publish_root(remote, &layout, state, &head, record_id)?;
+    let record = match stale_fence_repair_record {
+        Some(existing) => existing,
+        None => publish_root(remote, &layout, state, &head, record_id, planned_epoch)?,
+    };
+    #[cfg(test)]
+    fire_after_publish_before_confirm_hook();
     confirm_root(
         remote,
         &layout,
+        state,
         local.key,
         before_number,
         &head.state,
         &chain,
         &known,
         &record,
+        planned_epoch,
+        &pre_epochs.folders,
+        &mut epoch_cache,
     )?;
     record_synced(
         state,
@@ -1733,13 +1902,16 @@ fn seal_pack(
 
 /// Creates the root record under an id saved beforehand, so an ambiguous
 /// failure is retried as the same file rather than a duplicate. `fresh` is
-/// a generated id to use when no matching record is pending.
+/// a generated id to use when no matching record is pending. Leaves both
+/// `pending_root` and `push-fence.json` persisted until [`confirm_root`] and
+/// [`record_synced`] finish.
 fn publish_root(
     remote: &Remote<'_>,
     layout: &Layout,
     state: &mut RemoteState,
     head: &LocalHead,
     fresh: Option<String>,
+    planned_epoch: u64,
 ) -> Result<RemoteFile, RemoteError> {
     let name = root_record_name(head.state.number, &md5_bytes(&head.root_bytes));
     let file_id = match &state.record.pending_root {
@@ -1757,6 +1929,11 @@ fn publish_root(
             id
         }
     };
+    state.save_push_fence(&PendingPushFence::new(
+        name.clone(),
+        file_id.clone(),
+        planned_epoch,
+    ))?;
     let record = remote.provider.upload_small(
         &layout.roots,
         &name,
@@ -1764,8 +1941,13 @@ fn publish_root(
         &head.root_bytes,
         &BTreeMap::new(),
     )?;
-    state.record.pending_root = None;
-    state.save()?;
+    if record.id != file_id {
+        state.save_push_fence(&PendingPushFence::new(
+            name,
+            record.id.clone(),
+            planned_epoch,
+        ))?;
+    }
     Ok(record)
 }
 
@@ -1860,21 +2042,28 @@ fn check_intermediate_roots(
     Ok(())
 }
 
-/// Re-reads the remote head after publishing: a rival record at the same or
-/// a higher number, or in `[before, head.number)` on a different lineage, is
-/// a fork; an absent one is listing lag, confirmed by id.
+/// Re-reads the remote head and epoch fence after publishing: a rival record
+/// at the same or a higher number, or in `[before, head.number)` on a different
+/// lineage, is a fork; an absent one is listing lag, confirmed by id. If a
+/// remote GC advanced the epoch concurrently across `publish_root`, retracts
+/// the just-published root record and returns a retryable conflict.
 #[allow(clippy::too_many_arguments)]
 fn confirm_root(
     remote: &Remote<'_>,
     layout: &Layout,
+    state: &mut RemoteState,
     key: &[u8; 32],
     before: u64,
     head: &CommitState,
     chain: &HashMap<u64, ObjectRef>,
     known: &[KnownRecord],
     record: &RemoteFile,
+    planned_epoch: u64,
+    known_epoch_folders: &[RemoteFile],
+    epoch_cache: &mut EpochSessionCache,
 ) -> Result<(), RemoteError> {
-    let listing = remote.provider.list(&layout.roots)?;
+    let (listing, post_epochs) =
+        list_roots_and_epochs(remote, layout, known_epoch_folders, key, epoch_cache)?;
     let ours = KnownRecord {
         id: record.id.clone(),
         authenticated: record.md5().map(|md5| Authenticated {
@@ -1915,7 +2104,28 @@ fn confirm_root(
             ));
         }
     }
-    check_intermediate_roots(remote, &listing, key, before, head.number, chain, known)
+    check_intermediate_roots(remote, &listing, key, before, head.number, chain, known)?;
+    require_intact_epochs(&post_epochs)?;
+    if post_epochs.current != planned_epoch {
+        match remote.provider.delete(&record.id) {
+            Ok(()) | Err(RemoteError::NotFound(_)) => {
+                state.record.pending_root = None;
+                state.save()?;
+                state.clear_push_fence()?;
+                return Err(RemoteError::Conflict(format!(
+                    "remote GC advanced the epoch from {planned_epoch} to {} while publishing generation {}; retracted the new root record - retry push",
+                    post_epochs.current, head.number
+                )));
+            }
+            Err(error) => {
+                return Err(RemoteError::Integrity(format!(
+                    "remote GC advanced the epoch from {planned_epoch} to {} while publishing generation {} and retracting root record {} failed ({error}); retry push to repair",
+                    post_epochs.current, head.number, record.name
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Outcome of one pull.
@@ -1962,8 +2172,12 @@ fn pull_unrecorded(
 ) -> Result<PullReport, RemoteError> {
     // `packs/` is listed only once the head is known: a listing taken
     // before `roots/` could miss the packs of a root published between them.
-    let Snapshot { layout, roots, .. } =
-        snapshot(remote, state, false)?.ok_or_else(no_remote_store)?;
+    let Snapshot {
+        layout,
+        folder_listing,
+        roots,
+        ..
+    } = snapshot(remote, state, false)?.ok_or_else(no_remote_store)?;
     if !layout.holds_kdf(local.kdf_bytes) {
         return Err(RemoteError::Diverged(
             "the remote folder holds a store with different key material".to_string(),
@@ -2045,9 +2259,30 @@ fn pull_unrecorded(
             reference: head.generation,
         },
         &mut ensure,
-    )? {
-        ChainOutcome::Extends(generations) => generations,
-        ChainOutcome::Diverged => return Err(diverged(found.number, head.number)),
+    ) {
+        Ok(ChainOutcome::Extends(generations)) => generations,
+        Ok(ChainOutcome::Diverged) => return Err(diverged(found.number, head.number)),
+        Err(error) => {
+            let remote_err = RemoteError::from(error);
+            if matches!(remote_err, RemoteError::NotFound(_)) {
+                let mut cache = EpochSessionCache::new();
+                if let Ok(epochs) = gc::read_remote_epochs(
+                    remote,
+                    &folder_listing,
+                    &layout.kdf_md5,
+                    local.key,
+                    &mut cache,
+                ) && let Some((floor, _)) = epochs.max_retained_floor
+                    && head.number < floor
+                {
+                    return Err(RemoteError::NotFound(format!(
+                        "remote history before generation {floor} was reclaimed by remote garbage collection (local replica is at generation {}); re-bootstrap a fresh replica into an empty directory with `zdrive remote pull`",
+                        head.number
+                    )));
+                }
+            }
+            return Err(remote_err);
+        }
     };
     check_chain_head(&generations, &found)?;
     walker.mark_complete(head.generation)?;
@@ -2156,6 +2391,9 @@ struct PushWalkProbe {
 }
 
 #[cfg(test)]
+type PushTestHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
 std::thread_local! {
     static TEST_PACK_HANDLE_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static TEST_PEAK_PACK_HANDLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -2164,6 +2402,34 @@ std::thread_local! {
     static TEST_INCOMING_PROBE: std::cell::RefCell<Option<IncomingProbe>> = const { std::cell::RefCell::new(None) };
     static TEST_PUSH_WALK_PROBE: std::cell::RefCell<Option<PushWalkProbe>> = const { std::cell::RefCell::new(None) };
     static TEST_PLAN_OBJECT_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_BEFORE_PRE_PUBLISH_HOOK: std::cell::RefCell<Option<PushTestHook>> = const { std::cell::RefCell::new(None) };
+    static TEST_AFTER_PUBLISH_BEFORE_CONFIRM_HOOK: std::cell::RefCell<Option<PushTestHook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_before_pre_publish_hook(hook: impl FnOnce() + Send + 'static) {
+    TEST_BEFORE_PRE_PUBLISH_HOOK.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+pub(crate) fn set_after_publish_before_confirm_hook(hook: impl FnOnce() + Send + 'static) {
+    TEST_AFTER_PUBLISH_BEFORE_CONFIRM_HOOK.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+fn fire_before_pre_publish_hook() {
+    let hook = TEST_BEFORE_PRE_PUBLISH_HOOK.with(|cell| cell.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+fn fire_after_publish_before_confirm_hook() {
+    let hook = TEST_AFTER_PUBLISH_BEFORE_CONFIRM_HOOK.with(|cell| cell.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
 }
 
 #[cfg(test)]
@@ -2299,7 +2565,7 @@ fn record_incoming_before_clear(dir: &Path) {
     });
 }
 
-fn incoming_free_bytes(path: &Path) -> std::io::Result<u64> {
+pub(crate) fn incoming_free_bytes(path: &Path) -> std::io::Result<u64> {
     #[cfg(test)]
     if let Some(bytes) = TEST_FREE_BYTES.with(std::cell::Cell::get) {
         return Ok(bytes);
@@ -3065,6 +3331,7 @@ pub(crate) fn status(
         layout,
         roots,
         packs,
+        ..
     }) = snapshot(remote, state, true)?
     else {
         return Ok(report);
@@ -3229,6 +3496,26 @@ pub(crate) fn verify(
             Err(error) => return Err(error),
         }
     }
+    let mut epoch_cache = EpochSessionCache::new();
+    let epochs = gc::read_remote_epochs(
+        remote,
+        &listing,
+        &layout.kdf_md5,
+        local.key,
+        &mut epoch_cache,
+    )?;
+    if epochs.folders.len() > 1 {
+        report.problems.push(format!(
+            "{} duplicate remote {EPOCHS_DIR} folders exist",
+            epochs.folders.len()
+        ));
+    }
+    for damaged in &epochs.damaged {
+        report.problems.push(format!(
+            "epoch record {} is damaged: {}",
+            damaged.name, damaged.reason
+        ));
+    }
     // An audit authenticates every record again.
     let known: Vec<KnownRecord> = known_records(state)
         .into_iter()
@@ -3324,7 +3611,7 @@ pub(crate) fn verify(
 /// Flat local scratch filename under `incoming/` for one remote pack id.
 /// Preserves `<id>.zpk` for flat Drive ids and hashes path-style provider ids
 /// (such as `disk:/...`) so slashes never become local subdirectories.
-fn incoming_pack_path(incoming: &Path, file_id: &str) -> PathBuf {
+pub(crate) fn incoming_pack_path(incoming: &Path, file_id: &str) -> PathBuf {
     if valid_gdrive_id(file_id) {
         incoming.join(format!("{file_id}.zpk"))
     } else {

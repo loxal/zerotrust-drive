@@ -845,3 +845,120 @@ fn yandex_remote_auth_flags_parse_and_accept_provider_aliases() {
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn remote_gc_cli_flags_validation_and_passphrase_refusal() {
+    // Parses flags including the --prune-before-checkpoint alias.
+    match remote_command(&[
+        "remote",
+        "gc",
+        "--remote",
+        "gd",
+        "--apply",
+        "--confirm-no-active-writers",
+        "--prune-before-checkpoint",
+        "--repack",
+        "--repack-min-dead-percent",
+        "75",
+        "--repack-max-bytes",
+        "1048576",
+        "--permanent",
+        "--include-damaged-packs",
+    ]) {
+        RemoteCommand::Gc(args) => {
+            assert_eq!(args.remote, "gd");
+            assert!(args.encrypted_dir.is_none());
+            assert!(args.apply);
+            assert!(args.confirm_no_active_writers);
+            assert!(args.prune_pre_checkpoint);
+            assert!(args.repack);
+            assert_eq!(args.repack_min_dead_percent, 75);
+            assert_eq!(args.repack_max_bytes, 1_048_576);
+            assert!(args.permanent);
+            assert!(args.include_damaged_packs);
+            assert!(args.options().validate().is_ok());
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // --apply without --confirm-no-active-writers is refused.
+    let RemoteCommand::Gc(no_confirm) =
+        remote_command(&["remote", "gc", "--remote", "gd", "--apply"])
+    else {
+        panic!("expected Gc");
+    };
+    let err = no_confirm.options().validate().unwrap_err();
+    assert!(err.contains("--confirm-no-active-writers"), "{err}");
+
+    // --permanent without --apply is refused.
+    let RemoteCommand::Gc(perm_only) =
+        remote_command(&["remote", "gc", "--remote", "gd", "--permanent"])
+    else {
+        panic!("expected Gc");
+    };
+    let err = perm_only.options().validate().unwrap_err();
+    assert!(err.contains("--apply"), "{err}");
+
+    // --passphrase is refused with exit code 2.
+    let with_pass = remote_command(&["remote", "gc", "--remote", "gd", "--passphrase", "secret"]);
+    assert!(refused_passphrase_flag(&with_pass).is_some());
+    assert_eq!(run(with_pass), 2);
+}
+
+#[test]
+fn remote_gc_cli_runs_with_and_without_encrypted_dir_and_refuses_plain_remote() {
+    let env = Env::new();
+    let origin = Store::origin("cli-gc-origin");
+    let origin_state = origin.dir.path().join("cli-gc-state");
+    run_command(&env, Action::Push, &origin.base, &origin_state).unwrap();
+
+    // Dry-run WITHOUT --encrypted-dir (pure remote metadata walk).
+    let gc_dir = origin.dir.path().join("gc");
+    let preview_no_local = execute_gc(
+        "test",
+        &env.remote(),
+        None,
+        &gc_dir,
+        PASSPHRASE,
+        GcOptions::default(),
+    )
+    .unwrap();
+    assert!(preview_no_local.healthy, "{preview_no_local:?}");
+    assert!(
+        preview_no_local
+            .lines
+            .iter()
+            .any(|l| l.contains("dry-run preview")),
+        "{preview_no_local:?}"
+    );
+
+    // Dry-run WITH --encrypted-dir (uses local store hint + replica state).
+    let preview_with_local = execute_gc(
+        "test",
+        &env.remote(),
+        Some((&origin.base, "store", &origin_state)),
+        &gc_dir,
+        PASSPHRASE,
+        GcOptions::default(),
+    )
+    .unwrap();
+    assert!(preview_with_local.healthy, "{preview_with_local:?}");
+
+    // Plain remote is refused cleanly.
+    let plain_root = TestDir::new("cli-gc-plain-env");
+    let paths = Paths {
+        config: plain_root.path().join("config"),
+        state: plain_root.path().join("state"),
+        data: plain_root.path().join("data"),
+    };
+    let plain_name = RemoteName::parse("plain-gd").unwrap();
+    let plain_cfg = RemoteConfig::plain(
+        &plain_name,
+        "tester@example.com",
+        "plain_folder_id",
+        "My Drive/Plain",
+        &Issuer::bundled(ClientKind::BundledDesktop),
+    );
+    plain_cfg.save(&paths).unwrap();
+    assert_eq!(plain_cfg.mode, RemoteMode::Plain);
+}

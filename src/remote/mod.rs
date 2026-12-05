@@ -15,6 +15,7 @@ mod crash_tests;
 #[cfg(test)]
 pub(crate) mod fake;
 pub(crate) mod format;
+pub(crate) mod gc;
 pub(crate) mod gdrive;
 pub(crate) mod lease;
 pub(crate) mod mount;

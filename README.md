@@ -423,7 +423,7 @@ Drive:
 
 The credential is sealed with XChaCha20-Poly1305 under an Argon2id key derived from the store
 passphrase in `~/.config/zerotrust-drive/remotes/<name>.json` (mode `0600`). Once authorized,
-`zdrive remote push|pull|status|verify|remove`, `zdrive --remote <name>`, and `zdrive doctor` work
+`zdrive remote push|pull|status|verify|gc|remove`, `zdrive --remote <name>`, and `zdrive doctor` work
 the same way as on Google Drive. Yandex Disk remotes are encrypted-store only (`--plain` and
 `--mirror` stay Google Drive only), upload packs and root records with `overwrite=false`, confirm
 every upload's size and MD5 (including after HTTP `202 Accepted`), and delete advisory lease files
@@ -462,12 +462,24 @@ Keep the store out of synced folders, then mount it with `--remote`:
     zdrive remote pull   --remote gdrive --encrypted-dir DIR   # fast-forward; an empty DIR becomes a replica
     zdrive remote status --remote gdrive --encrypted-dir DIR   # compare heads without changing either
     zdrive remote verify --remote gdrive --encrypted-dir DIR   # audit the remote copy; --full downloads every pack
+    zdrive remote gc     --remote gdrive [--encrypted-dir DIR] # dry-run preview of reclaimable packs and roots
 
 `push` and `pull` take the store's transaction lock, so they refuse a mounted store; a mount with
 `--remote` already does both. `status` reports one of: in sync, local ahead (push), remote ahead
 (pull), no remote store, remote store without a generation, a different store (other key
 material), DIVERGED or FORKED, and exits with status 1 for the last three. A push resumes
 interrupted uploads, including a resumable upload session that a killed process had begun.
+
+`zdrive remote gc` runs in read-only dry-run preview mode by default (with or without a local
+`--encrypted-dir` metadata cache). Applying reclamation requires
+`--apply --confirm-no-active-writers`; it fails closed on active writer leases, forks, damaged
+root/epoch records, or missing reachable objects, publishes a new authenticated epoch record under
+`epochs/` to fence concurrent pushers and competing GCs, and deletes pre-checkpoint root records
+before packs. By default it reclaims only strictly unreachable orphan packs and duplicate pack
+copies so lagging replicas can still fast-forward; pass `--prune-pre-checkpoint` after pushing a
+`--compact-v2` checkpoint to reclaim pre-checkpoint history, `--repack` to compact partially-live
+packs into new verified packs before deleting the old ones, and `--permanent` on Google Drive to
+bypass the 30-day Drive bin (Yandex Disk deletes are always permanent).
 
 #### Removing a remote
 
@@ -496,9 +508,12 @@ Inside the chosen Drive folder:
     packs/<id>.zpk                 encrypted .z2 objects concatenated into packs of about 64 MiB
     roots/<generation>-<id>.zr     exact bytes of each uploaded _root.age
     leases/                        advisory leases of mounted replicas, named by random replica ids
+    epochs/<epoch>-<id>.ze         append-only authenticated GC epoch fences (created lazily on first GC apply)
 
 Files are created once under an id reserved in advance, so a retried upload cannot create a
-duplicate, and they are never overwritten or deleted. Drive offers no conditional update, so a
+duplicate, and normal replication never overwrites or deletes them (`zdrive remote gc --apply`
+reclaims unreachable packs and pre-checkpoint roots behind a monotonic authenticated epoch fence
+that prevents concurrent pushers from publishing dangling root references). Drive offers no conditional update, so a
 push lists `roots/` first and refuses when Drive's head is not the generation this replica last
 synchronized; two different records for one generation are a fork that every command refuses to
 touch. A pull authenticates the root, requires the local head to be its ancestor, and installs
@@ -547,8 +562,10 @@ this Mac, four rounds each, the median fell from 35.4 s to 6.0 s. Requests were 
 
 #### Limits
 
-- Drive keeps every pack and root record: there is no remote garbage collection yet, so the Drive
-  footprint grows with every change, like the local store.
+- Normal replication keeps every pack and root record append-only until you run `zdrive remote gc
+  --apply --confirm-no-active-writers` (with `--prune-pre-checkpoint` after pushing a
+  `--compact-v2` checkpoint to reclaim old generations, and optionally `--repack` for partially-live
+  packs). Replicas lagging behind a pruned checkpoint must re-bootstrap into an empty directory.
 - A pull downloads the missing packs before installing their objects, so it temporarily needs
   about twice the missing data in free disk space.
 - MD5 only proves the transfer. Corruption on Drive behind a correct MD5 is caught when a pull

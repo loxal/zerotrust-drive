@@ -75,6 +75,77 @@ pub(crate) fn decode_root(key: &[u8; 32], ciphertext: &[u8]) -> std::io::Result<
     Ok(pointer.generation)
 }
 
+/// Authenticates a raw generation object ciphertext without touching local disk
+/// and returns its lineage info together with its index `ObjectRef`.
+pub(crate) fn decode_generation_object(
+    key: &[u8; 32],
+    reference: &ObjectRef,
+    ciphertext: &[u8],
+) -> std::io::Result<(GenerationInfo, ObjectRef)> {
+    let plaintext = decrypt_object_bytes(key, ObjectKind::Generation, reference, ciphertext)?;
+    let generation = parse_generation_plaintext(*reference, &plaintext)?;
+    Ok((
+        GenerationInfo {
+            reference: *reference,
+            number: generation.number,
+            lineage_id: generation.lineage_id,
+            previous: generation.previous,
+            origin: generation.origin.unwrap_or(*reference),
+            checkpoint: generation.checkpoint,
+        },
+        generation.index,
+    ))
+}
+
+/// Authenticates a raw index object ciphertext without touching local disk and
+/// returns the sorted `(file_root_ref, size)` pairs of every file with a root.
+pub(crate) fn decode_index_files(
+    key: &[u8; 32],
+    reference: &ObjectRef,
+    ciphertext: &[u8],
+) -> std::io::Result<Vec<(ObjectRef, u64)>> {
+    let plaintext = decrypt_object_bytes(key, ObjectKind::Index, reference, ciphertext)?;
+    let index = parse_index_plaintext(&plaintext)?;
+    let mut files = Vec::new();
+    for entry in index.inodes.values() {
+        if entry.kind == crate::fs::InodeKind::File && !entry.disk_filename.is_empty() {
+            let file_root = decode_file_root(&entry.disk_filename)
+                .ok_or_else(|| io_invalid("v2 file has an invalid authenticated root reference"))?;
+            files.push((file_root, entry.size));
+        }
+    }
+    files.sort_unstable_by(|left, right| {
+        (left.0.id(), left.0.digest(), left.1).cmp(&(right.0.id(), right.0.digest(), right.1))
+    });
+    Ok(files)
+}
+
+/// Authenticates a raw file-root object ciphertext without touching local disk
+/// and returns its top tree reference and height, if any.
+pub(crate) fn decode_file_root_object(
+    key: &[u8; 32],
+    reference: &ObjectRef,
+    expected_size: u64,
+    ciphertext: &[u8],
+) -> std::io::Result<Option<(ObjectRef, u8)>> {
+    let plaintext = decrypt_object_bytes(key, ObjectKind::FileRoot, reference, ciphertext)?;
+    let root = parse_file_root_plaintext(expected_size, &plaintext)?;
+    Ok(root.tree.map(|tree| (tree, root.height)))
+}
+
+/// Authenticates a raw tree-node object ciphertext without touching local disk
+/// and returns its ordered child references.
+pub(crate) fn decode_tree_children(
+    key: &[u8; 32],
+    reference: &ObjectRef,
+    expected_height: u8,
+    ciphertext: &[u8],
+) -> std::io::Result<Vec<ObjectRef>> {
+    let plaintext = decrypt_object_bytes(key, ObjectKind::Tree, reference, ciphertext)?;
+    let node = parse_tree_plaintext(expected_height, &plaintext)?;
+    Ok(node.slots.into_iter().map(|slot| slot.child).collect())
+}
+
 /// The authenticated lineage position of one generation record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GenerationInfo {

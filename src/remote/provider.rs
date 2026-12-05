@@ -116,6 +116,9 @@ pub(crate) struct ProviderCapabilities {
     /// via [`RemoteProvider::set_properties`] (e.g. Google Drive
     /// `appProperties` or Yandex Disk `custom_properties`).
     pub(crate) properties: bool,
+    /// Whether [`RemoteProvider::delete`] moves items to a provider trash/bin
+    /// instead of permanently removing them (Google Drive = true, Yandex Disk = false).
+    pub(crate) soft_delete: bool,
 }
 
 /// Cloud storage operations needed to replicate an encrypted v2 store.
@@ -216,6 +219,13 @@ pub(crate) trait RemoteProvider: Send + Sync {
     /// leases and remote GC.
     fn delete(&self, id: &str) -> Result<(), RemoteError>;
 
+    /// Permanently deletes `id`, bypassing any provider trash/bin to free
+    /// storage quota immediately. Returns [`RemoteError::NotFound`] if absent.
+    /// Backends whose [`Self::delete`] is already permanent inherit this default.
+    fn delete_permanent(&self, id: &str) -> Result<(), RemoteError> {
+        self.delete(id)
+    }
+
     /// Current retry and pacing policy.
     fn retry_policy(&self) -> RetryPolicy {
         RetryPolicy::PRODUCTION
@@ -304,6 +314,10 @@ impl<P: RemoteProvider + ?Sized> RemoteProvider for Box<P> {
         (**self).delete(id)
     }
 
+    fn delete_permanent(&self, id: &str) -> Result<(), RemoteError> {
+        (**self).delete_permanent(id)
+    }
+
     fn retry_policy(&self) -> RetryPolicy {
         (**self).retry_policy()
     }
@@ -389,6 +403,7 @@ pub(crate) mod tests {
                     resumable_uploads: false,
                     list_md5,
                     properties,
+                    soft_delete: false,
                 },
                 policy: RetryPolicy::PRODUCTION,
                 deadline: None,
@@ -705,6 +720,7 @@ pub(crate) mod tests {
                 resumable_uploads: true,
                 list_md5: true,
                 properties: true,
+                soft_delete: true,
             }
         );
 

@@ -157,16 +157,16 @@ pub(crate) struct Store {
     pub(crate) dir: TestDir,
     pub(crate) base: PathBuf,
     pub(crate) key: [u8; 32],
-    kdf_bytes: Vec<u8>,
+    pub(crate) kdf_bytes: Vec<u8>,
     fingerprint: RecoveryFingerprint,
-    pin: V2NamespacePin,
+    pub(crate) pin: V2NamespacePin,
     pub(crate) head: CommitState,
     /// Name => (plaintext, encoded file root).
     files: BTreeMap<String, (Vec<u8>, String)>,
 }
 
 impl Store {
-    fn create(label: &str, kdf: KdfParams, files: &[(&str, Vec<u8>)]) -> Self {
+    pub(crate) fn create(label: &str, kdf: KdfParams, files: &[(&str, Vec<u8>)]) -> Self {
         Self::create_in(TestDir::new(label), kdf, files)
     }
 
@@ -1172,10 +1172,10 @@ fn steady_state_sync_reads_neither_the_layout_nor_known_records_again() {
     origin.write("b.txt", content(20, 10));
     let (report, sent) = requests(&env, || env.push(&origin).unwrap());
     assert!(!report.up_to_date);
-    // Folder, roots and packs at once; roots before and after publication.
+    // Folder, roots and packs at once; roots + folder before and after publication (epoch fence).
     assert_eq!(
         sent,
-        HashMap::from([(Op::List, 5), (Op::GenerateIds, 1), (Op::Multipart, 2)])
+        HashMap::from([(Op::List, 7), (Op::GenerateIds, 1), (Op::Multipart, 2)])
     );
     let (report, sent) = requests(&env, || env.push(&origin).unwrap());
     assert!(report.up_to_date);
@@ -1304,10 +1304,11 @@ fn a_concurrent_lower_numbered_record_makes_the_later_push_diverge() {
     env.push(&a).unwrap();
 
     // Hide A's newly created root record from B's snapshot (folder, roots,
-    // packs) and pre-publish roots listing. B's pack is already on the remote,
-    // so B uploads nothing before publishing its higher-numbered root; B's
-    // confirmation listing then sees both A's lower-numbered record and B's.
-    for _ in 0..4 {
+    // packs) and pre-publish listings (roots + folder for epoch fence). B's
+    // pack is already on the remote, so B uploads nothing before publishing its
+    // higher-numbered root; B's confirmation listing then sees both A's
+    // lower-numbered record and B's.
+    for _ in 0..5 {
         env.fake.fault(Op::List, Fault::ListLag);
     }
     let result = env.push(&b);
@@ -1349,7 +1350,7 @@ fn an_intermediate_record_on_the_same_lineage_does_not_diverge() {
         &mid_bytes,
     );
 
-    for _ in 0..4 {
+    for _ in 0..5 {
         env.fake.fault(Op::List, Fault::ListLag);
     }
     let report = env.push(&b).unwrap();
@@ -1506,7 +1507,8 @@ fn a_concurrent_rival_at_before_makes_the_later_push_diverge() {
     assert_eq!(root_records(&env, b.head.number), 0);
 
     // Case 2: rival at `before_number` is hidden until confirmation (snapshot
-    // 3 lists + pre-publish 1 list). `confirm_root` must still catch it.
+    // 3 lists + pre-publish 2 lists for roots and epoch folder). `confirm_root`
+    // must still catch it.
     env.fake.remove(&rival_id);
     env.fake.insert(
         &roots,
@@ -1514,7 +1516,7 @@ fn a_concurrent_rival_at_before_makes_the_later_push_diverge() {
         None,
         &rival_bytes,
     );
-    for _ in 0..4 {
+    for _ in 0..5 {
         env.fake.fault(Op::List, Fault::ListLag);
     }
     let confirm_result = env.push(&b);

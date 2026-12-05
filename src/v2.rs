@@ -2011,6 +2011,35 @@ fn read_object(
     read_object_with_pin(base_path, key, kind, reference, None)
 }
 
+fn decrypt_object_bytes(
+    key: &[u8; 32],
+    kind: ObjectKind,
+    reference: &ObjectRef,
+    ciphertext: &[u8],
+) -> std::io::Result<Vec<u8>> {
+    let max_ciphertext = kind
+        .max_plaintext_len()
+        .checked_add(V1_CIPHERTEXT_OVERHEAD)
+        .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EFBIG))?;
+    if ciphertext.len() as u64 > max_ciphertext {
+        return Err(io_invalid(
+            "immutable v2 object exceeds its ciphertext bound",
+        ));
+    }
+    if digest_bytes(ciphertext) != reference.digest {
+        return Err(io_invalid(format!(
+            "immutable v2 object {} has the wrong complete ciphertext digest",
+            object_name(&reference.id)
+        )));
+    }
+    let plaintext = crate::crypto::decrypt_bytes(key, ciphertext, &object_aad(kind, &reference.id))
+        .map_err(io_invalid)?;
+    if plaintext.len() as u64 > kind.max_plaintext_len() {
+        return Err(io_invalid("authenticated v2 object exceeds its type bound"));
+    }
+    Ok(plaintext)
+}
+
 fn read_object_with_pin(
     base_path: &Path,
     key: &[u8; 32],
@@ -2077,15 +2106,8 @@ fn read_tree(
     read_tree_with_pin(base_path, key, reference, expected_height, None)
 }
 
-fn read_tree_with_pin(
-    base_path: &Path,
-    key: &[u8; 32],
-    reference: &ObjectRef,
-    expected_height: u8,
-    namespace_pin: Option<&V2NamespacePin>,
-) -> std::io::Result<TreeNode> {
-    let bytes = read_object_with_pin(base_path, key, ObjectKind::Tree, reference, namespace_pin)?;
-    let node: TreeNode = serde_json::from_slice(&bytes)
+fn parse_tree_plaintext(expected_height: u8, bytes: &[u8]) -> std::io::Result<TreeNode> {
+    let node: TreeNode = serde_json::from_slice(bytes)
         .map_err(|error| io_invalid(format!("parse authenticated v2 tree node: {error}")))?;
     if node.format_version != FORMAT_VERSION || node.height != expected_height {
         return Err(io_invalid("v2 tree node version/height mismatch"));
@@ -2101,6 +2123,17 @@ fn read_tree_with_pin(
         previous = Some(entry.slot);
     }
     Ok(node)
+}
+
+fn read_tree_with_pin(
+    base_path: &Path,
+    key: &[u8; 32],
+    reference: &ObjectRef,
+    expected_height: u8,
+    namespace_pin: Option<&V2NamespacePin>,
+) -> std::io::Result<TreeNode> {
+    let bytes = read_object_with_pin(base_path, key, ObjectKind::Tree, reference, namespace_pin)?;
+    parse_tree_plaintext(expected_height, &bytes)
 }
 
 fn read_tree_with_pin_and_cache(
@@ -2343,6 +2376,19 @@ fn load_file_root_with_pin(
     load_file_root_with_pin_and_cache(base_path, key, encoded, expected_size, namespace_pin, None)
 }
 
+fn parse_file_root_plaintext(expected_size: u64, bytes: &[u8]) -> std::io::Result<FileRoot> {
+    let root: FileRoot = serde_json::from_slice(bytes)
+        .map_err(|error| io_invalid(format!("parse authenticated v2 file root: {error}")))?;
+    if root.format_version != FORMAT_VERSION
+        || root.size != expected_size
+        || root.height > MAX_TREE_HEIGHT
+        || (root.tree.is_none() && root.height != 0)
+    {
+        return Err(io_invalid("authenticated v2 file root is inconsistent"));
+    }
+    Ok(root)
+}
+
 fn load_file_root_with_pin_and_cache(
     base_path: &Path,
     key: &[u8; 32],
@@ -2380,15 +2426,7 @@ fn load_file_root_with_pin_and_cache(
         &reference,
         namespace_pin,
     )?;
-    let root: FileRoot = serde_json::from_slice(&bytes)
-        .map_err(|error| io_invalid(format!("parse authenticated v2 file root: {error}")))?;
-    if root.format_version != FORMAT_VERSION
-        || root.size != expected_size
-        || root.height > MAX_TREE_HEIGHT
-        || (root.tree.is_none() && root.height != 0)
-    {
-        return Err(io_invalid("authenticated v2 file root is inconsistent"));
-    }
+    let root = parse_file_root_plaintext(expected_size, &bytes)?;
     if let Some(cache) = read_cache {
         cache.insert_file_root(reference, root.clone());
     }
@@ -4635,20 +4673,11 @@ fn read_generation_record(
     read_generation_record_with_pin(base_path, key, reference, None)
 }
 
-fn read_generation_record_with_pin(
-    base_path: &Path,
-    key: &[u8; 32],
+fn parse_generation_plaintext(
     reference: ObjectRef,
-    namespace_pin: Option<&V2NamespacePin>,
+    generation_bytes: &[u8],
 ) -> std::io::Result<Generation> {
-    let generation_bytes = read_object_with_pin(
-        base_path,
-        key,
-        ObjectKind::Generation,
-        &reference,
-        namespace_pin,
-    )?;
-    let generation: Generation = serde_json::from_slice(&generation_bytes)
+    let generation: Generation = serde_json::from_slice(generation_bytes)
         .map_err(|error| io_invalid(format!("parse authenticated v2 generation: {error}")))?;
     if generation.format_version != FORMAT_VERSION || generation.number == 0 {
         return Err(io_invalid("authenticated v2 generation is malformed"));
@@ -4683,6 +4712,30 @@ fn read_generation_record_with_pin(
     Ok(generation)
 }
 
+fn parse_index_plaintext(index_bytes: &[u8]) -> std::io::Result<DiskIndex> {
+    let mut index: DiskIndex = serde_json::from_slice(index_bytes)
+        .map_err(|error| io_invalid(format!("parse authenticated v2 index: {error}")))?;
+    validate_disk_index_v2(&index).map_err(io_invalid)?;
+    index.rebuild_child_names();
+    Ok(index)
+}
+
+fn read_generation_record_with_pin(
+    base_path: &Path,
+    key: &[u8; 32],
+    reference: ObjectRef,
+    namespace_pin: Option<&V2NamespacePin>,
+) -> std::io::Result<Generation> {
+    let generation_bytes = read_object_with_pin(
+        base_path,
+        key,
+        ObjectKind::Generation,
+        &reference,
+        namespace_pin,
+    )?;
+    parse_generation_plaintext(reference, &generation_bytes)
+}
+
 fn load_generation_with_pin(
     base_path: &Path,
     key: &[u8; 32],
@@ -4697,10 +4750,7 @@ fn load_generation_with_pin(
         &generation.index,
         namespace_pin,
     )?;
-    let mut index: DiskIndex = serde_json::from_slice(&index_bytes)
-        .map_err(|error| io_invalid(format!("parse authenticated v2 index: {error}")))?;
-    validate_disk_index_v2(&index).map_err(io_invalid)?;
-    index.rebuild_child_names();
+    let index = parse_index_plaintext(&index_bytes)?;
     Ok((generation, index))
 }
 

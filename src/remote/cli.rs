@@ -19,6 +19,9 @@ use super::config::{
     self, ClientKind, Issuer, Paths, RemoteConfig, RemoteMode, RemoteName, RemoteProviderKind,
     SCOPE_DRIVE, SCOPE_YANDEX_APP_FOLDER, SCOPE_YANDEX_DISK, SealedToken,
 };
+use super::gc::{
+    self, DEFAULT_REPACK_MAX_BYTES, DEFAULT_REPACK_MIN_DEAD_PERCENT, GcOptions, GcReport, LocalHint,
+};
 use super::gdrive::{self, GoogleDrive, http_agent};
 use super::oauth::{self, Consent, Endpoints, OAuthClient, RefreshTokenSource};
 use super::provider::RemoteProvider;
@@ -46,6 +49,8 @@ pub(crate) enum RemoteCommand {
     Status(StoreArgs),
     /// Audit the remote copy against the local replica
     Verify(VerifyArgs),
+    /// Inspect and reclaim unreachable remote packs (dry-run preview by default)
+    Gc(GcArgs),
     /// Forget a remote on this computer: delete its configuration,
     /// credential and sync state. Local stores, plain folders and
     /// everything on Drive stay
@@ -189,6 +194,80 @@ pub(crate) struct VerifyArgs {
     full: bool,
 }
 
+#[derive(Args, Debug)]
+pub(crate) struct GcArgs {
+    /// Remote name given to `zdrive remote auth`
+    #[arg(long)]
+    pub(crate) remote: String,
+
+    /// Optional local encrypted v2 store (read-only metadata/repack cache)
+    #[arg(long)]
+    pub(crate) encrypted_dir: Option<PathBuf>,
+
+    /// Execute reclamation after fencing with a new remote epoch (default is
+    /// read-only dry-run preview)
+    #[arg(long)]
+    pub(crate) apply: bool,
+
+    /// Required with `--apply`: confirm no unleased writers or mounts are
+    /// actively pushing to this remote
+    #[arg(long)]
+    pub(crate) confirm_no_active_writers: bool,
+
+    /// Also reclaim generations and root records strictly older than the newest
+    /// committed `OriginCheckpoint` (lagging replicas below it must re-bootstrap)
+    #[arg(long, alias = "prune-before-checkpoint")]
+    pub(crate) prune_pre_checkpoint: bool,
+
+    /// Compact partially-live packs above `--repack-min-dead-percent` into new
+    /// verified immutable packs before reclaiming the old packs
+    #[arg(long)]
+    pub(crate) repack: bool,
+
+    /// Minimum dead-byte percentage (1-100) for a partially-live pack to be
+    /// selected by `--repack`
+    #[arg(long, default_value_t = DEFAULT_REPACK_MIN_DEAD_PERCENT)]
+    pub(crate) repack_min_dead_percent: u8,
+
+    /// Maximum live bytes rewritten per `--repack` run (0 = unlimited)
+    #[arg(long, default_value_t = DEFAULT_REPACK_MAX_BYTES)]
+    pub(crate) repack_max_bytes: u64,
+
+    /// Permanently delete reclaimed remote items instead of moving them to the
+    /// provider bin (Google Drive; Yandex Disk deletes are always permanent)
+    #[arg(long)]
+    pub(crate) permanent: bool,
+
+    /// Also delete damaged packs after proving 100% of reachable objects exist
+    /// in intact packs
+    #[arg(long)]
+    pub(crate) include_damaged_packs: bool,
+
+    /// Retired legacy flag; refused at startup because arguments are visible
+    /// in the process list
+    #[arg(long, hide = true, allow_hyphen_values = true)]
+    pub(crate) passphrase: Option<String>,
+
+    /// Private file (mode 0600) holding the store passphrase
+    #[arg(long, value_name = "FILE")]
+    pub(crate) passphrase_file: Option<PathBuf>,
+}
+
+impl GcArgs {
+    pub(crate) fn options(&self) -> GcOptions {
+        GcOptions {
+            apply: self.apply,
+            confirm_no_active_writers: self.confirm_no_active_writers,
+            prune_pre_checkpoint: self.prune_pre_checkpoint,
+            repack: self.repack,
+            repack_min_dead_percent: self.repack_min_dead_percent,
+            repack_max_bytes: self.repack_max_bytes,
+            permanent: self.permanent,
+            include_damaged_packs: self.include_damaged_packs,
+        }
+    }
+}
+
 /// One store command, after argument parsing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
@@ -226,6 +305,7 @@ pub(crate) fn refused_passphrase_flag(command: &RemoteCommand) -> Option<&'stati
             args.passphrase.is_some()
         }
         RemoteCommand::Verify(args) => args.store.passphrase.is_some(),
+        RemoteCommand::Gc(args) => args.passphrase.is_some(),
         RemoteCommand::Remove(_) => false,
     };
     has_passphrase.then_some(prompt::REFUSED_PASSPHRASE_FLAG)
@@ -248,6 +328,7 @@ pub(crate) fn run(command: RemoteCommand) -> i32 {
         RemoteCommand::Verify(args) => {
             store_command(args.store, Action::Verify { full: args.full }, None)
         }
+        RemoteCommand::Gc(args) => gc_command(args, None),
         RemoteCommand::Remove(args) => super::remove::remove(args).map(|lines| Summary {
             lines,
             healthy: true,
@@ -1578,6 +1659,284 @@ pub(crate) fn verify_summary(report: &VerifyReport) -> Summary {
     Summary {
         lines,
         healthy: report.problems.is_empty(),
+    }
+}
+
+pub(crate) fn gc_command(
+    args: GcArgs,
+    preset_passphrase: Option<String>,
+) -> Result<Summary, String> {
+    if args.passphrase.is_some() {
+        return Err(prompt::REFUSED_PASSPHRASE_FLAG.to_string());
+    }
+    let options = args.options();
+    options.validate()?;
+    let paths = Paths::from_env().map_err(|error| error.to_string())?;
+    let name = RemoteName::parse(&args.remote).map_err(|error| error.to_string())?;
+    let config = RemoteConfig::load(&paths, &name).map_err(|error| error.to_string())?;
+    if config.mode != RemoteMode::Encrypted {
+        return Err(format!(
+            "remote {name} stores plain files; `zdrive remote gc` applies to encrypted v2 remotes only"
+        ));
+    }
+
+    let mut terminal = TerminalReader::open();
+    let passphrase = match preset_passphrase {
+        Some(passphrase) => passphrase,
+        None => read_passphrase(args.passphrase_file.as_deref(), terminal.as_mut(), false)?,
+    };
+    let provider = open_provider(&paths, &config, &name, Some(&passphrase))
+        .map_err(|error| error.to_string())?;
+    let remote = Remote {
+        provider: provider.as_ref(),
+        folder_id: &config.folder_id,
+        log: &note,
+    };
+
+    for dir in [
+        paths.state.clone(),
+        paths.state.join("remotes"),
+        paths.remote_state(&name),
+    ] {
+        ensure_private_dir(&dir).map_err(|error| error.to_string())?;
+    }
+    let gc_dir = paths.remote_state(&name).join("gc");
+
+    let mut summary = if let Some(encrypted_dir) = &args.encrypted_dir {
+        let expanded = crate::expand_home_from_env(encrypted_dir)?;
+        let canonical = std::fs::canonicalize(&expanded).map_err(|error| {
+            format!(
+                "cannot open the encrypted storage directory {}: {error}",
+                expanded.display()
+            )
+        })?;
+        let lock = crate::DriveOperationLock::acquire(&canonical)?;
+        lock.anchor_process_working_directory()?;
+        let base = Path::new(".");
+        let display = canonical.display().to_string();
+        let kind = inspect_store(base, &display)?;
+        if kind != StoreKind::V2 {
+            return Err(format!(
+                "{display} is not an initialized v2 store; omit --encrypted-dir or pass a v2 replica"
+            ));
+        }
+        let state_dir = replica_state(&paths, &name, &canonical)?;
+        lock.revalidate()?;
+        execute_gc(
+            name.as_str(),
+            &remote,
+            Some((base, &display, &state_dir)),
+            &gc_dir,
+            &passphrase,
+            options,
+        )
+        .map_err(|error| error.to_string())?
+    } else {
+        execute_gc(name.as_str(), &remote, None, &gc_dir, &passphrase, options)
+            .map_err(|error| error.to_string())?
+    };
+
+    summary.lines.insert(
+        0,
+        format!(
+            "remote {name}: {} ({})",
+            config.folder_hint,
+            provider.display_name()
+        ),
+    );
+    Ok(summary)
+}
+
+/// Runs `zdrive remote gc` against an injected [`Remote`], with or without a
+/// local v2 store hint. Used by `gc_command` and hermetic CLI tests.
+pub(crate) fn execute_gc(
+    remote_name: &str,
+    remote: &Remote<'_>,
+    local_store: Option<(&Path, &str, &Path)>,
+    gc_dir: &Path,
+    passphrase: &str,
+    options: GcOptions,
+) -> Result<Summary, RemoteError> {
+    options.validate().map_err(RemoteError::Local)?;
+    let report = if let Some((base, display, state_dir)) = local_store {
+        let (kdf, fingerprint) = load_kdf_with_fingerprint(base)
+            .map_err(RemoteError::Local)?
+            .ok_or_else(|| {
+                RemoteError::Local(format!("{display} has a v2 root but no _kdf.json"))
+            })?;
+        let kdf_bytes = match &fingerprint {
+            RecoveryFingerprint::Exact { bytes } => bytes.clone(),
+            RecoveryFingerprint::Ciphertext { .. } => {
+                return Err(RemoteError::Local(
+                    "_kdf.json has an unexpected fingerprint kind".to_string(),
+                ));
+            }
+        };
+        let key = try_derive_key(passphrase, &kdf).map_err(RemoteError::Local)?;
+        let root = replica::read_root_bytes(base)?
+            .ok_or_else(|| RemoteError::Local(format!("{display} lost its v2 root")))?;
+        replica::decode_root(&key, &root).map_err(|_| {
+            RemoteError::Auth(format!(
+                "wrong passphrase: it does not open the v2 root of {display}"
+            ))
+        })?;
+        let pin = V2NamespacePin::capture(base)?;
+        let mut validated_objects = v2::ValidatedObjectCache::new();
+        v2::recover_with_namespace_pin(base, &key, &fingerprint, &pin, &mut validated_objects)?;
+        let mut replica_state = RemoteState::open(state_dir, remote.folder_id)?;
+        let expected_kdf_md5 = super::md5_bytes(&kdf_bytes);
+        gc::run(
+            remote,
+            &key,
+            &expected_kdf_md5,
+            gc_dir,
+            Some(LocalHint { base, pin: &pin }),
+            Some(&mut replica_state),
+            options,
+        )?
+    } else {
+        let remote_kdf = sync::remote_kdf(remote)?;
+        let kdf: KdfParams = serde_json::from_slice(&remote_kdf.bytes).map_err(|error| {
+            RemoteError::Integrity(format!("the remote _kdf.json is malformed: {error}"))
+        })?;
+        let key = try_derive_key(passphrase, &kdf).map_err(|error| {
+            RemoteError::Integrity(format!("the remote _kdf.json is unusable: {error}"))
+        })?;
+        let expected_kdf_md5 = super::md5_bytes(&remote_kdf.bytes);
+        gc::run(remote, &key, &expected_kdf_md5, gc_dir, None, None, options)?
+    };
+    Ok(gc_summary(remote_name, &report, options))
+}
+
+pub(crate) fn gc_summary(remote_name: &str, report: &GcReport, options: GcOptions) -> Summary {
+    let mut lines = Vec::new();
+    let mode = if report.applied {
+        "apply"
+    } else {
+        "dry-run preview (no remote changes)"
+    };
+    lines.push(format!(
+        "remote gc ({mode}): epoch {}",
+        report.observed_epoch
+    ));
+    lines.push(format!(
+        "head generation: {} (retained: {}..={}, {} generation(s), {} reachable object(s))",
+        generation(report.head_number),
+        generation(report.retained_floor_number),
+        generation(report.head_number),
+        report.retained_generations,
+        report.reachable_objects
+    ));
+    if let Some(ckpt) = report.newest_checkpoint_number {
+        lines.push(format!("newest OriginCheckpoint: generation {ckpt}"));
+    }
+    lines.push(format!(
+        "packs: {} total ({}), {} fully-live ({}), {} partially-live ({}, {} dead), {} zero-live ({}), {} duplicate ({})",
+        report.total_packs,
+        size(report.total_pack_bytes),
+        report.fully_live_packs,
+        size(report.fully_live_bytes),
+        report.partially_live_packs,
+        size(report.partially_live_bytes),
+        size(report.partially_live_dead_bytes),
+        report.zero_live_packs,
+        size(report.zero_live_bytes),
+        report.duplicate_packs,
+        size(report.duplicate_bytes),
+    ));
+    if report.damaged_packs > 0 {
+        lines.push(format!(
+            "damaged packs: {} ({})",
+            report.damaged_packs,
+            size(report.damaged_pack_bytes)
+        ));
+    }
+    if report.active_leases > 0 {
+        lines.push(format!("active writer leases: {}", report.active_leases));
+    }
+    if !report.forked_generations.is_empty() {
+        let gens: Vec<String> = report
+            .forked_generations
+            .iter()
+            .map(u64::to_string)
+            .collect();
+        lines.push(format!("forked generations: {}", gens.join(", ")));
+    }
+    if options.prune_pre_checkpoint {
+        lines.push(format!(
+            "pre-checkpoint root records reclaimable: {}",
+            report.reclaimable_roots
+        ));
+    }
+    if options.repack {
+        lines.push(format!(
+            "repack plan: {} candidate pack(s), copy {} live bytes to reclaim {} dead bytes",
+            report.repack_candidate_packs,
+            size(report.repack_live_bytes),
+            size(report.repack_reclaimed_bytes),
+        ));
+    }
+    for warning in &report.warnings {
+        lines.push(format!("warning: {warning}"));
+    }
+    for blocker in &report.blockers {
+        lines.push(format!("blocker: {blocker}"));
+    }
+
+    if report.applied {
+        if let Some(published) = report.published_epoch {
+            let delete_kind = if report.permanent || !report.soft_delete_provider {
+                "permanently deleted"
+            } else {
+                "moved to provider bin"
+            };
+            if report.repack_uploaded_packs > 0 {
+                lines.push(format!(
+                    "repacked: uploaded {} verified pack(s) ({})",
+                    report.repack_uploaded_packs,
+                    size(report.repack_uploaded_bytes)
+                ));
+            }
+            lines.push(format!(
+                "applied at epoch {published}: {delete_kind} {} root record(s) and {} pack(s), reclaiming {}",
+                report.deleted_roots,
+                report.deleted_packs,
+                size(report.reclaimed_bytes)
+            ));
+        } else {
+            lines.push("nothing to reclaim; remote epoch unchanged".to_string());
+        }
+    } else {
+        let planned_packs = report.planned_delete_packs(options.include_damaged_packs);
+        let planned_bytes = report.planned_reclaim_bytes(options.include_damaged_packs);
+        if planned_packs == 0 && report.reclaimable_roots == 0 {
+            lines.push("nothing reclaimable under current options".to_string());
+        } else if report.healthy {
+            let mut cmd = format!(
+                "zdrive remote gc --remote {remote_name} --apply --confirm-no-active-writers"
+            );
+            if options.prune_pre_checkpoint {
+                cmd.push_str(" --prune-pre-checkpoint");
+            }
+            if options.repack {
+                cmd.push_str(" --repack");
+            }
+            if options.include_damaged_packs {
+                cmd.push_str(" --include-damaged-packs");
+            }
+            lines.push(format!(
+                "reclaimable: {} pack(s) ({}) and {} root record(s)",
+                planned_packs,
+                size(planned_bytes),
+                report.reclaimable_roots
+            ));
+            lines.push(format!("to apply, run: {cmd}"));
+        }
+    }
+
+    Summary {
+        lines,
+        healthy: report.healthy,
     }
 }
 
