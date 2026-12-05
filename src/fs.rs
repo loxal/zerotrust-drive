@@ -1239,6 +1239,12 @@ pub(crate) struct FsInner {
     /// prevents read-only opens from changing the random AEAD nonce and forcing
     /// a full cloud re-upload on close.
     dirty_inodes: Mutex<HashSet<u64>>,
+    /// Inodes whose metadata or directory membership changed since the last
+    /// committed generation. Used by `flush` and `release` so closing a clean
+    /// read-only descriptor does not materialize or commit unrelated pending
+    /// state, while closing a newly created or metadata-modified inode still
+    /// commits its changes.
+    pending_metadata_inodes: Mutex<HashSet<u64>>,
     /// Serializes a complete local commit from dirty-blob writes through the
     /// index snapshot/rename. It also gates online rekey so an old-key debounce
     /// write cannot land after the new-key index.
@@ -1604,6 +1610,10 @@ impl FsInner {
         self.v2_dirty
             .lock()
             .map_err(|_| "v2 dirty-overlay lock is poisoned".to_string())?
+            .clear();
+        self.pending_metadata_inodes
+            .lock()
+            .map_err(|_| "pending-metadata lock is poisoned".to_string())?
             .clear();
         self.index_dirty.store(false, Ordering::Release);
         Ok(())
@@ -2157,6 +2167,7 @@ impl ZeroTrustFs {
             v2_commit_observer: OnceLock::new(),
             prospective_intent_may_be_durable: AtomicBool::new(false),
             dirty_inodes: Mutex::new(HashSet::new()),
+            pending_metadata_inodes: Mutex::new(HashSet::new()),
             persistence_mutex: Mutex::new(()),
             index_dirty: AtomicBool::new(false),
             dirty_timing: Mutex::new(None),
@@ -2621,10 +2632,16 @@ impl ZeroTrustFs {
         if remaining > 0 {
             return Ok(()); // other handles still hold this inode open
         }
-        // Persist before eviction. If disk/index I/O fails, the plaintext
+        if let Some(error) = self.inner.persistence_error() {
+            return Err(error);
+        }
+        // Persist before eviction when this inode has pending content or
+        // metadata changes of its own. If disk/index I/O fails, the plaintext
         // buffer and its dirty marker stay in memory so destroy or a later
         // open/release can retry instead of silently discarding the only copy.
-        self.flush_pending_state_locked(false)?;
+        if self.inode_has_pending_changes_locked(ino) {
+            self.flush_pending_state_locked(false)?;
+        }
         if self.inner.format == StoreFormat::V1 {
             self.inner.open_files.write().unwrap().remove(&ino);
         }
@@ -2874,7 +2891,7 @@ impl ZeroTrustFs {
                 if let Some(entry) = self.inner.state.write().unwrap().inodes.get_mut(&ino) {
                     entry.mtime_secs = now_secs();
                 }
-                self.mark_dirty();
+                self.mark_inode_dirty(ino);
                 return Ok(());
             }
             let needs_flush = {
@@ -2917,7 +2934,7 @@ impl ZeroTrustFs {
             entry.size = new_logical_size;
             entry.mtime_secs = now_secs();
             drop(state);
-            self.mark_dirty();
+            self.mark_inode_dirty(ino);
             return Ok(());
         }
         {
@@ -2934,7 +2951,7 @@ impl ZeroTrustFs {
                 // Size/content changed together. Wake the debounce worker so
                 // a long-lived open handle does not leave the only new copy in
                 // RAM indefinitely when the caller never issues fsync/flush.
-                self.mark_dirty();
+                self.mark_inode_dirty(ino);
                 return Ok(());
             }
         }
@@ -2968,7 +2985,7 @@ impl ZeroTrustFs {
         if let Some(entry) = self.inner.state.write().unwrap().inodes.get_mut(&ino) {
             entry.size = new_size;
         }
-        self.mark_dirty();
+        self.mark_inode_dirty(ino);
         Ok(())
     }
 
@@ -3070,7 +3087,7 @@ impl ZeroTrustFs {
             entry.size = new_size;
             entry.mtime_secs = now_secs();
             drop(state);
-            self.mark_dirty();
+            self.mark_inode_dirty(ino);
             return Ok(written);
         }
         let start =
@@ -3104,8 +3121,56 @@ impl ZeroTrustFs {
         // Content writes also mutate indexed size/time metadata. Waking the
         // debounce worker bounds how long dirty plaintext is RAM-only for a
         // long-lived open file.
-        self.mark_dirty();
+        self.mark_inode_dirty(ino);
         Ok(written)
+    }
+
+    /// Check access permissions for `ino` against the mount's read-only state.
+    pub(crate) fn access_inode(
+        &self,
+        ino: u64,
+        mask: fuser::AccessFlags,
+    ) -> Result<(), fuser::Errno> {
+        let exists = self.inner.state.read().unwrap().inodes.contains_key(&ino);
+        let read_only =
+            self.inner.read_only.load(Ordering::SeqCst) || self.inner.persistence_error().is_some();
+        check_access(exists, read_only, mask)
+    }
+
+    /// Persist pending changes for `ino` on FUSE `flush`.
+    /// Skips committing a full generation when `ino` has no dirty content and
+    /// no pending metadata changes of its own, so closing a read-only handle
+    /// on an untouched file does not materialize or commit unrelated pending
+    /// state.
+    pub(crate) fn flush_inode(&self, ino: u64) -> std::io::Result<()> {
+        if let Some(error) = self.inner.persistence_error() {
+            return Err(error);
+        }
+        let _persistence = self
+            .inner
+            .persistence_mutex
+            .lock()
+            .map_err(|_| std::io::Error::other("persistence gate is poisoned"))?;
+        if let Some(error) = self.inner.persistence_error() {
+            return Err(error);
+        }
+        if !self.inode_has_pending_changes_locked(ino) {
+            return Ok(());
+        }
+        self.flush_pending_state_locked(false)
+    }
+
+    /// Report whether `ino` itself has uncommitted content or metadata changes.
+    /// Caller must hold `persistence_mutex`.
+    fn inode_has_pending_changes_locked(&self, ino: u64) -> bool {
+        self.inner.dirty_inodes.lock().unwrap().contains(&ino)
+            || self.has_v2_dirty_inode(ino)
+            || self
+                .inner
+                .pending_metadata_inodes
+                .lock()
+                .unwrap()
+                .contains(&ino)
     }
 
     /// Durably persist an inode's dirty open content and pending metadata.
@@ -3139,6 +3204,25 @@ impl ZeroTrustFs {
         }
         drop(timing);
         self.inner.debounce_notify.notify_one();
+    }
+
+    fn mark_inode_dirty(&self, ino: u64) {
+        self.inner
+            .pending_metadata_inodes
+            .lock()
+            .unwrap()
+            .insert(ino);
+        self.mark_dirty();
+    }
+
+    fn mark_inodes_dirty(&self, inos: &[u64]) {
+        {
+            let mut pending = self.inner.pending_metadata_inodes.lock().unwrap();
+            for &ino in inos {
+                pending.insert(ino);
+            }
+        }
+        self.mark_dirty();
     }
 
     /// Commit every dirty open blob before committing the index that describes
@@ -3297,6 +3381,7 @@ impl ZeroTrustFs {
         let has_dirty_content = !self.inner.dirty_inodes.lock().unwrap().is_empty()
             || !self.inner.v2_dirty.lock().unwrap().files.is_empty();
         if !force && !had_index_dirty && !has_dirty_content {
+            self.inner.pending_metadata_inodes.lock().unwrap().clear();
             *self.inner.dirty_timing.lock().unwrap() = None;
             return Ok(());
         }
@@ -3308,6 +3393,7 @@ impl ZeroTrustFs {
             }
             return Err(e);
         }
+        self.inner.pending_metadata_inodes.lock().unwrap().clear();
         *self.inner.dirty_timing.lock().unwrap() = None;
         Ok(())
     }
@@ -3377,16 +3463,31 @@ impl ZeroTrustFs {
                     self.inner.dirty_inodes.lock().unwrap().remove(&ino);
                     self.inner.open_counts.lock().unwrap().remove(&ino);
                     self.inner.v2_dirty.lock().unwrap().remove_inode(ino);
+                    self.inner
+                        .pending_metadata_inodes
+                        .lock()
+                        .unwrap()
+                        .remove(&ino);
                 }
                 return Err(error);
             }
         } else {
-            self.mark_dirty();
+            self.inner
+                .pending_metadata_inodes
+                .lock()
+                .unwrap()
+                .remove(&ino);
+            self.mark_inode_dirty(parent);
         }
         self.inner.open_files.write().unwrap().remove(&ino);
         self.inner.dirty_inodes.lock().unwrap().remove(&ino);
         self.inner.open_counts.lock().unwrap().remove(&ino);
         self.inner.v2_dirty.lock().unwrap().remove_inode(ino);
+        self.inner
+            .pending_metadata_inodes
+            .lock()
+            .unwrap()
+            .remove(&ino);
         if force_commit
             && !disk_filename.is_empty()
             && let Err(error) = fs::remove_file(self.inner.base_path.join(&disk_filename))
@@ -3409,7 +3510,7 @@ impl ZeroTrustFs {
     ) -> Result<(), std::io::Error> {
         let _persistence = self.inner.persistence_mutex.lock().unwrap();
         self.inner.ensure_writable()?;
-        let (disk_file_to_remove, overwritten_ino, previous_state) = {
+        let (ino, disk_file_to_remove, overwritten_ino, previous_state) = {
             let mut state = self.inner.state.write().unwrap();
             match state.inodes.get(&parent) {
                 Some(entry) if entry.kind == InodeKind::Directory => {}
@@ -3514,7 +3615,7 @@ impl ZeroTrustFs {
                 entry.parent = newparent;
                 entry.ctime_secs = now_secs();
             }
-            (to_remove, overwritten, previous_state)
+            (ino, to_remove, overwritten, previous_state)
         };
         if overwritten_ino.is_some() {
             if let Err(error) = self.flush_pending_state_locked(true) {
@@ -3530,17 +3631,27 @@ impl ZeroTrustFs {
                     self.inner.dirty_inodes.lock().unwrap().remove(&existing);
                     self.inner.open_counts.lock().unwrap().remove(&existing);
                     self.inner.v2_dirty.lock().unwrap().remove_inode(existing);
+                    self.inner
+                        .pending_metadata_inodes
+                        .lock()
+                        .unwrap()
+                        .remove(&existing);
                 }
                 return Err(error);
             }
         } else {
-            self.mark_dirty();
+            self.mark_inodes_dirty(&[ino, parent, newparent]);
         }
         if let Some(existing) = overwritten_ino {
             self.inner.open_files.write().unwrap().remove(&existing);
             self.inner.dirty_inodes.lock().unwrap().remove(&existing);
             self.inner.open_counts.lock().unwrap().remove(&existing);
             self.inner.v2_dirty.lock().unwrap().remove_inode(existing);
+            self.inner
+                .pending_metadata_inodes
+                .lock()
+                .unwrap()
+                .remove(&existing);
         }
         if self.inner.format == StoreFormat::V1
             && let Some(disk_filename) = disk_file_to_remove
@@ -3601,7 +3712,7 @@ impl ZeroTrustFs {
             entry.ctime_secs = now;
             Self::inode_to_attr(ino, entry)
         };
-        self.mark_dirty();
+        self.mark_inode_dirty(ino);
         Ok(attr)
     }
 
@@ -3723,6 +3834,20 @@ fn backing_statfs(_path: &std::path::Path) -> std::io::Result<BackingStatfs> {
 
 /// Map an `io::Error` to a FUSE errno: the underlying OS code when present
 /// (e.g. ENOENT/EISDIR set via `from_raw_os_error`), otherwise EIO.
+fn check_access(
+    exists: bool,
+    read_only: bool,
+    mask: fuser::AccessFlags,
+) -> Result<(), fuser::Errno> {
+    if !exists {
+        return Err(fuser::Errno::ENOENT);
+    }
+    if read_only && mask.contains(fuser::AccessFlags::W_OK) {
+        return Err(fuser::Errno::EROFS);
+    }
+    Ok(())
+}
+
 fn io_to_errno(e: &std::io::Error) -> fuser::Errno {
     fuser::Errno::from_i32(e.raw_os_error().unwrap_or(libc::EIO))
 }
@@ -3962,20 +4087,8 @@ impl Filesystem for ZeroTrustFs {
         reply: ReplyEmpty,
     ) {
         let call = crate::telemetry::FuseCall::begin(crate::telemetry::FuseOp::Flush);
-        if let Some(error) = self.inner.persistence_error() {
-            eprintln!("zerotrust-drive: ERROR: flush inode {}: {error}", ino.0);
-            reply.error(call.fail(io_to_errno(&error)));
-            return;
-        }
         trace!("FUSE: flush ino={}", ino.0);
-        let result = {
-            self.inner
-                .persistence_mutex
-                .lock()
-                .map_err(|_| std::io::Error::other("persistence gate is poisoned"))
-                .and_then(|_persistence| self.flush_pending_state_locked(false))
-        };
-        match result {
+        match self.flush_inode(ino.0) {
             Ok(()) => reply.ok(),
             Err(e) => {
                 eprintln!("zerotrust-drive: ERROR: flush inode {}: {e}", ino.0);
@@ -4120,7 +4233,7 @@ impl Filesystem for ZeroTrustFs {
             });
             (ino, attr)
         };
-        self.mark_dirty();
+        self.mark_inodes_dirty(&[ino, parent.0]);
         drop(persistence);
         reply.entry(&TTL, &attr, Generation(0));
         trace!("FUSE: mknod replied ino={}", ino);
@@ -4225,7 +4338,7 @@ impl Filesystem for ZeroTrustFs {
             .unwrap()
             .entry(ino)
             .or_insert(0) += 1;
-        self.mark_dirty();
+        self.mark_inodes_dirty(&[ino, parent.0]);
         drop(persistence);
         reply.created(
             &TTL,
@@ -4268,7 +4381,7 @@ impl Filesystem for ZeroTrustFs {
             return;
         }
 
-        let attr = {
+        let (ino, attr) = {
             let mut state = self.inner.state.write().unwrap();
             match state.inodes.get(&parent.0) {
                 Some(e) if e.kind == InodeKind::Directory => {}
@@ -4307,9 +4420,9 @@ impl Filesystem for ZeroTrustFs {
             if let Some(p) = state.inodes.get_mut(&parent.0) {
                 p.nlink += 1;
             }
-            attr
+            (ino, attr)
         };
-        self.mark_dirty();
+        self.mark_inodes_dirty(&[ino, parent.0]);
         drop(persistence);
         reply.entry(&TTL, &attr, Generation(0));
     }
@@ -4360,7 +4473,7 @@ impl Filesystem for ZeroTrustFs {
             reply.error(call.fail(io_to_errno(&error)));
             return;
         }
-        {
+        let ino = {
             let mut state = self.inner.state.write().unwrap();
             let ino = match Self::find_child(&state, parent.0, name_str) {
                 Some(i) => i,
@@ -4388,8 +4501,14 @@ impl Filesystem for ZeroTrustFs {
             if let Some(p) = state.inodes.get_mut(&parent.0) {
                 p.nlink = p.nlink.saturating_sub(1);
             }
+            ino
         };
-        self.mark_dirty();
+        self.inner
+            .pending_metadata_inodes
+            .lock()
+            .unwrap()
+            .remove(&ino);
+        self.mark_inode_dirty(parent.0);
         drop(persistence);
         reply.ok();
     }
@@ -4527,12 +4646,11 @@ impl Filesystem for ZeroTrustFs {
         }
     }
 
-    fn access(&self, _req: &Request, ino: INodeNo, _mask: fuser::AccessFlags, reply: ReplyEmpty) {
+    fn access(&self, _req: &Request, ino: INodeNo, mask: fuser::AccessFlags, reply: ReplyEmpty) {
         let call = crate::telemetry::FuseCall::begin(crate::telemetry::FuseOp::Access);
-        if self.inner.state.read().unwrap().inodes.contains_key(&ino.0) {
-            reply.ok();
-        } else {
-            reply.error(call.fail(fuser::Errno::ENOENT));
+        match self.access_inode(ino.0, mask) {
+            Ok(()) => reply.ok(),
+            Err(errno) => reply.error(call.fail(errno)),
         }
     }
 }
@@ -8484,5 +8602,280 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(io_to_errno(&err), fuser::Errno::ENOENT);
+    }
+
+    #[test]
+    fn check_access_enforces_read_only_w_ok_and_missing_ino() {
+        use fuser::AccessFlags;
+
+        for read_only in [false, true] {
+            for mask in [
+                AccessFlags::F_OK,
+                AccessFlags::R_OK,
+                AccessFlags::W_OK,
+                AccessFlags::X_OK,
+                AccessFlags::R_OK | AccessFlags::W_OK,
+            ] {
+                assert_eq!(
+                    check_access(false, read_only, mask),
+                    Err(fuser::Errno::ENOENT)
+                );
+            }
+        }
+
+        for mask in [
+            AccessFlags::F_OK,
+            AccessFlags::R_OK,
+            AccessFlags::W_OK,
+            AccessFlags::X_OK,
+            AccessFlags::R_OK | AccessFlags::W_OK | AccessFlags::X_OK,
+        ] {
+            assert_eq!(check_access(true, false, mask), Ok(()));
+        }
+
+        assert_eq!(check_access(true, true, AccessFlags::F_OK), Ok(()));
+        assert_eq!(check_access(true, true, AccessFlags::R_OK), Ok(()));
+        assert_eq!(check_access(true, true, AccessFlags::X_OK), Ok(()));
+        assert_eq!(
+            check_access(true, true, AccessFlags::R_OK | AccessFlags::X_OK),
+            Ok(())
+        );
+        assert_eq!(
+            check_access(true, true, AccessFlags::W_OK),
+            Err(fuser::Errno::EROFS)
+        );
+        assert_eq!(
+            check_access(true, true, AccessFlags::R_OK | AccessFlags::W_OK),
+            Err(fuser::Errno::EROFS)
+        );
+    }
+
+    #[test]
+    fn access_inode_returns_erofs_for_w_ok_when_read_only_or_latched() {
+        use fuser::AccessFlags;
+
+        let dir = crate::remote::TestDir::new("access-read-only");
+        let mut ztfs = ZeroTrustFs::new_v2("pw", dir.path().to_path_buf());
+        ztfs.stop_debounce_thread_for_test();
+        let ino = add_v2_file(&ztfs, "doc.txt");
+
+        assert_eq!(ztfs.access_inode(ino, AccessFlags::W_OK), Ok(()));
+        assert_eq!(ztfs.access_inode(ino, AccessFlags::R_OK), Ok(()));
+        assert_eq!(
+            ztfs.access_inode(999_999, AccessFlags::W_OK),
+            Err(fuser::Errno::ENOENT)
+        );
+
+        // Temporary read-only mode (used by online rekey).
+        ztfs.inner.read_only.store(true, Ordering::SeqCst);
+        assert_eq!(
+            ztfs.access_inode(ino, AccessFlags::W_OK),
+            Err(fuser::Errno::EROFS)
+        );
+        assert_eq!(
+            ztfs.access_inode(ino, AccessFlags::R_OK | AccessFlags::W_OK),
+            Err(fuser::Errno::EROFS)
+        );
+        assert_eq!(ztfs.access_inode(ino, AccessFlags::R_OK), Ok(()));
+        assert_eq!(ztfs.access_inode(ino, AccessFlags::F_OK), Ok(()));
+        assert_eq!(
+            ztfs.access_inode(999_999, AccessFlags::W_OK),
+            Err(fuser::Errno::ENOENT)
+        );
+
+        ztfs.inner.restore_writes_if_healthy();
+        assert_eq!(ztfs.access_inode(ino, AccessFlags::W_OK), Ok(()));
+
+        // Permanent remote write block latch.
+        assert!(
+            ztfs.inner
+                .block_writes_for_remote("remote head moved".to_string())
+        );
+        assert_eq!(
+            ztfs.access_inode(ino, AccessFlags::W_OK),
+            Err(fuser::Errno::EROFS)
+        );
+        assert_eq!(ztfs.access_inode(ino, AccessFlags::R_OK), Ok(()));
+        ztfs.inner.restore_writes_if_healthy();
+        assert_eq!(
+            ztfs.access_inode(ino, AccessFlags::W_OK),
+            Err(fuser::Errno::EROFS)
+        );
+
+        // Permanent persistence-failure latch on a fresh mount.
+        let dir2 = crate::remote::TestDir::new("access-persistence-latch");
+        let mut ztfs2 = ZeroTrustFs::new_v2("pw", dir2.path().to_path_buf());
+        ztfs2.stop_debounce_thread_for_test();
+        let ino2 = add_v2_file(&ztfs2, "latched.txt");
+        let _ = ztfs2
+            .inner
+            .latch_persistence_failure(std::io::Error::other("cloud conflict"));
+        assert_eq!(
+            ztfs2.access_inode(ino2, AccessFlags::W_OK),
+            Err(fuser::Errno::EROFS)
+        );
+        assert_eq!(ztfs2.access_inode(ino2, AccessFlags::R_OK), Ok(()));
+    }
+
+    #[test]
+    fn v2_clean_inode_flush_and_release_skip_commit_while_dirty_inode_commits() {
+        let dir = crate::remote::TestDir::new("v2-clean-flush-skip");
+        let (writer, reader) = {
+            let mut ztfs = ZeroTrustFs::new_v2("pw", dir.path().to_path_buf());
+            ztfs.stop_debounce_thread_for_test();
+            let writer = add_v2_file(&ztfs, "writer.txt");
+            let reader = add_v2_file(&ztfs, "reader.txt");
+            ztfs.open_inode(reader).unwrap();
+            ztfs.write_inode_content(reader, 0, b"steady").unwrap();
+            ztfs.flush_state().unwrap();
+            ztfs.release_inode(reader).unwrap();
+
+            let key = *ztfs.inner.key.read().unwrap();
+            let gen_before = v2::load(dir.path(), &key).unwrap().1.number;
+            let objects_before = v2_object_count(dir.path());
+
+            // Leave `writer` with uncommitted dirty content.
+            ztfs.open_inode(writer).unwrap();
+            ztfs.write_inode_content(writer, 0, b"partial-write")
+                .unwrap();
+            assert!(ztfs.has_v2_dirty_inode(writer));
+
+            // Open, read, flush, and release the untouched `reader`.
+            ztfs.open_inode(reader).unwrap();
+            assert_eq!(ztfs.read_v2_inode_range(reader, 0, 6).unwrap(), b"steady");
+            ztfs.flush_inode(reader).unwrap();
+            ztfs.release_inode(reader).unwrap();
+
+            assert_eq!(
+                v2::load(dir.path(), &key).unwrap().1.number,
+                gen_before,
+                "closing a clean read-only inode must not advance the v2 generation"
+            );
+            assert_eq!(
+                v2_object_count(dir.path()),
+                objects_before,
+                "closing a clean read-only inode must not materialize dirty objects"
+            );
+            assert!(
+                ztfs.has_v2_dirty_inode(writer),
+                "unrelated dirty overlay must stay pending after clean inode close"
+            );
+
+            // Flushing the dirty inode itself commits the new generation.
+            ztfs.flush_inode(writer).unwrap();
+            assert_eq!(v2::load(dir.path(), &key).unwrap().1.number, gen_before + 1);
+            assert!(!ztfs.has_v2_dirty_inode(writer));
+            ztfs.release_inode(writer).unwrap();
+            assert_eq!(
+                v2::load(dir.path(), &key).unwrap().1.number,
+                gen_before + 1,
+                "release after flush on a now-clean inode must not advance generation again"
+            );
+            (writer, reader)
+        };
+
+        let reopened = ZeroTrustFs::new_v2("pw", dir.path().to_path_buf());
+        assert_eq!(
+            reopened.read_v2_inode_range(writer, 0, 13).unwrap(),
+            b"partial-write"
+        );
+        assert_eq!(
+            reopened.read_v2_inode_range(reader, 0, 6).unwrap(),
+            b"steady"
+        );
+    }
+
+    #[test]
+    fn v2_metadata_dirty_inode_flush_commits_while_clean_inode_skips() {
+        let dir = crate::remote::TestDir::new("v2-metadata-flush-skip");
+        let meta = {
+            let mut ztfs = ZeroTrustFs::new_v2("pw", dir.path().to_path_buf());
+            ztfs.stop_debounce_thread_for_test();
+            let meta = add_v2_file(&ztfs, "meta.txt");
+            let clean = add_v2_file(&ztfs, "clean.txt");
+            ztfs.flush_state().unwrap();
+
+            let key = *ztfs.inner.key.read().unwrap();
+            let gen_before = v2::load(dir.path(), &key).unwrap().1.number;
+
+            // Change metadata only on `meta` (no content write).
+            ztfs.setattr_inode(meta, Some(0o640), None, None, None, None, None)
+                .unwrap();
+
+            // Flushing and releasing unrelated `clean` must not commit `meta`.
+            ztfs.open_inode(clean).unwrap();
+            ztfs.flush_inode(clean).unwrap();
+            ztfs.release_inode(clean).unwrap();
+            assert_eq!(
+                v2::load(dir.path(), &key).unwrap().1.number,
+                gen_before,
+                "clean inode flush must not commit unrelated pending metadata"
+            );
+
+            // Flushing `meta` commits its pending metadata change.
+            ztfs.flush_inode(meta).unwrap();
+            assert_eq!(v2::load(dir.path(), &key).unwrap().1.number, gen_before + 1);
+            meta
+        };
+
+        let reopened = ZeroTrustFs::new_v2("pw", dir.path().to_path_buf());
+        assert_eq!(
+            reopened.inner.state.read().unwrap().inodes[&meta].perm,
+            0o640
+        );
+    }
+
+    #[test]
+    fn v1_clean_inode_flush_and_release_preserve_unrelated_dirty_state() {
+        let dir = crate::remote::TestDir::new("v1-clean-flush-skip");
+        let mut ztfs = ZeroTrustFs::new("pw", dir.path().to_path_buf());
+        ztfs.stop_debounce_thread_for_test();
+        let (writer, writer_df) = add_file(&ztfs, "writer.txt");
+        let (reader, reader_df) = add_file(&ztfs, "reader.txt");
+        ztfs.open_inode(writer).unwrap();
+        ztfs.write_inode_content(writer, 0, b"initial").unwrap();
+        ztfs.open_inode(reader).unwrap();
+        ztfs.write_inode_content(reader, 0, b"static").unwrap();
+        ztfs.flush_state().unwrap();
+        ztfs.release_inode(writer).unwrap();
+        ztfs.release_inode(reader).unwrap();
+
+        let writer_blob_before = fs::read(dir.path().join(&writer_df)).unwrap();
+        let reader_blob_before = fs::read(dir.path().join(&reader_df)).unwrap();
+        let index_before = fs::read(dir.path().join(INDEX_FILE)).unwrap();
+
+        // Dirty `writer` without committing.
+        ztfs.open_inode(writer).unwrap();
+        ztfs.write_inode_content(writer, 0, b"updated").unwrap();
+
+        // Open, flush, and release untouched `reader`.
+        ztfs.open_inode(reader).unwrap();
+        ztfs.flush_inode(reader).unwrap();
+        ztfs.release_inode(reader).unwrap();
+
+        assert_eq!(
+            fs::read(dir.path().join(&writer_df)).unwrap(),
+            writer_blob_before,
+            "clean v1 inode close must not flush another dirty inode's blob"
+        );
+        assert_eq!(
+            fs::read(dir.path().join(&reader_df)).unwrap(),
+            reader_blob_before
+        );
+        assert_eq!(
+            fs::read(dir.path().join(INDEX_FILE)).unwrap(),
+            index_before,
+            "clean v1 inode close must not rewrite _index.age"
+        );
+        assert!(
+            !ztfs.inner.open_files.read().unwrap().contains_key(&reader),
+            "clean v1 inode buffer must still evict on last release"
+        );
+        assert!(ztfs.inner.dirty_inodes.lock().unwrap().contains(&writer));
+
+        // Flushing `writer` persists its new content.
+        ztfs.flush_inode(writer).unwrap();
+        ztfs.release_inode(writer).unwrap();
+        assert_eq!(ztfs.read_encrypted_file(&writer_df).unwrap(), b"updated");
     }
 }
