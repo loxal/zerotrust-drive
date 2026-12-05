@@ -3257,7 +3257,11 @@ impl ZeroTrustFs {
         ino: u64,
         mask: fuser::AccessFlags,
     ) -> Result<(), fuser::Errno> {
-        let exists = self.inner.state.read().unwrap().inodes.contains_key(&ino);
+        let exists = {
+            let state = self.inner.state.read().unwrap();
+            state.inodes.contains_key(&ino)
+                || self.inner.orphan_inodes.read().unwrap().contains_key(&ino)
+        };
         let read_only =
             self.inner.read_only.load(Ordering::SeqCst) || self.inner.persistence_error().is_some();
         check_access(exists, read_only, mask)
@@ -3304,6 +3308,11 @@ impl ZeroTrustFs {
     /// already durable; re-encrypting it would create needless cloud churn.
     /// Backs the FUSE `fsync` handler.
     pub(crate) fn fsync_inode(&self, ino: u64) -> std::io::Result<()> {
+        let _persistence = self
+            .inner
+            .persistence_mutex
+            .lock()
+            .map_err(|_| std::io::Error::other("persistence gate is poisoned"))?;
         let is_orphan = {
             let state = self.inner.state.read().unwrap();
             if state.inodes.contains_key(&ino) {
@@ -3314,11 +3323,6 @@ impl ZeroTrustFs {
                 return Err(std::io::Error::from_raw_os_error(libc::ENOENT));
             }
         };
-        let _persistence = self
-            .inner
-            .persistence_mutex
-            .lock()
-            .map_err(|_| std::io::Error::other("persistence gate is poisoned"))?;
         if is_orphan {
             if let Some(error) = self.inner.persistence_error() {
                 return Err(error);
@@ -4102,8 +4106,7 @@ fn backing_statfs(_path: &std::path::Path) -> std::io::Result<BackingStatfs> {
     ))
 }
 
-/// Map an `io::Error` to a FUSE errno: the underlying OS code when present
-/// (e.g. ENOENT/EISDIR set via `from_raw_os_error`), otherwise EIO.
+/// Validate FUSE `access()` against inode presence and mount writability.
 fn check_access(
     exists: bool,
     read_only: bool,
@@ -4129,6 +4132,8 @@ fn has_unsupported_rename_flags(flags: fuser::RenameFlags) -> bool {
     (flags.bits() & !RENAME_NO_REPLACE_FLAG.bits()) != 0
 }
 
+/// Map an `io::Error` to a FUSE errno: the underlying OS code when present
+/// (e.g. ENOENT/EISDIR set via `from_raw_os_error`), otherwise EIO.
 fn io_to_errno(e: &std::io::Error) -> fuser::Errno {
     fuser::Errno::from_i32(e.raw_os_error().unwrap_or(libc::EIO))
 }
@@ -9228,9 +9233,11 @@ mod tests {
             assert_eq!(attr.nlink, 0);
             assert_eq!(attr.ino, INodeNo(ino));
 
-            // Flush and fsync on an open orphan succeed cleanly.
+            // Flush, fsync, and access on an open orphan succeed cleanly.
             ztfs.flush_inode(ino).unwrap();
             ztfs.fsync_inode(ino).unwrap();
+            assert_eq!(ztfs.access_inode(ino, fuser::AccessFlags::F_OK), Ok(()));
+            assert_eq!(ztfs.access_inode(ino, fuser::AccessFlags::R_OK), Ok(()));
 
             // Recreating the same name allocates a fresh inode without disturbing the orphan.
             let replacement = add_v2_file(&ztfs, "doc.txt");

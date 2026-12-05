@@ -1,3 +1,5 @@
+<!-- SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com> -->
+
 # ZeroTrust Drive v2 format and crash-consistency argument
 
 This document describes the v2 format implemented in the current source and

@@ -166,6 +166,35 @@ fn remote_subcommands_refuse_passphrase_flag_with_exit_2_and_zero_echo() {
         let output = run_zdrive(&args, None);
         assert_refused_passphrase_output(&output, &[secret]);
     }
+
+    for args in [
+        vec![
+            "--passphrase",
+            secret,
+            "remote",
+            "status",
+            "--remote",
+            "gd",
+            "--encrypted-dir",
+            "/tmp/unused-zdrive-store",
+        ],
+        vec![
+            "--new-passphrase",
+            secret,
+            "remote",
+            "status",
+            "--remote",
+            "gd",
+            "--encrypted-dir",
+            "/tmp/unused-zdrive-store",
+        ],
+    ] {
+        let output = run_zdrive(&args, None);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains(secret), "secret leaked: {stderr}");
+    }
 }
 
 #[test]

@@ -800,10 +800,13 @@ fn service_status(message: &str) -> Option<String> {
 /// Checked immediately after argument parsing, before telemetry or any store
 /// access, and never echoes the supplied secret value.
 fn refused_passphrase_flag(cli: &Cli) -> Option<&'static str> {
-    if let Some(Command::Remote(command)) = &cli.command {
-        return remote::cli::refused_passphrase_flag(command);
-    }
-    match (cli.passphrase.is_some(), cli.new_passphrase.is_some()) {
+    let remote_passphrase = match &cli.command {
+        Some(Command::Remote(command)) => remote::cli::refused_passphrase_flag(command).is_some(),
+        _ => false,
+    };
+    let has_passphrase = cli.passphrase.is_some() || remote_passphrase;
+    let has_new_passphrase = cli.new_passphrase.is_some();
+    match (has_passphrase, has_new_passphrase) {
         (true, true) => Some(prompt::REFUSED_BOTH_PASSPHRASE_FLAGS),
         (true, false) => Some(prompt::REFUSED_PASSPHRASE_FLAG),
         (false, true) => Some(prompt::REFUSED_NEW_PASSPHRASE_FLAG),
@@ -2231,5 +2234,58 @@ mod main_tests {
             assert!(message.contains("ZEROTRUST_PASSPHRASE"), "{message}");
             assert!(!message.contains(secret), "{message}");
         }
+
+        // Top-level retired flags before a subcommand are rejected by clap
+        // (args_conflicts_with_subcommands) without echoing the secret, and
+        // refused_passphrase_flag still checks top-level fields even when
+        // Command::Remote is present.
+        for args in [
+            vec![
+                "zdrive",
+                "--passphrase",
+                secret,
+                "remote",
+                "status",
+                "--remote",
+                "gd",
+                "--encrypted-dir",
+                "/tmp/s",
+            ],
+            vec![
+                "zdrive",
+                "--new-passphrase",
+                secret,
+                "remote",
+                "status",
+                "--remote",
+                "gd",
+                "--encrypted-dir",
+                "/tmp/s",
+            ],
+        ] {
+            let error = Cli::try_parse_from(args).err().unwrap().to_string();
+            assert!(!error.contains(secret), "{error}");
+        }
+
+        let mut remote_cli = Cli::try_parse_from([
+            "zdrive",
+            "remote",
+            "status",
+            "--remote",
+            "gd",
+            "--encrypted-dir",
+            "/tmp/s",
+        ])
+        .unwrap();
+        remote_cli.passphrase = Some(secret.to_string());
+        assert_eq!(
+            refused_passphrase_flag(&remote_cli),
+            Some(prompt::REFUSED_PASSPHRASE_FLAG)
+        );
+        remote_cli.new_passphrase = Some(secret.to_string());
+        assert_eq!(
+            refused_passphrase_flag(&remote_cli),
+            Some(prompt::REFUSED_BOTH_PASSPHRASE_FLAGS)
+        );
     }
 }
