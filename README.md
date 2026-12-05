@@ -651,8 +651,10 @@ lost the `.zdrive-root-id` file that binds it to its index (a folder replaced by
 system, or restored without it). The missing items stay on Drive, the hold is persisted in the plain
 state, and the warning (as well as `zdrive doctor` and `zdrive service status`) names the command
 that applies the deletions after you checked them: `zdrive sync --remote NAME --dir DIR
---allow-deletions N`. In `zdrive doctor --json`, held counts appear as the additive
-`held_deletions` field on plain/mirror remote entries (and on plain service entries). A service
+--allow-deletions N`. The pull side enforces the same count and ratio thresholds before moving
+remote-removed files to the local trash (leaving mirror excluded-store and ignored-item removals
+unguarded). In `zdrive doctor --json`, held counts appear as the additive `held_deletions` and
+`held_local_removals` fields on plain/mirror remote entries (and on plain service entries). A service
 never applies held deletions by itself. A Drive folder is moved to the bin in
 one step only while everything in it is synced; otherwise its synced contents go one by one and
 the folder stays, so Google Docs or files zdrive never saw are not binned along with it. A file
@@ -667,7 +669,7 @@ complete local copy, nothing is streamed on demand, and changes on either side r
 **The files are not encrypted** - they are your existing Drive files, which Google can read. On
 Ubuntu:
 
-    sudo apt install ./zerotrust-drive_0.23.0_amd64.deb      # or _arm64.deb
+    sudo apt install ./zerotrust-drive_0.25.0_amd64.deb      # or _arm64.deb
     zdrive setup --mirror --account you@gmail.com
 
 Setup explains the plan and asks before it changes anything. It signs in with full Drive access:
@@ -700,7 +702,7 @@ and deletion guard, with these differences:
   only. Files others shared with you that you did not add to My Drive are left out, and so are
   shared drives and zdrive's own encrypted and plain folders.
 - The first listing asks for the contents of up to 50 folders at once, and up to four files
-  download at the same time. Uploads go one at a time, about one to two seconds per small file.
+  download or upload at the same time.
 
 `zdrive remote remove mirror` stops the mirror on this computer and keeps both the local files and
 My Drive as they are.
@@ -877,14 +879,14 @@ Ubuntu 22.04 and newer, and other distributions with glibc 2.34 or newer. On Deb
 download the `.deb` from the [releases page](https://github.com/loxal/zerotrust-drive/releases)
 and install it with apt, which also pulls in `fuse3`:
 
-    sudo apt install ./zerotrust-drive_0.23.0_amd64.deb    # or zerotrust-drive_0.23.0_arm64.deb
+    sudo apt install ./zerotrust-drive_0.25.0_amd64.deb    # or zerotrust-drive_0.25.0_arm64.deb
     zdrive --version
 
 On other distributions, install `fuse3` with the package manager (it provides `fusermount3`,
 which mounts the drive for a regular user) and unpack the tarball instead:
 
-    tar -xzf zdrive-0.23.0-linux-x86_64.tar.gz             # or zdrive-0.23.0-linux-aarch64.tar.gz
-    sudo install -m 0755 zdrive-0.23.0-linux-x86_64/zdrive /usr/local/bin/zdrive
+    tar -xzf zdrive-0.25.0-linux-x86_64.tar.gz             # or zdrive-0.25.0-linux-aarch64.tar.gz
+    sudo install -m 0755 zdrive-0.25.0-linux-x86_64/zdrive /usr/local/bin/zdrive
 
 Each release also lists `SHA256SUMS`; check the downloads with
 `sha256sum --check --ignore-missing SHA256SUMS`. Building from source (see
