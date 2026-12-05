@@ -169,7 +169,7 @@ fn open(
             ),
         ));
     }
-    let local_dir = local_folder(dir, paths)?;
+    let local_dir = sync_folder(paths, name, dir)?;
     let client = oauth::client_for(&config.issuer())
         .map_err(|error| Failure::refused(Class::Remote, error.to_string()))?;
     let drive =
@@ -179,6 +179,31 @@ fn open(
         })?;
     let options = options(paths, name, &config, local_dir);
     Ok((drive, options, config))
+}
+
+/// Validates `dir` for syncing plain remote `name` and refuses folders that
+/// overlap another auto-start instance (excluding a plain instance for
+/// `name` itself).
+fn sync_folder(paths: &Paths, name: &RemoteName, dir: &Path) -> Result<PathBuf, Failure> {
+    let local_dir = local_folder(dir, paths)?;
+    if let Some((mine, theirs, instance)) =
+        service::definition::overlapping_instance(paths, None, &[local_dir.as_path()], |def| {
+            matches!(
+                &def.instance,
+                service::definition::Instance::Plain { remote, .. } if remote == name.as_str()
+            )
+        })
+    {
+        return Err(Failure::refused(
+            Class::Remote,
+            format!(
+                "{} overlaps {} of the auto-start instance {instance}; choose another folder",
+                mine.display(),
+                theirs.display()
+            ),
+        ));
+    }
+    Ok(local_dir)
 }
 
 /// Setup's first cycle after sign-in: its summary, and the items that are
@@ -567,6 +592,118 @@ mod tests {
                 .contains("is not a folder")
         );
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn sync_folder_refuses_other_instances_and_allows_its_own() {
+        use crate::fskit::BackendArg;
+        use crate::remote::TestDir;
+        use crate::remote::config::{ClientKind, Issuer};
+        use crate::service::definition::{Custody, Definition, Instance};
+
+        let root = TestDir::new("plain-cli-overlap");
+        let base = std::fs::canonicalize(root.path()).unwrap();
+        let paths = Paths {
+            config: base.join("config/zerotrust-drive"),
+            state: base.join("state/zerotrust-drive"),
+            data: base.join("data/zerotrust-drive"),
+        };
+        let store_dir = base.join("store");
+        let mount_dir = base.join("mount");
+        let plain_dir = base.join("plain");
+        let plain_sub = plain_dir.join("sub");
+        for dir in [&store_dir, &mount_dir, &plain_dir, &plain_sub] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        let encrypted = Definition {
+            name: "enc".to_string(),
+            instance: Instance::Encrypted {
+                remote: Some("enc".to_string()),
+                encrypted_dir: store_dir.clone(),
+                mount_dir: mount_dir.clone(),
+                custody: Custody::File(base.join("passphrase")),
+                fuse_backend: BackendArg::Auto,
+            },
+            final_push_wait_secs: 60,
+        };
+        encrypted.save(&paths).unwrap();
+
+        let p = RemoteName::parse("p").unwrap();
+        let q = RemoteName::parse("q").unwrap();
+        for remote in [&p, &q] {
+            RemoteConfig::plain(
+                remote,
+                "you@example.com",
+                "folder-id",
+                "My Drive/ZeroTrust Drive (plain)",
+                &Issuer::bundled(ClientKind::BundledDesktop),
+            )
+            .save(&paths)
+            .unwrap();
+        }
+
+        for dir in [&mount_dir, &store_dir] {
+            let failure = sync_folder(&paths, &p, dir).unwrap_err();
+            assert_eq!(failure.class, Some(Class::Remote));
+            assert!(
+                failure.message.contains("overlaps")
+                    && failure.message.contains("of the auto-start instance enc"),
+                "{}",
+                failure.message
+            );
+        }
+        let open_failure = open(&paths, &p, &mount_dir).err().unwrap();
+        assert_eq!(open_failure.class, Some(Class::Remote));
+        assert!(
+            open_failure.message.contains("overlaps")
+                && open_failure
+                    .message
+                    .contains("of the auto-start instance enc"),
+            "{}",
+            open_failure.message
+        );
+
+        let plain_def = Definition {
+            name: "my-plain".to_string(),
+            instance: Instance::Plain {
+                remote: "p".to_string(),
+                local_dir: plain_dir.clone(),
+            },
+            final_push_wait_secs: 60,
+        };
+        plain_def.save(&paths).unwrap();
+
+        // Own-instance skip: syncing remote p into its own plain folder is accepted.
+        assert_eq!(sync_folder(&paths, &p, &plain_dir).unwrap(), plain_dir);
+        let open_after_overlap = open(&paths, &p, &plain_dir).err().unwrap();
+        assert!(
+            !open_after_overlap.message.contains("overlaps"),
+            "open should pass the overlap check for its own plain remote: {}",
+            open_after_overlap.message
+        );
+
+        // Another remote syncing into a subfolder of p's plain instance is refused.
+        let failure = sync_folder(&paths, &q, &plain_sub).unwrap_err();
+        assert_eq!(failure.class, Some(Class::Remote));
+        assert!(
+            failure.message.contains("overlaps")
+                && failure
+                    .message
+                    .contains("of the auto-start instance my-plain"),
+            "{}",
+            failure.message
+        );
+        let open_q_failure = open(&paths, &q, &plain_sub).err().unwrap();
+        assert_eq!(open_q_failure.class, Some(Class::Remote));
+        assert!(
+            open_q_failure.message.contains("overlaps")
+                && open_q_failure
+                    .message
+                    .contains("of the auto-start instance my-plain"),
+            "{}",
+            open_q_failure.message
+        );
     }
 
     #[test]

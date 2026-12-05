@@ -711,37 +711,17 @@ fn empty_dir(dir: &Path) -> Result<bool, String> {
 /// Refuses a folder, mount point or store that overlaps one of another
 /// auto-start instance: two drives would sync one place.
 fn check_other_instances(paths: &Paths, plan: &Plan) -> Result<(), String> {
-    use crate::service::definition::{Definition, Instance, names};
     let mine: Vec<&Path> = std::iter::once(plan.dir.as_path())
         .chain(plan.store.as_deref())
         .collect();
-    for name in names(paths) {
-        if name == plan.name.as_str() {
-            continue;
-        }
-        let Ok(definition) = Definition::load(paths, &name) else {
-            continue;
-        };
-        let theirs: Vec<&Path> = match &definition.instance {
-            Instance::Encrypted {
-                encrypted_dir,
-                mount_dir,
-                ..
-            } => vec![encrypted_dir.as_path(), mount_dir.as_path()],
-            Instance::Plain { local_dir, .. } => vec![local_dir.as_path()],
-        };
-        for path in &mine {
-            if let Some(other) = theirs
-                .iter()
-                .find(|other| path.starts_with(other) || other.starts_with(path))
-            {
-                return Err(format!(
-                    "{} overlaps {} of the auto-start instance {name}; choose another --dir",
-                    path.display(),
-                    other.display()
-                ));
-            }
-        }
+    if let Some((path, other, name)) =
+        service::definition::overlapping_instance(paths, Some(plan.name.as_str()), &mine, |_| false)
+    {
+        return Err(format!(
+            "{} overlaps {} of the auto-start instance {name}; choose another --dir",
+            path.display(),
+            other.display()
+        ));
     }
     Ok(())
 }

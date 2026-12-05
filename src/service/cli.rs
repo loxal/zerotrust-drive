@@ -10,7 +10,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use super::custody;
 use super::definition::{
     Custody, DEFAULT_FINAL_PUSH_WAIT_SECS, Definition, Instance, managed_passphrase_path,
-    validate_name,
+    overlapping_instance, validate_name,
 };
 use super::{Host, Platform, Runner, SystemRunner, current_binary, systemd};
 use crate::fskit::BackendArg;
@@ -343,7 +343,25 @@ pub(crate) fn prepare_install(
     validate_name(&args.name)?;
     let mut lines = Vec::new();
     let def = if args.defines_instance() {
-        definition_from_flags(host, args, &inputs.probe_dir, runner, &mut lines)?
+        let def = definition_from_flags(host, args, &inputs.probe_dir, runner, &mut lines)?;
+        let mine: Vec<&Path> = match &def.instance {
+            Instance::Encrypted {
+                encrypted_dir,
+                mount_dir,
+                ..
+            } => vec![encrypted_dir.as_path(), mount_dir.as_path()],
+            Instance::Plain { local_dir, .. } => vec![local_dir.as_path()],
+        };
+        if let Some((mine, theirs, name)) =
+            overlapping_instance(&host.paths, Some(&args.name), &mine, |_| false)
+        {
+            return Err(format!(
+                "{} overlaps {} of the auto-start instance {name}; choose another folder",
+                mine.display(),
+                theirs.display()
+            ));
+        }
+        def
     } else {
         let mut def = Definition::load(&host.paths, &args.name)?;
         match &mut def.instance {
@@ -922,6 +940,93 @@ mod tests {
             },
             "--fuse-backend kext applies only to macOS",
         );
+    }
+
+    #[test]
+    fn service_install_refuses_folders_overlapping_another_instance() {
+        let dir = TestDir::new("service-cli-overlap");
+        let host = host(&dir, Platform::MacOs);
+        let runner = FakeRunner::succeeding();
+        let store = dir.path().join("store");
+        let mount = dir.path().join("mount");
+
+        prepare_install(
+            &host,
+            &encrypted_args(&dir),
+            inputs(&dir, Some("s3cret"), None),
+            &runner,
+        )
+        .unwrap();
+
+        let plain_at = |name: &str, folder: PathBuf| InstallArgs {
+            name: name.to_string(),
+            mode: Some(ModeArg::Plain),
+            remote: Some(name.to_string()),
+            local_dir: Some(folder),
+            ..InstallArgs::default()
+        };
+        for overlapping in [mount.clone(), mount.join("sub"), store.clone()] {
+            let error = prepare_install(
+                &host,
+                &plain_at("p", overlapping.clone()),
+                inputs(&dir, None, None),
+                &runner,
+            )
+            .unwrap_err();
+            assert!(
+                error.contains("overlaps") && error.contains("of the auto-start instance enc"),
+                "{overlapping:?}: {error}"
+            );
+            assert!(
+                !super::super::definition::definition_path(&host.paths, "p").exists(),
+                "a refused install saves no definition"
+            );
+        }
+
+        let disjoint = dir.path().join("plain");
+        prepare_install(
+            &host,
+            &plain_at("p", disjoint.clone()),
+            inputs(&dir, None, None),
+            &runner,
+        )
+        .unwrap();
+
+        let nested_encrypted = InstallArgs {
+            name: "enc2".to_string(),
+            remote: Some("enc2".to_string()),
+            encrypted_dir: Some(dir.path().join("store2")),
+            mount_dir: Some(disjoint.join("inner")),
+            ..InstallArgs::default()
+        };
+        let error = prepare_install(
+            &host,
+            &nested_encrypted,
+            inputs(&dir, Some("s3cret"), None),
+            &runner,
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("overlaps") && error.contains("of the auto-start instance p"),
+            "{error}"
+        );
+        assert!(!super::super::definition::definition_path(&host.paths, "enc2").exists());
+
+        // Re-installing the same name with the same folders is accepted.
+        prepare_install(
+            &host,
+            &encrypted_args(&dir),
+            inputs(&dir, Some("s3cret"), None),
+            &runner,
+        )
+        .unwrap();
+        prepare_install(
+            &host,
+            &plain_at("p", disjoint),
+            inputs(&dir, None, None),
+            &runner,
+        )
+        .unwrap();
     }
 
     #[test]

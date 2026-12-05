@@ -569,7 +569,8 @@ Each cycle first applies Drive's change feed, then uploads what changed locally:
 
 The index lives in `~/.local/state/zerotrust-drive/plain/<name>.json` and binds the remote to one
 local folder: a remote has one plain replica per computer. The folder may not contain, or lie
-inside, zdrive's own configuration, state or data folders.
+inside, zdrive's own configuration, state or data folders, or overlap another auto-start instance's
+folder, mount point or store.
 
 Limits:
 
@@ -661,7 +662,8 @@ afterwards:
 An instance is defined once in `~/.config/zerotrust-drive/services/<name>.json` (mode `0600`).
 The service manager only runs `zdrive service run <name>`, which reads that definition, recovers a
 stale FUSE mount left by a crash, and then mounts the drive (or, in plain mode, keeps the folder
-in sync).
+in sync). Installing an instance whose folder, mount point or store overlaps another auto-start
+instance is refused.
 
 - **macOS:** a LaunchAgent `~/Library/LaunchAgents/net.loxal.zerotrust-drive.<name>.plist` starts
   the drive at login and restarts it after a failure. Its log is

@@ -130,6 +130,90 @@ pub(crate) fn names(paths: &Paths) -> Vec<String> {
     names
 }
 
+/// Canonicalizes `path` when it exists, or its deepest existing ancestor
+/// joined with the remaining components, so symlinked prefixes such as
+/// `/tmp` -> `/private/tmp` compare consistently even before a folder exists.
+fn resolve_existing_prefix(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    let mut suffix = Vec::new();
+    let mut cursor = path;
+    while let (Some(parent), Some(name)) = (cursor.parent(), cursor.file_name()) {
+        suffix.push(name);
+        if let Ok(mut canonical) = std::fs::canonicalize(parent) {
+            for part in suffix.into_iter().rev() {
+                canonical.push(part);
+            }
+            return canonical;
+        }
+        cursor = parent;
+    }
+    path.to_path_buf()
+}
+
+/// Resolves a mount point's parent prefix without entering the mount point
+/// itself, so a dead mount is never touched.
+fn resolve_mount_prefix(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => resolve_existing_prefix(parent).join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// Returns `(mine, theirs, name)` if any path in `mine` overlaps a folder,
+/// mount point or store of another auto-start instance.
+///
+/// Skips `own_name`, definitions that fail to load, and definitions where
+/// `skip` returns `true`.
+pub(crate) fn overlapping_instance(
+    paths: &Paths,
+    own_name: Option<&str>,
+    mine: &[&Path],
+    skip: impl Fn(&Definition) -> bool,
+) -> Option<(PathBuf, PathBuf, String)> {
+    let resolved_mine: Vec<PathBuf> = mine
+        .iter()
+        .map(|path| resolve_existing_prefix(path))
+        .collect();
+    for name in names(paths) {
+        if own_name == Some(name.as_str()) {
+            continue;
+        }
+        let Ok(definition) = Definition::load(paths, &name) else {
+            continue;
+        };
+        if skip(&definition) {
+            continue;
+        }
+        let theirs: Vec<(PathBuf, &Path)> = match &definition.instance {
+            Instance::Encrypted {
+                encrypted_dir,
+                mount_dir,
+                ..
+            } => vec![
+                (
+                    resolve_existing_prefix(encrypted_dir),
+                    encrypted_dir.as_path(),
+                ),
+                (resolve_mount_prefix(mount_dir), mount_dir.as_path()),
+            ],
+            Instance::Plain { local_dir, .. } => {
+                vec![(resolve_existing_prefix(local_dir), local_dir.as_path())]
+            }
+        };
+        for path in &resolved_mine {
+            if let Some((_, other)) = theirs
+                .iter()
+                .find(|(resolved, _)| path.starts_with(resolved) || resolved.starts_with(path))
+            {
+                return Some((path.clone(), other.to_path_buf(), name));
+            }
+        }
+    }
+    None
+}
+
 /// `[a-z0-9][a-z0-9_-]{0,62}`: the name becomes part of file names, a
 /// launchd label and a systemd instance, so nothing that could traverse or
 /// need escaping is accepted.
