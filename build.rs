@@ -1,4 +1,4 @@
-// Copyright 2026 Alex O <info@lifub.com>
+// SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
 
 #[cfg(target_os = "macos")]
 fn main() {
@@ -7,6 +7,8 @@ fn main() {
     println!("cargo:rerun-if-changed=src/macos_exception_guard.h");
     println!("cargo:rerun-if-changed=src/macos_exception_guard.m");
     println!("cargo:rerun-if-changed=src/macos_swift_bridge.h");
+    println!("cargo:rerun-if-changed=src/macos_fsevents.h");
+    println!("cargo:rerun-if-changed=src/macos_fsevents.c");
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
@@ -45,7 +47,15 @@ fn main() {
         .flag("-fobjc-arc")
         .flag(format!("-mmacosx-version-min={deployment_target}"))
         .compile("zerotrust_drive_macos_exception_guard");
+
+    cc::Build::new()
+        .file("src/macos_fsevents.c")
+        .flag(format!("-mmacosx-version-min={deployment_target}"))
+        .compile("zerotrust_drive_macos_fsevents");
+
     println!("cargo:rustc-link-lib=framework=Foundation");
+    println!("cargo:rustc-link-lib=framework=CoreServices");
+    println!("cargo:rustc-link-lib=framework=CoreFoundation");
 }
 
 #[cfg(target_os = "macos")]

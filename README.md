@@ -539,14 +539,18 @@ every file**, and the files are readable in the Drive web interface. It needs no
 
     zdrive setup --plain --account you@gmail.com       # folder ~/zdrive, Drive "ZeroTrust Drive (plain)"
     zdrive sync --remote plain --dir ~/zdrive          # one sync now
-    zdrive sync --remote plain --dir ~/zdrive --watch  # keep syncing, every 15 s (--interval SECS)
+    zdrive sync --remote plain --dir ~/zdrive --watch  # keep syncing (local watcher + 15 s Drive poll)
 
 Setup signs in, creates or joins the marked Drive folder, runs the first sync and installs
 [auto-start](#auto-start), which runs `zdrive sync --watch`. Joining brings that folder's files to
 this computer, so a plain folder found in My Drive is described first and joined only after a
 yes on the terminal or with `--yes`; without either, nothing is saved. A folder named with
-`--folder-id` or `--folder-path` is joined without asking. The first SIGINT or SIGTERM finishes
-the current cycle and runs a final one; a second stops at once.
+`--folder-id` or `--folder-path` is joined without asking. With `--watch`, zdrive watches the local
+folder with `inotify` on Linux and CoreServices `FSEvents` on macOS, waking promptly after a short
+debounce on local changes and skipping full local tree walks on quiet Drive-poll cycles, with a
+periodic full local scan every five minutes as a backstop; if the watcher cannot initialize,
+overflows, or hits the OS watch limit, it degrades cleanly to periodic full scans. The first SIGINT
+or SIGTERM finishes the current cycle and runs a final one; a second stops at once.
 
 Each cycle first applies Drive's change feed, then uploads what changed locally:
 

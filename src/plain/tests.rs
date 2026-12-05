@@ -1738,3 +1738,272 @@ fn parallel_uploads_stop_promptly_and_keep_completed_work() {
     assert_eq!(report.uploaded as usize + completed, 12, "{report:?}");
     assert_converged(&env.fake, &env.drive, &replica);
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn watch_wakes_promptly_on_local_create_modify_and_delete() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let env = Env::new();
+    let replica = env.replica("watch-fs-events");
+    let stage = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let started = Instant::now();
+
+    // Long poll interval (30 s): every local mutation must wake via OS events
+    // rather than waiting for the timer.
+    watch(
+        &env.drive,
+        &replica.options,
+        Duration::from_secs(30),
+        &|| stop.load(Ordering::SeqCst),
+        &mut |result| {
+            let report = result.as_ref().expect("watch cycle");
+            match stage.load(Ordering::SeqCst) {
+                0 => {
+                    // Initial full scan finished; create a nested file.
+                    replica.write("sub/live.txt", b"v1");
+                    stage.store(1, Ordering::SeqCst);
+                }
+                1 if report.uploaded >= 1 => {
+                    // Created file uploaded; modify it.
+                    replica.write("sub/live.txt", b"v2-modified");
+                    stage.store(2, Ordering::SeqCst);
+                }
+                2 if report.uploaded >= 1 => {
+                    // Modified file uploaded; delete it.
+                    std::fs::remove_file(replica.path("sub/live.txt")).unwrap();
+                    stage.store(3, Ordering::SeqCst);
+                }
+                3 if report.remote_trashed >= 1 => {
+                    // Deletion pushed to Drive; stop the watch loop.
+                    stage.store(4, Ordering::SeqCst);
+                    stop.store(true, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+        },
+    )
+    .expect("watch");
+
+    assert_eq!(stage.load(Ordering::SeqCst), 4);
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "create + modify + delete should wake promptly via OS watcher, took {:?}",
+        started.elapsed()
+    );
+    assert_converged(&env.fake, &env.drive, &replica);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn watch_skips_local_scan_on_quiet_cycles_and_runs_periodic_backstop() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let env = Env::new();
+    let replica = env.replica("watch-backstop");
+    replica.write("steady.txt", b"steady");
+
+    let watcher =
+        super::watch::LocalWatcher::start(&replica.options.local_dir, &[]).expect("start watcher");
+    std::thread::sleep(Duration::from_millis(120));
+    let _ = watcher.take_pending();
+
+    let stop = AtomicBool::new(false);
+    let mut scans: Vec<bool> = Vec::new();
+    let mut saw_quiet_skip = false;
+    let mut saw_backstop_after_skip = false;
+
+    super::engine::watch_loop(
+        &env.drive,
+        &replica.options,
+        Duration::from_millis(40),
+        Duration::from_secs(5),
+        Duration::from_millis(260),
+        Duration::from_millis(20),
+        Some(watcher),
+        &|| stop.load(Ordering::SeqCst),
+        &mut |result| {
+            let report = result.as_ref().expect("cycle");
+            scans.push(report.local_scanned);
+            if !report.local_scanned {
+                saw_quiet_skip = true;
+            } else if saw_quiet_skip {
+                saw_backstop_after_skip = true;
+                stop.store(true, Ordering::SeqCst);
+            }
+            if scans.len() >= 25 {
+                stop.store(true, Ordering::SeqCst);
+            }
+        },
+    )
+    .expect("watch_loop");
+
+    assert!(
+        scans.first().copied().unwrap_or(false),
+        "initial cycle must full-scan: {scans:?}"
+    );
+    assert!(
+        saw_quiet_skip,
+        "quiet cycles between events should skip local scan: {scans:?}"
+    );
+    assert!(
+        saw_backstop_after_skip,
+        "periodic backstop must run a full scan after quiet cycles: {scans:?}"
+    );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn watch_overflow_degraded_and_unavailable_watcher_fall_back_to_full_scan() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    // 1. Overflow (RescanRequired) wakes promptly even with a 30 s interval and
+    //    runs a full scan.
+    let env = Env::new();
+    let replica = env.replica("watch-overflow");
+    let watcher =
+        super::watch::LocalWatcher::start(&replica.options.local_dir, &[]).expect("start watcher");
+    let control = watcher.control();
+    let stop = AtomicBool::new(false);
+    let cycles = AtomicUsize::new(0);
+    let mut overflow_scanned = false;
+    let started = Instant::now();
+
+    super::engine::watch_loop(
+        &env.drive,
+        &replica.options,
+        Duration::from_secs(30),
+        Duration::from_secs(5),
+        Duration::from_secs(300),
+        Duration::from_millis(20),
+        Some(watcher),
+        &|| stop.load(Ordering::SeqCst),
+        &mut |result| {
+            let report = result.as_ref().expect("cycle");
+            let n = cycles.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                control.inject_rescan();
+            } else if n == 1 {
+                overflow_scanned = report.local_scanned;
+                stop.store(true, Ordering::SeqCst);
+            }
+        },
+    )
+    .expect("watch_loop overflow");
+    assert!(overflow_scanned, "overflow wakeup must run a full scan");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "overflow wakeup took {:?}",
+        started.elapsed()
+    );
+
+    // 2. Degraded watcher (e.g. ENOSPC watch limit) runs full scans on every
+    //    subsequent cycle without waiting for the backstop interval.
+    let replica2 = env.replica("watch-degraded");
+    let watcher2 =
+        super::watch::LocalWatcher::start(&replica2.options.local_dir, &[]).expect("start watcher");
+    let control2 = watcher2.control();
+    let stop2 = AtomicBool::new(false);
+    let mut degraded_scans = Vec::new();
+
+    super::engine::watch_loop(
+        &env.drive,
+        &replica2.options,
+        Duration::from_millis(30),
+        Duration::from_secs(5),
+        Duration::from_secs(300),
+        Duration::from_millis(10),
+        Some(watcher2),
+        &|| stop2.load(Ordering::SeqCst),
+        &mut |result| {
+            let report = result.as_ref().expect("cycle");
+            degraded_scans.push(report.local_scanned);
+            if degraded_scans.len() == 1 {
+                control2.inject_degraded();
+            } else if degraded_scans.len() >= 4 {
+                stop2.store(true, Ordering::SeqCst);
+            }
+        },
+    )
+    .expect("watch_loop degraded");
+    assert!(
+        degraded_scans.len() >= 4 && degraded_scans.iter().all(|&scanned| scanned),
+        "degraded watcher must fall back to full scans on every cycle: {degraded_scans:?}"
+    );
+
+    // 3. Unavailable watcher (`None`, simulating init failure) syncs cleanly via
+    //    periodic full scans rather than refusing to sync.
+    let replica3 = env.replica("watch-none");
+    let stop3 = AtomicBool::new(false);
+    let mut none_scans = Vec::new();
+    let mut uploaded = false;
+
+    super::engine::watch_loop(
+        &env.drive,
+        &replica3.options,
+        Duration::from_millis(20),
+        Duration::from_secs(5),
+        Duration::from_secs(300),
+        Duration::from_millis(10),
+        None,
+        &|| stop3.load(Ordering::SeqCst),
+        &mut |result| {
+            let report = result.as_ref().expect("cycle");
+            none_scans.push(report.local_scanned);
+            if none_scans.len() == 1 {
+                replica3.write("fallback.txt", b"works without watcher");
+            } else if report.uploaded >= 1 {
+                uploaded = true;
+                stop3.store(true, Ordering::SeqCst);
+            } else if none_scans.len() >= 10 {
+                stop3.store(true, Ordering::SeqCst);
+            }
+        },
+    )
+    .expect("watch_loop fallback");
+    assert!(uploaded, "fallback periodic scan must upload new files");
+    assert!(none_scans.iter().all(|&scanned| scanned), "{none_scans:?}");
+    assert_converged(&env.fake, &env.drive, &replica3);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn watch_settles_unstable_local_file_without_waiting_full_interval() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let env = Env::new();
+    let mut replica = env.replica("watch-stable-age");
+    replica.options.stable_age = Duration::from_millis(300);
+
+    let stop = AtomicBool::new(false);
+    let mut wrote = false;
+    let mut uploaded = false;
+    let started = Instant::now();
+
+    watch(
+        &env.drive,
+        &replica.options,
+        Duration::from_secs(30),
+        &|| stop.load(Ordering::SeqCst),
+        &mut |result| {
+            let report = result.as_ref().expect("cycle");
+            if !wrote {
+                wrote = true;
+                replica.write("fresh.txt", b"just written");
+            } else if report.uploaded >= 1 {
+                uploaded = true;
+                stop.store(true, Ordering::SeqCst);
+            }
+        },
+    )
+    .expect("watch");
+
+    assert!(uploaded, "unstable file should settle and upload");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "unstable file should not wait the 30 s interval, took {:?}",
+        started.elapsed()
+    );
+    assert_converged(&env.fake, &env.drive, &replica);
+}

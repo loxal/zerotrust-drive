@@ -8,8 +8,6 @@
   unverified-app warning and at most 100 accounts can grant it. The operator confirmed that the
   full `drive` scope is listed on the project's Data Access page and the app is In production;
   brand and restricted-scope verification remain pending.
-* Plain and mirror cycles rescan the whole local folder every 15 s; use inotify (and FSEvents on
-  macOS) to find local changes, with a periodic full scan as the backstop.
 * The plain index is one JSON file rewritten whole (now only when it changed): for a mirror of
   100k items about 25 MB per save. Move to an append-only or keyed store if large mirrors appear.
 * Mirror: Google Docs, Sheets and shortcuts stay on Drive only. Offer link files (as Drive for

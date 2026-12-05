@@ -59,6 +59,7 @@ mod push;
 mod state;
 #[cfg(test)]
 mod tests;
+mod watch;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -140,6 +141,9 @@ pub(crate) struct Progress {
 pub(crate) struct CycleReport {
     /// Files and folders in the local folder after the cycle.
     pub scanned: u64,
+    /// Whether this cycle walked the local folder (false on quiet watcher
+    /// cycles that observed no local or remote changes).
+    pub local_scanned: bool,
     pub uploaded: u64,
     pub upload_bytes: u64,
     pub downloaded: u64,

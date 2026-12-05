@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use super::local::{self, Scan, Stat, Trash};
 use super::prefetch::Prefetch;
 use super::state::{self, Entry, State};
+use super::watch::{self, LocalWatcher, WatchEvent};
 use super::{CycleReport, PlainOptions, Progress, check_marker};
 use crate::refusal::{Class, Failure};
 use crate::remote::RemoteError;
@@ -30,6 +31,17 @@ const STOP_GRACE: Duration = Duration::from_secs(20);
 const PARKED_RETENTION: i64 = 7 * 24 * 3600;
 /// Pause between progress reports of a long cycle.
 const PROGRESS_EVERY: Duration = Duration::from_secs(10);
+/// Periodic full local scan backstop while event-driven watching is active.
+const FULL_SCAN_BACKSTOP: Duration = Duration::from_secs(300);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocalScan {
+    /// Walk the full local folder before applying remote changes and pushing.
+    Full,
+    /// Skip walking the local folder when `.zdrive-root-id` still matches and
+    /// Drive reports no remote changes; fall back to a full scan otherwise.
+    SkipIfQuiet,
+}
 
 /// Why a cycle ended early. Work done before it is kept in the state; the
 /// changes position is not advanced, so the next cycle repeats the rest.
@@ -440,14 +452,19 @@ struct Session<'a> {
     _lock: File,
 }
 
+fn excluded_dirs(options: &PlainOptions) -> Vec<PathBuf> {
+    let mut excluded = vec![options.trash_dir.clone()];
+    if let Some(parent) = options.state_file.parent() {
+        excluded.push(parent.to_path_buf());
+    }
+    excluded.retain(|path| path.starts_with(&options.local_dir));
+    excluded
+}
+
 impl<'a> Session<'a> {
     fn open(options: &'a PlainOptions) -> Result<Self, String> {
         let (state, lock) = state::open(options)?;
-        let mut excluded = vec![options.trash_dir.clone()];
-        if let Some(parent) = options.state_file.parent() {
-            excluded.push(parent.to_path_buf());
-        }
-        excluded.retain(|path| path.starts_with(&options.local_dir));
+        let excluded = excluded_dirs(options);
         Ok(Self {
             options,
             state,
@@ -460,6 +477,8 @@ impl<'a> Session<'a> {
         &mut self,
         drive: &GoogleDrive,
         stop: &dyn Fn() -> bool,
+        scan_mode: LocalScan,
+        before_scan: &mut dyn FnMut(),
     ) -> Result<CycleReport, Fatal> {
         let started = Instant::now();
         let options = self.options;
@@ -481,8 +500,6 @@ impl<'a> Session<'a> {
             }
         }
         let excluded = &self.excluded;
-        let scan_started = Instant::now();
-        let mut scan = local::scan(root, excluded).map_err(Fatal::Transient)?;
         let mut cycle = Cycle {
             drive,
             options,
@@ -506,38 +523,46 @@ impl<'a> Session<'a> {
             saved: Instant::now(),
             reported: Instant::now(),
         };
-        if !scan.debris.is_empty() {
-            let errors = local::recover_debris(root, &scan.debris, &mut cycle.trash);
-            cycle.report.errors.extend(errors);
-            scan = local::scan(root, excluded).map_err(Fatal::Transient)?;
-        }
-        cycle.report.scan = scan_started.elapsed();
-        if let Err(fatal) = cycle.bind_root(&scan) {
-            return Err(cycle.abort(fatal));
-        }
-        // Entries whose path now matches an ignore rule (synced by an older
-        // zdrive) simply stop syncing without being deleted on either side.
-        let ignored_paths: Vec<String> = cycle
-            .state
-            .entries()
-            .keys()
-            .filter(|rel| rel.split('/').any(local::ignored))
-            .cloned()
-            .collect();
-        for rel in ignored_paths {
-            cycle.state.remove(&rel);
-        }
-        cycle.adopt_scan(&scan);
-        let remote_started = Instant::now();
-        let (latest, token, bootstrap) = match cycle.fetch_delta() {
-            Ok(delta) => delta,
-            Err(fatal) => return Err(cycle.abort(fatal)),
+        let can_skip_local = scan_mode == LocalScan::SkipIfQuiet
+            && cycle.state.start_page_token.is_some()
+            && cycle.state.root_id.is_some()
+            && matches!(
+                local::read_root_id(root),
+                Ok(Some(ref id)) if cycle.state.root_id.as_deref() == Some(id.as_str())
+            );
+        let (mut scan, latest, token, bootstrap) = if can_skip_local {
+            let remote_started = Instant::now();
+            let (latest, token, bootstrap) = match cycle.fetch_delta() {
+                Ok(delta) => delta,
+                Err(fatal) => return Err(cycle.abort(fatal)),
+            };
+            cycle.report.remote = remote_started.elapsed();
+            if latest.items.is_empty() && !bootstrap {
+                cycle.state.start_page_token = Some(token);
+                cycle.state.retry = std::mem::take(&mut cycle.retry);
+                cycle.save()?;
+                let mut report = cycle.report;
+                report.scanned = cycle.state.len() as u64;
+                report.total = started.elapsed();
+                return Ok(report);
+            }
+            let scan = prepare_full_scan(&mut cycle, excluded, before_scan)?;
+            (scan, latest, token, bootstrap)
+        } else {
+            let scan = prepare_full_scan(&mut cycle, excluded, before_scan)?;
+            let remote_started = Instant::now();
+            let (latest, token, bootstrap) = match cycle.fetch_delta() {
+                Ok(delta) => delta,
+                Err(fatal) => return Err(cycle.abort(fatal)),
+            };
+            cycle.report.remote = remote_started.elapsed();
+            (scan, latest, token, bootstrap)
         };
-        cycle.report.remote = remote_started.elapsed();
         if let Err(fatal) = cycle.pull(latest.items, bootstrap) {
             return Err(cycle.abort(fatal));
         }
         if cycle.mutated {
+            before_scan();
             let rescan_started = Instant::now();
             scan = match local::scan(root, excluded) {
                 Ok(scan) => scan,
@@ -577,6 +602,49 @@ impl<'a> Session<'a> {
         report.total = started.elapsed();
         Ok(report)
     }
+}
+
+/// Runs a full local walk, clears any own leftovers, binds `.zdrive-root-id`,
+/// drops newly ignored index entries, and populates `cycle.present`/`unindexed`.
+fn prepare_full_scan(
+    cycle: &mut Cycle<'_>,
+    excluded: &[PathBuf],
+    before_scan: &mut dyn FnMut(),
+) -> Result<Scan, Fatal> {
+    before_scan();
+    let scan_started = Instant::now();
+    let mut scan = match local::scan(cycle.root, excluded) {
+        Ok(scan) => scan,
+        Err(error) => return Err(cycle.abort(Fatal::Transient(error))),
+    };
+    if !scan.debris.is_empty() {
+        let errors = local::recover_debris(cycle.root, &scan.debris, &mut cycle.trash);
+        cycle.report.errors.extend(errors);
+        before_scan();
+        scan = match local::scan(cycle.root, excluded) {
+            Ok(scan) => scan,
+            Err(error) => return Err(cycle.abort(Fatal::Transient(error))),
+        };
+    }
+    cycle.report.scan += scan_started.elapsed();
+    cycle.report.local_scanned = true;
+    if let Err(fatal) = cycle.bind_root(&scan) {
+        return Err(cycle.abort(fatal));
+    }
+    // Entries whose path now matches an ignore rule (synced by an older
+    // zdrive) simply stop syncing without being deleted on either side.
+    let ignored_paths: Vec<String> = cycle
+        .state
+        .entries()
+        .keys()
+        .filter(|rel| rel.split('/').any(local::ignored))
+        .cloned()
+        .collect();
+    for rel in ignored_paths {
+        cycle.state.remove(&rel);
+    }
+    cycle.adopt_scan(&scan);
+    Ok(scan)
 }
 
 /// Refuses a mirror whose folder is not this account's My Drive, or that
@@ -622,12 +690,15 @@ pub(crate) fn sync_once(
     options: &PlainOptions,
 ) -> Result<CycleReport, String> {
     let mut session = Session::open(options)?;
-    session.cycle(drive, &|| false).map_err(Fatal::message)
+    session
+        .cycle(drive, &|| false, LocalScan::Full, &mut || {})
+        .map_err(Fatal::message)
 }
 
-/// Loops: a cycle now, then every `interval`, until `stop()` returns true;
-/// then runs one final cycle and returns. `on_cycle` is called after each
-/// cycle (Ok or Err). Errors in a cycle are retried next interval with
+/// Loops: a cycle now, then wakes on local filesystem events or every
+/// `interval` (with a periodic full-scan backstop), until `stop()` returns
+/// true; then runs one final cycle and returns. `on_cycle` is called after
+/// each cycle (Ok or Err). Errors in a cycle are retried next interval with
 /// capped backoff (offline tolerant), never exit the loop.
 ///
 /// Only opening the instance (lock, state binding) and a refused Drive
@@ -653,9 +724,46 @@ pub(super) fn watch_with_grace(
     stop: &dyn Fn() -> bool,
     on_cycle: &mut dyn FnMut(&Result<CycleReport, String>),
 ) -> Result<(), Failure> {
+    let watcher = match LocalWatcher::start(&options.local_dir, &excluded_dirs(options)) {
+        Ok(watcher) => Some(watcher),
+        Err(error) => {
+            eprintln!(
+                "zerotrust-drive: warning: local filesystem watcher unavailable ({error}); falling back to periodic full scans"
+            );
+            None
+        }
+    };
+    watch_loop(
+        drive,
+        options,
+        interval,
+        grace,
+        FULL_SCAN_BACKSTOP.max(interval),
+        watch::DEFAULT_DEBOUNCE,
+        watcher,
+        stop,
+        on_cycle,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn watch_loop(
+    drive: &GoogleDrive,
+    options: &PlainOptions,
+    interval: Duration,
+    grace: Duration,
+    backstop: Duration,
+    debounce: Duration,
+    watcher: Option<LocalWatcher>,
+    stop: &dyn Fn() -> bool,
+    on_cycle: &mut dyn FnMut(&Result<CycleReport, String>),
+) -> Result<(), Failure> {
     let mut session = Session::open(options)?;
     let mut failures = 0u32;
     let mut synced = false;
+    let mut needs_full_scan = true;
+    let mut last_full_scan = Instant::now();
+    let mut degraded_logged = false;
     // A cycle that is still running when the stop request comes finishes
     // within STOP_GRACE; the final cycle gets what is left of it.
     let requested: std::cell::Cell<Option<Instant>> = std::cell::Cell::new(None);
@@ -671,7 +779,39 @@ pub(super) fn watch_with_grace(
         since.elapsed() >= grace
     };
     loop {
-        let result = session.cycle(drive, &overdue);
+        if let Some(local_watcher) = watcher.as_ref() {
+            if local_watcher.is_degraded() {
+                if !degraded_logged {
+                    degraded_logged = true;
+                    eprintln!(
+                        "zerotrust-drive: warning: local filesystem watcher degraded; falling back to periodic full scans"
+                    );
+                }
+                needs_full_scan = true;
+            } else if local_watcher.has_pending() {
+                needs_full_scan = true;
+            }
+        } else {
+            needs_full_scan = true;
+        }
+        if last_full_scan.elapsed() >= backstop
+            || !session.state.pending.is_empty()
+            || !session.state.sessions.is_empty()
+            || !session.state.retry.is_empty()
+            || session.state.held.is_some()
+        {
+            needs_full_scan = true;
+        }
+        let scan_mode = if needs_full_scan {
+            LocalScan::Full
+        } else {
+            LocalScan::SkipIfQuiet
+        };
+        let result = session.cycle(drive, &overdue, scan_mode, &mut || {
+            if let Some(local_watcher) = watcher.as_ref() {
+                let _ = local_watcher.take_pending();
+            }
+        });
         if !synced && let Err(Fatal::Refused(message)) = &result {
             let message = message.clone();
             on_cycle(&Err(message.clone()));
@@ -682,6 +822,21 @@ pub(super) fn watch_with_grace(
             on_cycle(&result.map_err(Fatal::message));
             return Ok(());
         }
+        let mut skipped_unstable = 0u64;
+        match &result {
+            Ok(report) => {
+                if report.local_scanned {
+                    last_full_scan = Instant::now();
+                }
+                skipped_unstable = report.skipped_unstable;
+                needs_full_scan = report.skipped_unstable > 0
+                    || report.held_deletions > 0
+                    || !report.errors.is_empty();
+            }
+            Err(_) => {
+                needs_full_scan = true;
+            }
+        }
         let result = result.map_err(Fatal::message);
         failures = if result.is_ok() {
             0
@@ -689,11 +844,38 @@ pub(super) fn watch_with_grace(
             failures.saturating_add(1)
         };
         on_cycle(&result);
-        if wait(stop, backoff(interval, failures)) {
-            break;
+        let mut wait_for = backoff(interval, failures);
+        if failures == 0 && skipped_unstable > 0 {
+            let settle = options
+                .stable_age
+                .saturating_add(Duration::from_millis(100));
+            wait_for = wait_for.min(settle);
+        }
+        let event = match watcher.as_ref() {
+            Some(local_watcher) if failures == 0 => local_watcher.wait(wait_for, debounce, stop),
+            _ => {
+                if wait(stop, wait_for) {
+                    WatchEvent::Stopped
+                } else {
+                    WatchEvent::Timeout
+                }
+            }
+        };
+        match event {
+            WatchEvent::Stopped => break,
+            WatchEvent::Changed | WatchEvent::RescanRequired => {
+                needs_full_scan = true;
+            }
+            WatchEvent::Timeout => {}
         }
     }
-    let result = session.cycle(drive, &overdue).map_err(Fatal::message);
+    let result = session
+        .cycle(drive, &overdue, LocalScan::Full, &mut || {
+            if let Some(local_watcher) = watcher.as_ref() {
+                let _ = local_watcher.take_pending();
+            }
+        })
+        .map_err(Fatal::message);
     on_cycle(&result);
     Ok(())
 }
