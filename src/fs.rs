@@ -2399,6 +2399,69 @@ impl ZeroTrustFs {
             .map(|c| c.inode)
     }
 
+    /// List directory `ino` from the FUSE readdir cookie `offset`, as
+    /// `(inode, next offset, kind, name)` tuples in reply order.
+    ///
+    /// '.' and '..' keep the cookies 1 and 2. A child's cookie is its inode
+    /// plus two rather than its position in `children`, because unlink,
+    /// rmdir and rename shift later positions between two FUSE_READDIR
+    /// calls: a positional cookie then resumes past live entries (so
+    /// `remove_dir_all` hits ENOTEMPTY) or lists a renamed entry twice.
+    /// Child inodes are at least 2, so child cookies never collide with the
+    /// fixed ones, and children are emitted in ascending inode order so the
+    /// cookie alone says where to resume. `children` itself is never
+    /// reordered.
+    pub(crate) fn readdir_entries(
+        state: &DiskIndex,
+        ino: u64,
+        offset: u64,
+    ) -> Result<Vec<(u64, u64, FileType, &str)>, fuser::Errno> {
+        let parent_ino = match state.inodes.get(&ino) {
+            Some(entry) if entry.kind == InodeKind::Directory => entry.parent,
+            _ => return Err(fuser::Errno::ENOTDIR),
+        };
+        let mut entries = Vec::new();
+        if offset == 0 {
+            entries.push((ino, 1, FileType::Directory, "."));
+        }
+        if offset <= 1 {
+            entries.push((parent_ino, 2, FileType::Directory, ".."));
+        }
+        let Some(children) = state.children.get(&ino) else {
+            return Ok(entries);
+        };
+        let child_cookie = |child: &DirChild| child.inode.checked_add(2);
+        let remaining: Vec<&DirChild> = if children.is_sorted_by_key(|child| child.inode) {
+            let start = children.partition_point(|child| {
+                child_cookie(child).is_some_and(|cookie| cookie <= offset)
+            });
+            children[start..].iter().collect()
+        } else {
+            let mut sorted: Vec<&DirChild> = children.iter().collect();
+            sorted.sort_unstable_by_key(|child| child.inode);
+            sorted
+                .into_iter()
+                .filter(|child| child_cookie(child).is_some_and(|cookie| cookie > offset))
+                .collect()
+        };
+        entries.reserve(remaining.len());
+        for child in remaining {
+            let Some(cookie) = child_cookie(child) else {
+                continue;
+            };
+            let kind = state
+                .inodes
+                .get(&child.inode)
+                .map(|entry| match entry.kind {
+                    InodeKind::File => FileType::RegularFile,
+                    InodeKind::Directory => FileType::Directory,
+                })
+                .unwrap_or(FileType::RegularFile);
+            entries.push((child.inode, cookie, kind, child.name.as_str()));
+        }
+        Ok(entries)
+    }
+
     fn would_create_directory_cycle(state: &DiskIndex, source: u64, new_parent: u64) -> bool {
         let mut current = new_parent;
         let mut visited = HashSet::new();
@@ -4361,42 +4424,16 @@ impl Filesystem for ZeroTrustFs {
     ) {
         let call = crate::telemetry::FuseCall::begin(crate::telemetry::FuseOp::Readdir);
         let state = self.inner.state.read().unwrap();
-        match state.inodes.get(&ino.0) {
-            Some(e) if e.kind == InodeKind::Directory => {}
-            _ => {
-                reply.error(call.fail(fuser::Errno::ENOTDIR));
+        let entries = match Self::readdir_entries(&state, ino.0, offset) {
+            Ok(entries) => entries,
+            Err(errno) => {
+                reply.error(call.fail(errno));
                 return;
             }
-        }
-        let parent_ino = state.inodes.get(&ino.0).map(|e| e.parent).unwrap_or(1);
-        let fixed_entries = [
-            (INodeNo(ino.0), FileType::Directory, "."),
-            (INodeNo(parent_ino), FileType::Directory, ".."),
-        ];
-        for (position, (entry_ino, kind, name)) in fixed_entries.iter().enumerate() {
-            let position = position as u64;
-            if position >= offset && reply.add(*entry_ino, position + 1, *kind, name) {
-                reply.ok();
-                return;
-            }
-        }
-        if let Some(children) = state.children.get(&ino.0) {
-            for (child_index, child) in children.iter().enumerate() {
-                let position = child_index as u64 + fixed_entries.len() as u64;
-                if position < offset {
-                    continue;
-                }
-                let kind = state
-                    .inodes
-                    .get(&child.inode)
-                    .map(|e| match e.kind {
-                        InodeKind::File => FileType::RegularFile,
-                        InodeKind::Directory => FileType::Directory,
-                    })
-                    .unwrap_or(FileType::RegularFile);
-                if reply.add(INodeNo(child.inode), position + 1, kind, &child.name) {
-                    break;
-                }
+        };
+        for (entry_ino, next_offset, kind, name) in entries {
+            if reply.add(INodeNo(entry_ino), next_offset, kind, name) {
+                break;
             }
         }
         reply.ok();
@@ -7030,6 +7067,177 @@ mod tests {
             ZeroTrustFs::find_child(&ztfs.inner.state.read().unwrap(), 1, "not-a-directory"),
             Some(file)
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// One FUSE_READDIR batch of at most `limit` entries from `offset`, as
+    /// `(inode, next offset, name)`.
+    fn readdir_batch(
+        ztfs: &ZeroTrustFs,
+        ino: u64,
+        offset: u64,
+        limit: usize,
+    ) -> Vec<(u64, u64, String)> {
+        let state = ztfs.inner.state.read().unwrap();
+        ZeroTrustFs::readdir_entries(&state, ino, offset)
+            .unwrap()
+            .into_iter()
+            .take(limit)
+            .map(|(entry_ino, next, _, name)| (entry_ino, next, name.to_string()))
+            .collect()
+    }
+
+    /// Page through the rest of a directory from `offset`, `limit` entries
+    /// per batch, the way the kernel resumes with the last returned cookie.
+    fn readdir_rest(
+        ztfs: &ZeroTrustFs,
+        ino: u64,
+        mut offset: u64,
+        limit: usize,
+    ) -> Vec<(u64, u64, String)> {
+        let mut listed = Vec::new();
+        loop {
+            let batch = readdir_batch(ztfs, ino, offset, limit);
+            let Some(last) = batch.last() else {
+                return listed;
+            };
+            offset = last.1;
+            listed.extend(batch);
+        }
+    }
+
+    #[test]
+    fn readdir_fixed_entries_keep_offsets_one_and_two() {
+        let dir = PathBuf::from(format!(
+            "target/test-v2-readdir-fixed-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let ztfs = ZeroTrustFs::new_v2("pw", dir.clone());
+        let sub = {
+            let mut state = ztfs.inner.state.write().unwrap();
+            let sub = ZeroTrustFs::allocate_inode(&mut state);
+            let mut entry = state.inodes[&1].clone();
+            entry.name = "sub".to_string();
+            entry.parent = 1;
+            state.inodes.insert(sub, entry);
+            state.children.insert(sub, Vec::new());
+            state.children.get_mut(&1).unwrap().push(DirChild {
+                name: "sub".to_string(),
+                inode: sub,
+            });
+            sub
+        };
+        let file = add_v2_file(&ztfs, "file.txt");
+
+        let state = ztfs.inner.state.read().unwrap();
+        let at_zero = ZeroTrustFs::readdir_entries(&state, sub, 0).unwrap();
+        assert_eq!(
+            at_zero,
+            vec![
+                (sub, 1, FileType::Directory, "."),
+                (1, 2, FileType::Directory, ".."),
+            ]
+        );
+        assert_eq!(
+            ZeroTrustFs::readdir_entries(&state, sub, 1).unwrap(),
+            vec![(1, 2, FileType::Directory, "..")]
+        );
+        assert!(
+            ZeroTrustFs::readdir_entries(&state, sub, 2)
+                .unwrap()
+                .is_empty()
+        );
+
+        let root_from_two = ZeroTrustFs::readdir_entries(&state, 1, 2).unwrap();
+        assert_eq!(
+            root_from_two,
+            vec![
+                (sub, sub + 2, FileType::Directory, "sub"),
+                (file, file + 2, FileType::RegularFile, "file.txt"),
+            ]
+        );
+        assert_eq!(
+            ZeroTrustFs::readdir_entries(&state, file, 0),
+            Err(fuser::Errno::ENOTDIR)
+        );
+        assert_eq!(
+            ZeroTrustFs::readdir_entries(&state, state.next_inode, 0),
+            Err(fuser::Errno::ENOTDIR)
+        );
+        drop(state);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn readdir_offsets_survive_unlink_between_batches() {
+        let dir = PathBuf::from(format!(
+            "target/test-v2-readdir-unlink-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let ztfs = ZeroTrustFs::new_v2("pw", dir.clone());
+        let names: Vec<String> = (0..300).map(|i| format!("file-{i:03}")).collect();
+        for name in &names {
+            add_v2_file(&ztfs, name);
+        }
+
+        // First batch: '.', '..' and the first 100 children.
+        let first = readdir_batch(&ztfs, 1, 0, 102);
+        assert_eq!(first[0].2, ".");
+        assert_eq!(first[1].2, "..");
+        let first_children = &first[2..];
+        assert_eq!(first_children.len(), 100);
+        // remove_dir_all unlinks a batch before it reads the next one.
+        for (_, _, name) in first_children {
+            ztfs.unlink_name(1, name).unwrap();
+        }
+
+        let offset = first.last().unwrap().1;
+        let rest = readdir_rest(&ztfs, 1, offset, 100);
+        let mut listed: Vec<&str> = rest.iter().map(|(_, _, name)| name.as_str()).collect();
+        listed.sort_unstable();
+        let expected: Vec<&str> = names[100..].iter().map(String::as_str).collect();
+        assert_eq!(listed, expected);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn readdir_offsets_survive_rename_between_batches() {
+        let dir = PathBuf::from(format!(
+            "target/test-v2-readdir-rename-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let ztfs = ZeroTrustFs::new_v2("pw", dir.clone());
+        let mut inodes = Vec::new();
+        for i in 0..300 {
+            inodes.push(add_v2_file(&ztfs, &format!("file-{i:03}")));
+        }
+
+        let first = readdir_batch(&ztfs, 1, 0, 102);
+        let first_children = &first[2..];
+        assert_eq!(first_children.len(), 100);
+        // A listed entry moves to the end of the child list under a new name,
+        // and so does one that has not been listed yet.
+        ztfs.rename_name(1, &first_children[0].2, 1, "renamed-listed")
+            .unwrap();
+        ztfs.rename_name(1, "file-250", 1, "renamed-unlisted")
+            .unwrap();
+
+        let offset = first.last().unwrap().1;
+        let rest = readdir_rest(&ztfs, 1, offset, 100);
+        let mut listed_inodes: Vec<u64> = first_children
+            .iter()
+            .chain(&rest)
+            .map(|(entry_ino, _, _)| *entry_ino)
+            .collect();
+        listed_inodes.sort_unstable();
+        assert_eq!(listed_inodes, inodes, "every entry is listed exactly once");
+        let rest_names: Vec<&str> = rest.iter().map(|(_, _, name)| name.as_str()).collect();
+        assert!(!rest_names.contains(&"renamed-listed"));
+        assert!(rest_names.contains(&"renamed-unlisted"));
+        assert!(!rest_names.contains(&"file-250"));
         let _ = fs::remove_dir_all(&dir);
     }
 
