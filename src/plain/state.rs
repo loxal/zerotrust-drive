@@ -63,6 +63,34 @@ pub(crate) struct Held {
     pub(crate) since: i64,
 }
 
+/// One resumable Drive upload session in flight for a local file, bound to
+/// that file's exact stamp and content digest so a restart resumes only the
+/// unchanged source.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PlainSession {
+    pub(crate) id: String,
+    pub(crate) session_uri: String,
+    pub(crate) size: u64,
+    pub(crate) mtime_ns: i64,
+    pub(crate) inode: u64,
+    pub(crate) md5: String,
+    #[serde(default)]
+    pub(crate) update: bool,
+}
+
+impl PlainSession {
+    pub(crate) fn to_checkpoint(&self) -> crate::remote::gdrive::SessionCheckpoint {
+        crate::remote::gdrive::SessionCheckpoint {
+            file_id: self.id.clone(),
+            session_uri: Some(self.session_uri.clone()),
+            size: self.size,
+            mtime_ns: self.mtime_ns,
+            inode: self.inode,
+            md5: self.md5.clone(),
+        }
+    }
+}
+
 /// An item Drive refuses this account a step on: tried again after `until`
 /// (Unix seconds), with the pause doubling per refusal.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,6 +163,11 @@ pub(crate) struct State {
     /// create is recognised instead of duplicated.
     #[serde(default)]
     pub(crate) pending: BTreeMap<String, String>,
+    /// Resumable Drive upload sessions in flight, keyed by relative local
+    /// path, so an interrupted large upload resumes from Drive's confirmed
+    /// offset while the local file is unchanged.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) sessions: BTreeMap<String, PlainSession>,
     /// Drive ids to read again next cycle, after a failed or deferred step.
     #[serde(default)]
     pub(crate) retry: BTreeSet<String>,
@@ -379,6 +412,7 @@ pub(crate) fn open(options: &PlainOptions) -> Result<(State, File), String> {
             start_page_token: None,
             entries: BTreeMap::new(),
             pending: BTreeMap::new(),
+            sessions: BTreeMap::new(),
             retry: BTreeSet::new(),
             relist: BTreeSet::new(),
             root_id: None,

@@ -564,6 +564,9 @@ Each cycle first applies Drive's change feed, then uploads what changed locally:
   uploaded again instead.
 - Files modified less than two seconds ago wait for a later cycle, and an upload whose file
   changes while it is read is retried in the next cycle.
+- Large uploads persist their resumable Drive session in the plain state and resume from Drive's
+  confirmed offset after an interruption, restarting fresh if the local file changed or the
+  session expired.
 - Symbolic links, sockets, devices, other file systems and names that are not UTF-8 are skipped
   and counted; `.DS_Store`, `._*`, `Icon\r`, `.Trashes`, `.TemporaryItems`, Office and LibreOffice
   lock files (`~$*`, `.~lock.*#`), Vim swap files (`.*.swp`, `.*.swo`, `.*.swx`), and zdrive's own
@@ -585,7 +588,6 @@ Limits:
 - Names that differ only in letter case or Unicode normalization collide on macOS and become
   conflict copies.
 - Hard links upload as separate files.
-- An interrupted large upload starts again from the beginning after a restart.
 - A Drive edit that lands in the moment between zdrive's check and its upload can be overwritten;
   Drive keeps the overwritten content as an earlier revision of the file, typically for 30 days.
 

@@ -262,6 +262,210 @@ fn killed_mid_resumable_upload_the_next_cycle_uploads_once() {
     recover(&env, &replica, &tree(&[("big.bin", Some(&big))]));
 }
 
+fn read_state_json(replica: &Replica) -> serde_json::Value {
+    let bytes = std::fs::read(&replica.options.state_file).expect("read plain state");
+    serde_json::from_slice(&bytes).expect("parse plain state json")
+}
+
+fn one_mib(seed: u32) -> Vec<u8> {
+    (0..(1u32 << 20))
+        .map(|index| ((index.wrapping_mul(31).wrapping_add(seed)) % 251) as u8)
+        .collect()
+}
+
+#[test]
+fn killed_mid_resumable_create_resumes_remaining_chunks() {
+    let env = Env::resumable();
+    let replica = env.replica("kill-resumable-create");
+    let big = one_mib(7);
+    let expected_md5 = crate::remote::hex(&crate::remote::md5_bytes(&big));
+    replica.write("big.bin", &big);
+    // 1 MiB = 4 chunks at 256 KiB; commit chunks 0, 1, 2 and SIGKILL on chunk 2.
+    kill_at(&env, &replica, true, hold(Op::Chunk, "big.bin", 2, true));
+
+    let state = read_state_json(&replica);
+    let reserved_id = state["pending"]["big.bin"]
+        .as_str()
+        .expect("reserved id in pending")
+        .to_string();
+    let session = &state["sessions"]["big.bin"];
+    assert_eq!(session["id"].as_str(), Some(reserved_id.as_str()));
+    assert_eq!(session["update"].as_bool(), Some(false));
+    assert_eq!(session["size"].as_u64(), Some(big.len() as u64));
+    assert_eq!(session["md5"].as_str(), Some(expected_md5.as_str()));
+    assert!(
+        session["session_uri"]
+            .as_str()
+            .is_some_and(|uri| !uri.is_empty()),
+        "persisted session_uri missing: {session}"
+    );
+    assert_eq!(env.fake.count(Op::StartSession), 1);
+    let chunks_before = env.fake.count(Op::Chunk);
+    let queries_before = env.fake.count(Op::QuerySession);
+    assert_eq!(chunks_before, 3);
+    assert_eq!(queries_before, 1);
+
+    recover(&env, &replica, &tree(&[("big.bin", Some(&big))]));
+
+    assert_eq!(
+        env.fake.count(Op::StartSession),
+        1,
+        "resumed, not restarted"
+    );
+    assert!(
+        env.fake.count(Op::QuerySession) > queries_before,
+        "resumed upload must query Drive for confirmed offset"
+    );
+    assert_eq!(
+        env.fake.count(Op::Chunk) - chunks_before,
+        1,
+        "only the 1 remaining chunk should be sent after restart"
+    );
+    assert_eq!(env.id("big.bin"), reserved_id);
+    let stored = env.fake.file(&reserved_id).expect("stored file");
+    assert_eq!(stored.content, big);
+    assert_eq!(
+        crate::remote::hex(&crate::remote::md5_bytes(&stored.content)),
+        expected_md5
+    );
+    let after = read_state_json(&replica);
+    assert!(after.get("sessions").is_none(), "sessions cleared: {after}");
+}
+
+#[test]
+fn killed_mid_resumable_create_discards_session_when_local_file_changes() {
+    let env = Env::resumable();
+    let replica = env.replica("kill-resumable-modified");
+    let big = one_mib(13);
+    replica.write("big.bin", &big);
+    kill_at(&env, &replica, true, hold(Op::Chunk, "big.bin", 2, true));
+
+    let state = read_state_json(&replica);
+    let reserved_id = state["pending"]["big.bin"]
+        .as_str()
+        .expect("reserved id in pending")
+        .to_string();
+    assert!(state["sessions"]["big.bin"].is_object());
+    assert_eq!(env.fake.count(Op::StartSession), 1);
+    let chunks_before = env.fake.count(Op::Chunk);
+
+    let modified = one_mib(99);
+    assert_ne!(big, modified);
+    replica.write("big.bin", &modified);
+
+    recover(&env, &replica, &tree(&[("big.bin", Some(&modified))]));
+
+    assert_eq!(
+        env.fake.count(Op::StartSession),
+        2,
+        "stale session discarded and replaced by a fresh session"
+    );
+    assert_eq!(
+        env.fake.count(Op::Chunk) - chunks_before,
+        4,
+        "fresh session uploads all 4 chunks of the modified file"
+    );
+    assert_eq!(env.id("big.bin"), reserved_id);
+    assert_eq!(env.fake.file(&reserved_id).unwrap().content, modified);
+    let after = read_state_json(&replica);
+    assert!(after.get("sessions").is_none(), "sessions cleared: {after}");
+}
+
+#[test]
+fn killed_mid_resumable_create_recovers_from_expired_session() {
+    let env = Env::resumable();
+    let replica = env.replica("kill-resumable-expired");
+    let big = one_mib(29);
+    replica.write("big.bin", &big);
+    kill_at(&env, &replica, true, hold(Op::Chunk, "big.bin", 2, true));
+
+    let state = read_state_json(&replica);
+    let reserved_id = state["pending"]["big.bin"]
+        .as_str()
+        .expect("reserved id in pending")
+        .to_string();
+    assert_eq!(env.fake.count(Op::StartSession), 1);
+    let chunks_before = env.fake.count(Op::Chunk);
+
+    env.fake.fault(Op::QuerySession, Fault::ExpireSession);
+    recover(&env, &replica, &tree(&[("big.bin", Some(&big))]));
+
+    assert_eq!(env.fake.pending_faults(), 0);
+    assert_eq!(
+        env.fake.count(Op::StartSession),
+        2,
+        "expired session falls back cleanly to a fresh session"
+    );
+    assert_eq!(
+        env.fake.count(Op::Chunk) - chunks_before,
+        4,
+        "fresh session uploads all 4 chunks"
+    );
+    assert_eq!(env.id("big.bin"), reserved_id);
+    assert_eq!(env.fake.file(&reserved_id).unwrap().content, big);
+    let after = read_state_json(&replica);
+    assert!(after.get("sessions").is_none(), "sessions cleared: {after}");
+}
+
+#[test]
+fn killed_mid_resumable_update_resumes_remaining_chunks() {
+    let env = Env::resumable();
+    let replica = env.replica("kill-resumable-update");
+    replica.write("edit.bin", b"initial content");
+    replica.sync(&env.drive);
+    let orig_id = env.id("edit.bin");
+
+    let updated = one_mib(41);
+    let expected_md5 = crate::remote::hex(&crate::remote::md5_bytes(&updated));
+    replica.write("edit.bin", &updated);
+    kill_at(&env, &replica, true, hold(Op::Chunk, "edit.bin", 2, true));
+
+    let state = read_state_json(&replica);
+    let session = &state["sessions"]["edit.bin"];
+    assert_eq!(session["id"].as_str(), Some(orig_id.as_str()));
+    assert_eq!(session["update"].as_bool(), Some(true));
+    assert_eq!(session["size"].as_u64(), Some(updated.len() as u64));
+    assert_eq!(session["md5"].as_str(), Some(expected_md5.as_str()));
+    assert_eq!(env.fake.count(Op::UpdateSession), 1);
+    assert_eq!(env.fake.count(Op::StartSession), 0);
+    assert_eq!(
+        env.fake.file(&orig_id).unwrap().content,
+        b"initial content",
+        "interrupted update must not overwrite existing Drive content"
+    );
+    let chunks_before = env.fake.count(Op::Chunk);
+    let queries_before = env.fake.count(Op::QuerySession);
+    assert_eq!(chunks_before, 3);
+    assert_eq!(queries_before, 1);
+
+    recover(&env, &replica, &tree(&[("edit.bin", Some(&updated))]));
+
+    assert_eq!(
+        env.fake.count(Op::UpdateSession),
+        1,
+        "resumed update, not restarted"
+    );
+    assert_eq!(env.fake.count(Op::StartSession), 0);
+    assert!(
+        env.fake.count(Op::QuerySession) > queries_before,
+        "resumed update must query Drive for confirmed offset"
+    );
+    assert_eq!(
+        env.fake.count(Op::Chunk) - chunks_before,
+        1,
+        "only the 1 remaining chunk should be sent after restart"
+    );
+    assert_eq!(env.id("edit.bin"), orig_id);
+    let stored = env.fake.file(&orig_id).expect("updated file");
+    assert_eq!(stored.content, updated);
+    assert_eq!(
+        crate::remote::hex(&crate::remote::md5_bytes(&stored.content)),
+        expected_md5
+    );
+    let after = read_state_json(&replica);
+    assert!(after.get("sessions").is_none(), "sessions cleared: {after}");
+}
+
 #[test]
 fn killed_while_applying_remote_changes_the_next_cycle_finishes() {
     let env = Env::new();

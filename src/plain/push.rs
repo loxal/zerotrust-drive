@@ -11,9 +11,9 @@ use std::collections::{BTreeSet, HashMap};
 
 use super::engine::{Cycle, Fatal};
 use super::local::{self, Kind, Scan, Stat, split_rel, within};
-use super::state::Entry;
+use super::state::{Entry, PlainSession, State};
 use crate::remote::RemoteError;
-use crate::remote::gdrive::DriveFile;
+use crate::remote::gdrive::{DriveFile, SessionCheckpoint};
 use crate::remote::hex;
 
 /// Ids reserved per `generateIds` request (Drive's maximum).
@@ -90,6 +90,43 @@ impl Cycle<'_> {
             .collect();
         for rel in stale {
             self.state.pending.remove(&rel);
+            self.state.sessions.remove(&rel);
+        }
+        // Drop resumable sessions whose local file is gone, changed, already
+        // synced, or no longer bound to the same Drive id.
+        let stale_sessions: Vec<String> = self
+            .state
+            .sessions
+            .iter()
+            .filter(|(rel, session)| {
+                let Some(stat) = scan.items.get(rel.as_str()) else {
+                    return true;
+                };
+                if stat.kind != Kind::File
+                    || stat.size != session.size
+                    || stat.mtime_ns != session.mtime_ns
+                    || stat.inode != session.inode
+                {
+                    return true;
+                }
+                if session.update {
+                    match self.state.entry(rel) {
+                        Some(entry) if !entry.dir && entry.id == session.id => {
+                            entry.unchanged(stat)
+                                || entry.md5.as_deref() == Some(session.md5.as_str())
+                        }
+                        _ => true,
+                    }
+                } else {
+                    self.state.entry(rel).is_some()
+                        || self.state.pending.get(rel.as_str()).map(String::as_str)
+                            != Some(session.id.as_str())
+                }
+            })
+            .map(|(rel, _)| rel.clone())
+            .collect();
+        for rel in stale_sessions {
+            self.state.sessions.remove(&rel);
         }
         // Reserve ids before creating anything, and record them, so an
         // interrupted create is recognised instead of repeated.
@@ -262,6 +299,7 @@ impl Cycle<'_> {
             }
         };
         if Some(&local_md5) == entry.md5.as_ref() {
+            self.state.sessions.remove(rel);
             if let Some(entry) = self.state.entry_mut(rel) {
                 entry.set_stat(stat);
             }
@@ -272,6 +310,7 @@ impl Cycle<'_> {
             Err(RemoteError::NotFound(_)) => {
                 // Deleted on Drive for good; uploaded as new next cycle.
                 self.state.remove(rel);
+                self.state.sessions.remove(rel);
                 return Ok(());
             }
             Err(error) => {
@@ -281,18 +320,52 @@ impl Cycle<'_> {
         };
         if remote.trashed || md5_hex(&remote) != entry.md5 {
             // Changed on Drive too: next cycle's phase A keeps both.
+            self.state.sessions.remove(rel);
             self.retry.insert(entry.id.clone());
             return Ok(());
         }
         if !remote.can_edit() {
+            self.state.sessions.remove(rel);
             self.report.errors.push(format!(
                 "{rel} changed here, but this account may not change it on Drive; the edit stays on this computer"
             ));
             self.park(&entry.id, remote.version.as_ref());
             return Ok(());
         }
-        match self.drive.update_content(&entry.id, &path) {
+        let resumed = match self.state.sessions.get(rel) {
+            Some(session)
+                if session.update
+                    && session.id == entry.id
+                    && session.size == stat.size
+                    && session.mtime_ns == stat.mtime_ns
+                    && session.inode == stat.inode
+                    && session.md5 == local_md5 =>
+            {
+                Some(session.to_checkpoint())
+            }
+            Some(_) => {
+                self.state.sessions.remove(rel);
+                None
+            }
+            None => None,
+        };
+        let mut save_error = None;
+        let result = {
+            let state = &mut *self.state;
+            let mut persist = |checkpoint: &SessionCheckpoint| {
+                apply_session(state, rel, true, checkpoint, &mut save_error)
+            };
+            self.drive
+                .update_content_resumable(&entry.id, &path, resumed, &mut persist)
+        };
+        if let Some(error) = save_error {
+            return Err(Fatal::Transient(format!(
+                "cannot save the sync state: {error}"
+            )));
+        }
+        match result {
             Ok(updated) => {
+                self.state.sessions.remove(rel);
                 if let Some(indexed) = self.state.entry_mut(rel) {
                     indexed.md5 = md5_hex(&updated).or(Some(local_md5));
                     indexed.set_stat(stat);
@@ -303,13 +376,19 @@ impl Cycle<'_> {
                 self.report.upload_bytes += updated.size().unwrap_or(stat.size);
             }
             Err(RemoteError::Local(message)) => {
+                self.state.sessions.remove(rel);
                 if local::lstat(&path).ok().flatten().as_ref() != Some(stat) {
                     self.report.skipped_unstable += 1;
                 } else {
                     self.report.errors.push(format!("upload {rel}: {message}"));
                 }
             }
-            Err(error) => self.fail_on(&format!("upload {rel}"), &remote, error)?,
+            Err(error) => {
+                if !matches!(error, RemoteError::Network(_) | RemoteError::Auth(_)) {
+                    self.state.sessions.remove(rel);
+                }
+                self.fail_on(&format!("upload {rel}"), &remote, error)?;
+            }
         }
         self.tick()
     }
@@ -361,6 +440,8 @@ impl Cycle<'_> {
             self.fail_on(&format!("move {old} to {rel} on Drive"), &remote, error)?;
             return Ok(true);
         }
+        self.state.sessions.remove(old);
+        self.state.sessions.remove(rel);
         self.state.rename_tree(old, rel);
         if let Some(moved) = self.state.entry_mut(rel) {
             moved.inode = stat.inode;
@@ -437,9 +518,46 @@ impl Cycle<'_> {
             self.tick()?;
             return Ok(true);
         }
-        match self.drive.create_file(parent_id, name, Some(&id), &path) {
+        let resumed = match self.state.sessions.get(rel) {
+            Some(session)
+                if !session.update
+                    && session.id == id
+                    && session.size == stat.size
+                    && session.mtime_ns == stat.mtime_ns
+                    && session.inode == stat.inode =>
+            {
+                Some(session.to_checkpoint())
+            }
+            Some(_) => {
+                self.state.sessions.remove(rel);
+                None
+            }
+            None => None,
+        };
+        let mut save_error = None;
+        let result = {
+            let state = &mut *self.state;
+            let mut persist = |checkpoint: &SessionCheckpoint| {
+                apply_session(state, rel, false, checkpoint, &mut save_error)
+            };
+            self.drive.create_file_resumable(
+                parent_id,
+                name,
+                Some(&id),
+                &path,
+                resumed,
+                &mut persist,
+            )
+        };
+        if let Some(error) = save_error {
+            return Err(Fatal::Transient(format!(
+                "cannot save the sync state: {error}"
+            )));
+        }
+        match result {
             Ok(created) => {
                 self.state.pending.remove(rel);
+                self.state.sessions.remove(rel);
                 let mut entry = Entry {
                     id,
                     md5: md5_hex(&created),
@@ -453,16 +571,23 @@ impl Cycle<'_> {
                 self.report.upload_bytes += created.size().unwrap_or(stat.size);
             }
             Err(RemoteError::Conflict(message)) => {
+                self.state.sessions.remove(rel);
                 self.adopt_created(rel, name, parent_id, &id, &message)?
             }
             Err(RemoteError::Local(message)) => {
+                self.state.sessions.remove(rel);
                 if local::lstat(&path).ok().flatten().as_ref() != Some(stat) {
                     self.report.skipped_unstable += 1;
                 } else {
                     self.report.errors.push(format!("upload {rel}: {message}"));
                 }
             }
-            Err(error) => self.fail(&format!("upload {rel}"), error)?,
+            Err(error) => {
+                if !matches!(error, RemoteError::Network(_) | RemoteError::Auth(_)) {
+                    self.state.sessions.remove(rel);
+                }
+                self.fail(&format!("upload {rel}"), error)?;
+            }
         }
         self.tick()?;
         Ok(true)
@@ -487,6 +612,7 @@ impl Cycle<'_> {
                     && existing.parents.iter().any(|parent| parent == parent_id) =>
             {
                 self.state.pending.remove(rel);
+                self.state.sessions.remove(rel);
                 self.state.insert(
                     rel,
                     Entry {
@@ -502,6 +628,7 @@ impl Cycle<'_> {
             }
             Ok(_) | Err(RemoteError::NotFound(_)) => {
                 self.state.pending.remove(rel);
+                self.state.sessions.remove(rel);
                 self.report.errors.push(format!("upload {rel}: {message}"));
                 Ok(())
             }
@@ -555,6 +682,7 @@ impl Cycle<'_> {
         }
         match self.drive.trash(&entry.id) {
             Ok(_) | Err(RemoteError::NotFound(_)) => {
+                self.state.sessions.remove(rel);
                 self.state.remove_tree(rel);
                 self.report.remote_trashed += 1;
                 self.tick()?;
@@ -602,6 +730,40 @@ impl Cycle<'_> {
         }
         Ok(Some(true))
     }
+}
+
+/// Persists or removes the resumable upload session for `rel` in `state`.
+fn apply_session(
+    state: &mut State,
+    rel: &str,
+    update: bool,
+    checkpoint: &SessionCheckpoint,
+    save_error: &mut Option<String>,
+) -> std::io::Result<()> {
+    match &checkpoint.session_uri {
+        Some(uri) => {
+            state.sessions.insert(
+                rel.to_string(),
+                PlainSession {
+                    id: checkpoint.file_id.clone(),
+                    session_uri: uri.clone(),
+                    size: checkpoint.size,
+                    mtime_ns: checkpoint.mtime_ns,
+                    inode: checkpoint.inode,
+                    md5: checkpoint.md5.clone(),
+                    update,
+                },
+            );
+        }
+        None => {
+            state.sessions.remove(rel);
+        }
+    }
+    if let Err(error) = state.save() {
+        *save_error = Some(error.clone());
+        return Err(std::io::Error::other(error));
+    }
+    Ok(())
 }
 
 /// The hex md5 of a file, provided it did not change while it was read.

@@ -377,12 +377,14 @@ fn valid_page_token(token: &str) -> bool {
         && token.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
-/// Size and modification time of an open file, taken before reading it, so
-/// an upload can prove its source did not change while it was read.
+/// Size, modification time and inode of an open file, taken before reading it,
+/// so an upload can prove its source did not change while it was read or
+/// between an interruption and a resumed session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SourceStamp {
     size: u64,
     mtime: (i64, i64),
+    inode: u64,
 }
 
 impl SourceStamp {
@@ -392,7 +394,15 @@ impl SourceStamp {
         Ok(Self {
             size: metadata.len(),
             mtime: (metadata.mtime(), metadata.mtime_nsec()),
+            inode: metadata.ino(),
         })
+    }
+
+    fn mtime_ns(self) -> i64 {
+        self.mtime
+            .0
+            .saturating_mul(1_000_000_000)
+            .saturating_add(self.mtime.1)
     }
 
     fn unchanged(&self, file: &File, source: &Path) -> Result<(), RemoteError> {
@@ -477,6 +487,29 @@ pub(crate) struct UploadCheckpoint {
     pub(crate) file_id: String,
     #[serde(default)]
     pub(crate) session_uri: Option<String>,
+}
+
+/// Persistent identity of one resumable upload session tied to a mutable
+/// local source file. Resumed only while the opened source still matches
+/// `size`, `mtime_ns`, `inode` and `md5`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SessionCheckpoint {
+    pub(crate) file_id: String,
+    pub(crate) session_uri: Option<String>,
+    pub(crate) size: u64,
+    pub(crate) mtime_ns: i64,
+    pub(crate) inode: u64,
+    pub(crate) md5: String,
+}
+
+impl SessionCheckpoint {
+    fn matches(&self, current: &Self) -> bool {
+        self.file_id == current.file_id
+            && self.size == current.size
+            && self.mtime_ns == current.mtime_ns
+            && self.inode == current.inode
+            && self.md5 == current.md5
+    }
 }
 
 #[derive(Deserialize)]
@@ -1586,6 +1619,11 @@ impl GoogleDrive {
         }
     }
 
+    fn same_origin(&self, uri: &str) -> bool {
+        let expected = origin(&self.api_base);
+        expected.is_some() && origin(uri) == expected
+    }
+
     /// Starts a resumable session; `None` means the id already exists.
     fn start_session(
         &self,
@@ -2031,11 +2069,50 @@ impl GoogleDrive {
     /// larger ones through a resumable session. A source that changes while
     /// it is read fails with [`RemoteError::Local`] before the upload can
     /// complete, and the stored size and md5 are verified.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn update_content(&self, id: &str, local: &Path) -> Result<DriveFile, RemoteError> {
+        self.update_content_resumable(id, local, None, &mut |_| Ok(()))
+    }
+
+    /// Like [`Self::update_content`], resuming `resumed` when its file id,
+    /// stamp, md5 and session origin still match the opened source, and
+    /// invoking `persist` before the first chunk of a new session or when a
+    /// stale or expired session is cleared.
+    pub(crate) fn update_content_resumable(
+        &self,
+        id: &str,
+        local: &Path,
+        resumed: Option<SessionCheckpoint>,
+        persist: &mut dyn FnMut(&SessionCheckpoint) -> std::io::Result<()>,
+    ) -> Result<DriveFile, RemoteError> {
         require_id(id)?;
         let (mut file, stamp, md5) = open_source(local)?;
         let size = stamp.size;
+        let mut checkpoint = SessionCheckpoint {
+            file_id: id.to_string(),
+            session_uri: None,
+            size,
+            mtime_ns: stamp.mtime_ns(),
+            inode: stamp.inode,
+            md5: super::hex(&md5),
+        };
+        let mut stale = false;
+        if let Some(saved) = resumed {
+            if saved.matches(&checkpoint)
+                && saved
+                    .session_uri
+                    .as_deref()
+                    .is_some_and(|uri| self.same_origin(uri))
+            {
+                checkpoint.session_uri = saved.session_uri;
+            } else if saved.session_uri.is_some() {
+                stale = true;
+            }
+        }
         if size <= self.multipart_limit {
+            if stale {
+                persist(&checkpoint)?;
+            }
             let bytes = read_source(&mut file, &stamp, md5, local)?;
             let (body, content_type) = multipart_body(b"{}", &bytes);
             let url = self.url(&format!("/upload/drive/v3/files/{id}"));
@@ -2052,17 +2129,45 @@ impl GoogleDrive {
                 })?;
             return self.verify_created(&updated, id, size, md5);
         }
+        if stale {
+            persist(&checkpoint)?;
+        }
         let mut restarts = 0u32;
         loop {
-            let session = self.open_session(Some(id), b"{}", size)?.ok_or_else(|| {
-                RemoteError::Conflict(format!("Drive refused to update the content of {id}"))
-            })?;
-            match self.send_session(&session, &mut file, size, Some((&stamp, local)))? {
+            let session = match checkpoint.session_uri.clone() {
+                Some(session) => session,
+                None => {
+                    let session = self.open_session(Some(id), b"{}", size)?.ok_or_else(|| {
+                        RemoteError::Conflict(format!(
+                            "Drive refused to update the content of {id}"
+                        ))
+                    })?;
+                    checkpoint.session_uri = Some(session.clone());
+                    persist(&checkpoint)?;
+                    session
+                }
+            };
+            let status = match self.send_session(&session, &mut file, size, Some((&stamp, local))) {
+                Err(RemoteError::Local(message)) => {
+                    checkpoint.session_uri = None;
+                    persist(&checkpoint)?;
+                    return Err(RemoteError::Local(message));
+                }
+                Err(RemoteError::Conflict(message)) => {
+                    checkpoint.session_uri = None;
+                    persist(&checkpoint)?;
+                    return Err(RemoteError::Conflict(message));
+                }
+                other => other?,
+            };
+            match status {
                 SessionStatus::Complete(updated) => {
                     return self.verify_created(&updated, id, size, md5);
                 }
                 SessionStatus::Expired => {
                     restarts += 1;
+                    checkpoint.session_uri = None;
+                    persist(&checkpoint)?;
                     if restarts > MAX_SESSION_RESTARTS {
                         return Err(RemoteError::Network(format!(
                             "resumable update of {id} kept expiring"
@@ -2081,15 +2186,33 @@ impl GoogleDrive {
     /// Creates `name` in `parent` from the local file `local`, under `id`
     /// when given (a pre-generated id makes a retried create idempotent:
     /// an existing file with that id must match exactly) or a fresh one.
-    /// Unlike [`Self::upload_file`] it keeps no session checkpoint, and like
-    /// [`Self::update_content`] a source that changes while it is read
-    /// fails before the upload completes.
+    /// Like [`Self::update_content`], a source that changes while it is
+    /// read fails before the upload completes. Use
+    /// [`Self::create_file_resumable`] to persist and resume large sessions
+    /// across restarts.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn create_file(
         &self,
         parent: &str,
         name: &str,
         id: Option<&str>,
         local: &Path,
+    ) -> Result<DriveFile, RemoteError> {
+        self.create_file_resumable(parent, name, id, local, None, &mut |_| Ok(()))
+    }
+
+    /// Like [`Self::create_file`], resuming `resumed` when its file id,
+    /// stamp, md5 and session origin still match the opened source, and
+    /// invoking `persist` before the first chunk of a new session or when a
+    /// stale, conflicted or expired session is cleared.
+    pub(crate) fn create_file_resumable(
+        &self,
+        parent: &str,
+        name: &str,
+        id: Option<&str>,
+        local: &Path,
+        resumed: Option<SessionCheckpoint>,
+        persist: &mut dyn FnMut(&SessionCheckpoint) -> std::io::Result<()>,
     ) -> Result<DriveFile, RemoteError> {
         require_id(parent)?;
         let id =
@@ -2102,18 +2225,62 @@ impl GoogleDrive {
         require_id(&id)?;
         let (mut file, stamp, md5) = open_source(local)?;
         let size = stamp.size;
+        let mut checkpoint = SessionCheckpoint {
+            file_id: id.clone(),
+            session_uri: None,
+            size,
+            mtime_ns: stamp.mtime_ns(),
+            inode: stamp.inode,
+            md5: super::hex(&md5),
+        };
+        let mut stale = false;
+        if let Some(saved) = resumed {
+            if saved.matches(&checkpoint)
+                && saved
+                    .session_uri
+                    .as_deref()
+                    .is_some_and(|uri| self.same_origin(uri))
+            {
+                checkpoint.session_uri = saved.session_uri;
+            } else if saved.session_uri.is_some() {
+                stale = true;
+            }
+        }
         if size <= self.multipart_limit {
+            if stale {
+                persist(&checkpoint)?;
+            }
             let bytes = read_source(&mut file, &stamp, md5, local)?;
             return self.create_small(parent, name, &id, &bytes, &BTreeMap::new());
         }
+        if stale {
+            persist(&checkpoint)?;
+        }
         let mut restarts = 0u32;
         loop {
-            let Some(session) = self.start_session(parent, name, &id, size)? else {
-                return self.reconcile(&id, parent, name, Some((size, md5)), false);
+            let session = match checkpoint.session_uri.clone() {
+                Some(session) => session,
+                None => match self.start_session(parent, name, &id, size)? {
+                    Some(session) => {
+                        checkpoint.session_uri = Some(session.clone());
+                        persist(&checkpoint)?;
+                        session
+                    }
+                    None => {
+                        return self.reconcile(&id, parent, name, Some((size, md5)), false);
+                    }
+                },
             };
             let status = match self.send_session(&session, &mut file, size, Some((&stamp, local))) {
                 Err(RemoteError::Conflict(_)) => {
+                    checkpoint.session_uri = None;
+                    persist(&checkpoint)?;
                     return self.reconcile(&id, parent, name, Some((size, md5)), false);
+                }
+                Err(RemoteError::Local(message)) => {
+                    checkpoint.session_uri = None;
+                    persist(&checkpoint)?;
+                    return Err(RemoteError::Local(message));
                 }
                 other => other?,
             };
@@ -2123,6 +2290,8 @@ impl GoogleDrive {
                 }
                 SessionStatus::Expired => {
                     restarts += 1;
+                    checkpoint.session_uri = None;
+                    persist(&checkpoint)?;
                     if restarts > MAX_SESSION_RESTARTS {
                         return Err(RemoteError::Network(format!(
                             "resumable upload of {name} kept expiring"
@@ -3316,5 +3485,85 @@ mod tests {
             "upload_file took {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn resumable_create_and_update_validate_checkpoint_stamp_md5_and_origin() {
+        let fake = FakeDrive::start();
+        let drive = fake.client().with_upload_sizes(1024, 256 << 10);
+        let bytes = pattern(1 << 20);
+        let (_dir, path) = temp_file(&bytes);
+        let id = drive.generate_ids(1).unwrap().remove(0);
+
+        // Let chunk 0 land, then exhaust retries on chunk 1 so the checkpoint persists.
+        fake.fault(Op::Chunk, Fault::PartialChunk(usize::MAX));
+        for _ in 0..FakeDrive::fast_policy().attempts {
+            fake.fault(Op::Chunk, Fault::Drop);
+        }
+        let mut saved: Option<SessionCheckpoint> = None;
+        let first = drive.create_file_resumable(
+            ROOT_ID,
+            "resumed.bin",
+            Some(&id),
+            &path,
+            None,
+            &mut |checkpoint| {
+                saved = Some(checkpoint.clone());
+                Ok(())
+            },
+        );
+        assert!(matches!(first, Err(RemoteError::Network(_))), "{first:?}");
+        let saved = saved.expect("checkpoint persisted before first chunk");
+        assert!(saved.session_uri.is_some());
+        assert_eq!(fake.count(Op::StartSession), 1);
+
+        // Same stamp + inode, different md5 => stale checkpoint is discarded.
+        let mut wrong_md5 = saved.clone();
+        wrong_md5.md5 = "0".repeat(32);
+        let mut events = Vec::new();
+        let created = drive
+            .create_file_resumable(
+                ROOT_ID,
+                "resumed.bin",
+                Some(&id),
+                &path,
+                Some(wrong_md5),
+                &mut |checkpoint| {
+                    events.push(checkpoint.session_uri.clone());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(created.id, id);
+        assert_eq!(fake.count(Op::StartSession), 2);
+        assert_eq!(events.len(), 2, "cleared stale then persisted fresh");
+        assert!(events[0].is_none());
+        assert!(events[1].is_some());
+
+        // Foreign-origin session_uri on update is discarded instead of called.
+        let v2 = pattern((1 << 20) + 3);
+        std::fs::write(&path, &v2).unwrap();
+        let (_, stamp, md5) = open_source(&path).unwrap();
+        let foreign = SessionCheckpoint {
+            file_id: id.clone(),
+            session_uri: Some("http://203.0.113.9/upload/drive/v3/files?upload_id=evil".into()),
+            size: stamp.size,
+            mtime_ns: stamp.mtime_ns(),
+            inode: stamp.inode,
+            md5: super::super::hex(&md5),
+        };
+        let mut update_events = Vec::new();
+        let updated = drive
+            .update_content_resumable(&id, &path, Some(foreign), &mut |checkpoint| {
+                update_events.push(checkpoint.session_uri.clone());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(updated.id, id);
+        assert_eq!(fake.count(Op::UpdateSession), 1);
+        assert_eq!(fake.file(&id).unwrap().content, v2);
+        assert_eq!(update_events.len(), 2);
+        assert!(update_events[0].is_none());
+        assert!(update_events[1].is_some());
     }
 }

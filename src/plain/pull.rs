@@ -759,6 +759,7 @@ impl Cycle<'_> {
             // Created by this replica in a cycle that did not finish; the
             // zero stat makes phase B compare the content.
             self.state.pending.remove(rel);
+            self.state.sessions.remove(rel);
             let mut entry = Entry {
                 id: file.id.clone(),
                 dir: file.is_folder(),
