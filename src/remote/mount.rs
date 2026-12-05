@@ -42,10 +42,13 @@ pub(crate) const EXIT_UNSYNCED: i32 = 75;
 pub(crate) const FINAL_WAIT: Duration = Duration::from_secs(600);
 /// When the unmount starts saying that it waits for the upload.
 const QUIET_WAIT: Duration = Duration::from_secs(2);
-/// Retry budget of the requests before mounting: an unreachable Google
-/// Drive mounts offline within seconds instead of after minutes of backoff.
+/// Retry budget and shared wall-clock deadline for catching up an existing
+/// local v2 store before mounting: an unreachable or stalled Google Drive
+/// mounts offline within seconds instead of stalling across requests.
+/// Bootstrapping a new or incomplete replica keeps the production policy.
 const STARTUP_ATTEMPTS: u32 = 3;
 const STARTUP_RETRY_CAP: Duration = Duration::from_secs(4);
+const STARTUP_DEADLINE: Duration = Duration::from_secs(15);
 /// Retry budget of one replicator request; the replicator's own backoff
 /// ([`Timing::MOUNT`]) retries a failed push for as long as the mount runs.
 const PUSH_ATTEMPTS: u32 = 4;
@@ -145,25 +148,78 @@ pub(crate) fn prepare(
     let passphrase = cli::read_passphrase(passphrase_file, terminal, kind == StoreKind::Absent)
         .map_err(|error| Failure::refused(Class::Custody, error))?;
     // Every way a credential fails to open is a configuration problem.
-    let mut drive =
+    let drive =
         cli::open_drive(client, &paths, &config, &name, Some(&passphrase)).map_err(|error| {
             Failure {
                 class: refusal::remote_class(&error).or(Some(Class::Remote)),
                 message: error.to_string(),
             }
         })?;
-    let policy = drive.retry_policy();
-    drive.set_retry_policy(policy.bounded(STARTUP_ATTEMPTS, STARTUP_RETRY_CAP));
     let state_dir = cli::replica_state(&paths, &name, canonical)?;
+    prepare_with(
+        Startup {
+            name,
+            folder_id: config.folder_id,
+            folder_hint: &config.folder_hint,
+            kind,
+            base,
+            display,
+            passphrase,
+            state_dir: &state_dir,
+            startup_deadline: STARTUP_DEADLINE,
+        },
+        drive,
+        || lock.revalidate(),
+    )
+}
+
+struct Startup<'a> {
+    name: RemoteName,
+    folder_id: String,
+    folder_hint: &'a str,
+    kind: StoreKind,
+    base: &'a Path,
+    display: String,
+    passphrase: String,
+    state_dir: &'a Path,
+    startup_deadline: Duration,
+}
+
+fn prepare_with(
+    startup: Startup<'_>,
+    mut drive: GoogleDrive,
+    revalidate: impl FnOnce() -> Result<(), String>,
+) -> Result<Prepared, Failure> {
+    let Startup {
+        name,
+        folder_id,
+        folder_hint,
+        kind,
+        base,
+        display,
+        passphrase,
+        state_dir,
+        startup_deadline,
+    } = startup;
+    let policy = drive.retry_policy();
+    if kind == StoreKind::V2 {
+        drive.set_retry_policy(policy.bounded(STARTUP_ATTEMPTS, STARTUP_RETRY_CAP));
+        drive.set_deadline(Some(Instant::now() + startup_deadline));
+    } else {
+        // A first pull is resumable and the mount cannot start offline without
+        // it, so it runs under the production retry policy without the short
+        // catch-up deadline.
+        drive.set_deadline(None);
+    }
     let mut online = true;
     let log = |message: &str| note(&name, message);
     let remote = Remote {
         drive: &drive,
-        folder_id: &config.folder_id,
+        folder_id: &folder_id,
         log: &log,
     };
-    note(&name, &format!("syncing with {}", config.folder_hint));
-    lock.revalidate()?;
+    note(&name, &format!("syncing with {folder_hint}"));
+    revalidate()?;
     match cli::execute(
         Action::Pull,
         kind,
@@ -171,7 +227,7 @@ pub(crate) fn prepare(
         base,
         &display,
         &passphrase,
-        &state_dir,
+        state_dir,
     ) {
         Ok(summary) => {
             for line in summary.lines {
@@ -183,7 +239,7 @@ pub(crate) fn prepare(
             offline(&name, &error);
         }
         Err(RemoteError::NotFound(_)) if kind != StoreKind::PendingBootstrap => {
-            match drive.get(&config.folder_id) {
+            match drive.get(&folder_id) {
                 Ok(folder) if !folder.trashed => note(
                     &name,
                     "the remote holds no store yet; the first upload creates it",
@@ -192,8 +248,7 @@ pub(crate) fn prepare(
                     return Err(Failure::refused(
                         Class::DriveFolder,
                         format!(
-                            "the Drive folder of remote {name} ({}) no longer exists; choose another with `zdrive remote auth --remote {name}`",
-                            config.folder_hint
+                            "the Drive folder of remote {name} ({folder_hint}) no longer exists; choose another with `zdrive remote auth --remote {name}`"
                         ),
                     ));
                 }
@@ -206,19 +261,25 @@ pub(crate) fn prepare(
         }
         Err(error) => return Err(refusal(&name, &error)),
     }
-    let state = RemoteState::open(&state_dir, &config.folder_id)
+    let state = RemoteState::open(state_dir, &folder_id)
         .map_err(|error| format!("remote {name}: {error}; the drive was not mounted"))?;
     // Offline, the leases are unreadable as well; fork detection still
-    // protects the remote once it is reachable.
+    // protects the remote once it is reachable. When bootstrapping, keep
+    // the advisory lease check bounded so it cannot stall the mount.
+    if online && drive.deadline().is_none() {
+        drive.set_retry_policy(policy.bounded(STARTUP_ATTEMPTS, STARTUP_RETRY_CAP));
+        drive.set_deadline(Some(Instant::now() + startup_deadline));
+    }
     let read_only = online
         .then(|| foreign_lease(&drive, &state, &name))
         .flatten();
+    drive.set_deadline(None);
     drive.set_retry_policy(policy.bounded(PUSH_ATTEMPTS, PUSH_RETRY_CAP));
     Ok(Prepared {
         name,
         display,
         drive,
-        folder_id: config.folder_id,
+        folder_id,
         state,
         passphrase,
         read_only,
@@ -684,7 +745,7 @@ impl Worker {
                             plan.failing = false;
                             plan.next_watch = Instant::now() + self.timing.watch;
                         }
-                        Err(error) => match self.classify(error) {
+                        Err(error) => match self.classify(error, false) {
                             Step::Halt(outcome) => return self.halt(outcome),
                             Step::Retry(error) => {
                                 if !plan.failing {
@@ -762,7 +823,7 @@ impl Worker {
                     shared.lock().uploaded = !report.up_to_date;
                     return Outcome::Synced(report.number);
                 }
-                Err(error) => match self.classify(error) {
+                Err(error) => match self.classify(error, true) {
                     Step::Halt(outcome) => return self.halt(outcome),
                     Step::Retry(error) => error,
                 },
@@ -809,13 +870,22 @@ impl Worker {
         }
     }
 
-    fn classify(&mut self, error: RemoteError) -> Step {
+    fn classify(&mut self, error: RemoteError, final_push: bool) -> Step {
         match error {
-            RemoteError::Network(_)
-            | RemoteError::Quota(_)
-            | RemoteError::Protocol(_)
-            | RemoteError::Denied(_)
-            | RemoteError::Local(_) => Step::Retry(error),
+            RemoteError::Network(_) | RemoteError::Quota(_) | RemoteError::Local(_) => {
+                Step::Retry(error)
+            }
+            // Keep retrying while mounted so restored folder permissions can
+            // recover during the session, but fail immediately on unmount
+            // instead of stalling up to FINAL_WAIT.
+            RemoteError::Denied(_) if final_push => Step::Halt(Outcome::Failed(format!(
+                "{error}; check the Drive folder's sharing permissions"
+            ))),
+            RemoteError::Denied(_) => Step::Retry(error),
+            RemoteError::Protocol(_) if final_push => {
+                Step::Halt(Outcome::Failed(error.to_string()))
+            }
+            RemoteError::Protocol(_) => Step::Retry(error),
             // Also raised for a colliding file id: only a remote that moved
             // past this replica blocks writes.
             RemoteError::Conflict(_) => match self.sync(sync::watch) {

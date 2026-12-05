@@ -4,7 +4,8 @@ use std::sync::atomic::Ordering;
 
 use super::*;
 use crate::fs::ZeroTrustFs;
-use crate::remote::fake::FakeDrive;
+use crate::remote::TestDir;
+use crate::remote::fake::{FakeDrive, Fault, Op};
 use crate::remote::gdrive::TokenSource;
 use crate::remote::sync::tests::{Env, PASSPHRASE, Store, content};
 use crate::v2;
@@ -359,6 +360,207 @@ fn only_a_fresh_lease_of_another_replica_mounts_read_only() {
     assert!(blocked(&ztfs));
     assert_eq!(replicator.finish(LIMIT), Outcome::ReadOnly);
     assert_eq!(replicator.report(&Outcome::ReadOnly), 0);
+}
+
+#[test]
+fn a_denied_folder_retries_while_mounted_and_halts_final_push_immediately() {
+    let env = Env::new();
+    let store = Store::origin("mount-denied");
+    env.push(&store).unwrap();
+    let ztfs = mount(&store);
+    let mut replicator = prepared(&env, &store)
+        .start_with(ztfs.inner.clone(), FAST)
+        .unwrap();
+    wait_until("the lease", || lease_states(&env) == ["active"]);
+
+    // While mounted, a view-only folder keeps retrying without blocking writes
+    // and recovers if permissions are restored during the session.
+    env.fake.set_capabilities(&env.folder, false, false, true);
+    edit(&ztfs, &content(9, 200));
+    let recovered = local_number(&store);
+    std::thread::sleep(FAST.max_retry * 2);
+    assert!(!remote_has(&env, recovered));
+    assert!(!blocked(&ztfs));
+
+    env.fake.set_capabilities(&env.folder, true, true, true);
+    wait_until("recovery after permissions return", || {
+        remote_has(&env, recovered)
+    });
+
+    // If the folder is still view-only on unmount, finish() halts immediately
+    // with Outcome::Failed instead of waiting for LIMIT.
+    env.fake.set_capabilities(&env.folder, false, false, true);
+    edit(&ztfs, &content(10, 250));
+    let unpushed = local_number(&store);
+    assert!(unpushed > recovered);
+    let started = Instant::now();
+    let outcome = replicator.finish(LIMIT);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "finish() stalled for {elapsed:?} on permanent Denied"
+    );
+    assert!(
+        matches!(
+            &outcome,
+            Outcome::Failed(reason)
+                if reason.contains("remote access denied")
+                    && reason.contains("sharing permissions")
+        ),
+        "{outcome:?}"
+    );
+    assert!(!blocked(&ztfs));
+    assert_eq!(replicator.report(&outcome), EXIT_UNSYNCED);
+}
+
+#[test]
+fn a_non_retryable_permission_error_halts_final_push_immediately() {
+    let env = Env::new();
+    let store = Store::origin("mount-protocol-denied");
+    env.push(&store).unwrap();
+    let ztfs = mount(&store);
+    let mut replicator = prepared(&env, &store)
+        .start_with(ztfs.inner.clone(), FAST)
+        .unwrap();
+    wait_until("the lease", || lease_states(&env) == ["active"]);
+
+    // Narrow OAuth scope (403 insufficientPermissions) maps to Protocol;
+    // finish() must halt on the first attempt rather than retrying for FINAL_WAIT.
+    for _ in 0..20 {
+        env.fake
+            .fault(Op::Multipart, Fault::Status(403, "insufficientPermissions"));
+    }
+    edit(&ztfs, &content(11, 200));
+    let started = Instant::now();
+    let outcome = replicator.finish(LIMIT);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "finish() stalled for {elapsed:?} on insufficientPermissions"
+    );
+    assert!(matches!(&outcome, Outcome::Failed(_)), "{outcome:?}");
+    assert!(
+        env.fake.pending_faults() >= 15,
+        "finish() retried non-retryable permission error; pending={}",
+        env.fake.pending_faults()
+    );
+    assert_eq!(replicator.report(&outcome), EXIT_UNSYNCED);
+}
+
+#[test]
+fn startup_catch_up_goes_offline_within_shared_deadline() {
+    let env = Env::new();
+    let store = Store::origin("mount-startup-deadline");
+    let base_gen = env.push(&store).unwrap().number;
+    let mut other = env.clone_store("mount-startup-deadline-other");
+    other.write("b.txt", content(5, 50));
+    env.push(&other).unwrap();
+
+    // Case 1: a stalled remote goes offline within the short catch-up deadline.
+    let state_root = TestDir::new("mount-startup-stalled-state");
+    let state_dir = state_root.path().join("state");
+    env.fake.set_delay(Some(Duration::from_secs(5)));
+    let started = Instant::now();
+    let prepared = prepare_with(
+        Startup {
+            name: name(),
+            folder_id: env.folder.clone(),
+            folder_hint: "ZeroTrust Drive",
+            kind: StoreKind::V2,
+            base: &store.base,
+            display: "test-store".to_string(),
+            passphrase: PASSPHRASE.to_string(),
+            state_dir: &state_dir,
+            startup_deadline: Duration::from_millis(350),
+        },
+        env.fake.client(),
+        || Ok(()),
+    )
+    .expect("stalled V2 catch-up must mount offline");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "stalled catch-up took {elapsed:?}"
+    );
+    assert_eq!(local_number(&store), base_gen);
+    assert_eq!(prepared.read_only, None);
+    assert!(prepared.drive.deadline().is_none());
+    assert_eq!(prepared.drive.retry_policy().attempts, PUSH_ATTEMPTS);
+
+    // Case 2: multiple individually-fast stages share one cumulative deadline.
+    let state_root = TestDir::new("mount-startup-multistage-state");
+    let state_dir = state_root.path().join("state");
+    env.fake.set_delay(Some(Duration::from_millis(160)));
+    let started = Instant::now();
+    let prepared = prepare_with(
+        Startup {
+            name: name(),
+            folder_id: env.folder.clone(),
+            folder_hint: "ZeroTrust Drive",
+            kind: StoreKind::V2,
+            base: &store.base,
+            display: "test-store".to_string(),
+            passphrase: PASSPHRASE.to_string(),
+            state_dir: &state_dir,
+            startup_deadline: Duration::from_millis(350),
+        },
+        env.fake.client(),
+        || Ok(()),
+    )
+    .expect("multi-stage slow V2 catch-up must mount offline at shared deadline");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "multi-stage catch-up took {elapsed:?}"
+    );
+    assert_eq!(local_number(&store), base_gen);
+    assert!(prepared.drive.deadline().is_none());
+    env.fake.set_delay(None);
+}
+
+#[test]
+fn bootstrap_uses_production_retry_policy_instead_of_startup_cap() {
+    let env = Env::new();
+    let origin = Store::origin("mount-bootstrap-origin");
+    env.push(&origin).unwrap();
+
+    // Queue more transient 503s than STARTUP_ATTEMPTS (3), plus a media delay
+    // longer than the short startup_deadline: bootstrap must keep its full
+    // retry policy and must not be cut off by the V2 catch-up deadline.
+    for _ in 0..=STARTUP_ATTEMPTS {
+        env.fake.fault(Op::List, Fault::Status(503, "backendError"));
+    }
+    env.fake
+        .fault(Op::Media, Fault::Delay(Duration::from_millis(120)));
+
+    let replica_dir = TestDir::new("mount-bootstrap-replica");
+    let base = replica_dir.path().join("store");
+    std::fs::create_dir(&base).unwrap();
+    let state_root = TestDir::new("mount-bootstrap-state");
+    let state_dir = state_root.path().join("state");
+    let prepared = prepare_with(
+        Startup {
+            name: name(),
+            folder_id: env.folder.clone(),
+            folder_hint: "ZeroTrust Drive",
+            kind: StoreKind::Absent,
+            base: &base,
+            display: "bootstrap-store".to_string(),
+            passphrase: PASSPHRASE.to_string(),
+            state_dir: &state_dir,
+            startup_deadline: Duration::from_millis(40),
+        },
+        env.fake.client(),
+        || Ok(()),
+    )
+    .expect("bootstrap must survive transient bursts under full retry policy");
+    assert_eq!(env.fake.pending_faults(), 0);
+    assert!(prepared.drive.deadline().is_none());
+    assert_eq!(prepared.drive.retry_policy().attempts, PUSH_ATTEMPTS);
+    assert_eq!(
+        Store::open(replica_dir, origin.key).contents(),
+        origin.contents()
+    );
 }
 
 /// Real Google Drive pacing: a commit reaches the server within seconds,

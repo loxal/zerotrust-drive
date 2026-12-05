@@ -81,6 +81,10 @@ pub(crate) enum Fault {
     ListLag,
     /// Forget the resumable session before handling the request.
     ExpireSession,
+    /// Wait this long before answering the request.
+    Delay(Duration),
+    /// Send headers at once, then wait this long before sending the body.
+    DelayBody(Duration),
 }
 
 /// A request the server receives but never answers, so a test can kill
@@ -149,6 +153,8 @@ struct State {
     foreign_location: bool,
     /// Every API request fails with 503, as during an outage.
     offline: bool,
+    /// Delay applied before answering every API request.
+    delay: Option<Duration>,
     /// `files.get` of My Drive's root answers 404, as under `drive.file`.
     root_hidden: bool,
     token_forms: Vec<BTreeMap<String, String>>,
@@ -197,6 +203,24 @@ impl State {
                 return false;
             };
             current = parent;
+        }
+        false
+    }
+
+    /// Whether the folder or any folder above it forbids writes.
+    fn effectively_read_only(&self, id: &str) -> bool {
+        let mut current = self.files.get(id);
+        for _ in 0..64 {
+            let Some(file) = current else {
+                return false;
+            };
+            if !file.can_edit {
+                return true;
+            }
+            current = file
+                .parents
+                .first()
+                .and_then(|parent| self.files.get(parent));
         }
         false
     }
@@ -443,6 +467,13 @@ impl State {
             {
                 return Reply::error(404, "notFound", "File not found.");
             }
+            if self.effectively_read_only(parent) {
+                return Reply::error(
+                    403,
+                    "insufficientParentPermissions",
+                    "The user does not have sufficient permissions for the parent folder.",
+                );
+            }
         }
         if let Some(limit) = self.quota_limit
             && self.usage() + content.len() as u64 > limit
@@ -671,6 +702,10 @@ impl FakeDrive {
 
     pub(crate) fn set_offline(&self, offline: bool) {
         self.lock().offline = offline;
+    }
+
+    pub(crate) fn set_delay(&self, delay: Option<Duration>) {
+        self.lock().delay = delay;
     }
 
     pub(crate) fn use_foreign_session_location(&self, foreign: bool) {
@@ -975,7 +1010,7 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
-fn write_reply(stream: &mut TcpStream, reply: &Reply, body_limit: Option<usize>) {
+fn write_head(stream: &mut TcpStream, reply: &Reply) {
     let mut head = format!("HTTP/1.1 {} {}\r\n", reply.status, reason(reply.status));
     for (name, value) in &reply.headers {
         head.push_str(&format!("{name}: {value}\r\n"));
@@ -984,13 +1019,43 @@ fn write_reply(stream: &mut TcpStream, reply: &Reply, body_limit: Option<usize>)
         "Content-Length: {}\r\nConnection: close\r\n\r\n",
         reply.body.len()
     ));
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.flush();
+}
+
+fn write_reply(stream: &mut TcpStream, reply: &Reply, body_limit: Option<usize>) {
+    write_head(stream, reply);
     let body = match body_limit {
         Some(limit) => &reply.body[..limit.min(reply.body.len())],
         None => &reply.body[..],
     };
-    let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(body);
     let _ = stream.flush();
+}
+
+/// Waits `duration` while watching for the client to close the socket.
+fn wait_or_closed(stream: &mut TcpStream, duration: Duration) -> bool {
+    let deadline = Instant::now() + duration;
+    let mut sink = [0u8; 64];
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return true;
+        };
+        if remaining.is_zero() {
+            return true;
+        }
+        let _ = stream.set_read_timeout(Some(remaining.min(Duration::from_millis(25))));
+        match stream.read(&mut sink) {
+            Ok(0) => return false,
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => return false,
+        }
+    }
 }
 
 fn classify(request: &Request) -> Option<(Op, Option<String>)> {
@@ -1073,6 +1138,15 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>, base: &str) {
             return;
         }
     }
+    if let Some(delay) = guard.delay
+        && !matches!(op, Op::Token | Op::DeviceCode | Op::Revoke)
+    {
+        drop(guard);
+        if !wait_or_closed(&mut stream, delay) {
+            return;
+        }
+        guard = state.lock().unwrap_or_else(|poison| poison.into_inner());
+    }
     if guard.offline && !matches!(op, Op::Token | Op::DeviceCode | Op::Revoke) {
         drop(guard);
         write_reply(
@@ -1113,6 +1187,14 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>, base: &str) {
                 guard.sessions.remove(session);
             }
         }
+        Some(Fault::Delay(delay)) => {
+            let delay = *delay;
+            drop(guard);
+            if !wait_or_closed(&mut stream, delay) {
+                return;
+            }
+            guard = state.lock().unwrap_or_else(|poison| poison.into_inner());
+        }
         _ => {}
     }
     let chunk_limit = match &fault {
@@ -1150,6 +1232,13 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>, base: &str) {
                 *first ^= 0xff;
             }
             write_reply(&mut stream, &reply, None);
+        }
+        Some(Fault::DelayBody(delay)) => {
+            write_head(&mut stream, &reply);
+            if wait_or_closed(&mut stream, delay) {
+                let _ = stream.write_all(&reply.body);
+                let _ = stream.flush();
+            }
         }
         _ => write_reply(&mut stream, &reply, None),
     }
@@ -1611,6 +1700,22 @@ fn handle(
                     "duplicate",
                     "A file already exists with the provided ID.",
                 );
+            }
+            let parents: Vec<String> = match metadata.get("parents").and_then(Value::as_array) {
+                Some(parents) => parents
+                    .iter()
+                    .filter_map(|parent| parent.as_str().map(|id| resolve(id).to_string()))
+                    .collect(),
+                None => vec![ROOT_REAL_ID.to_string()],
+            };
+            for parent in &parents {
+                if state.effectively_read_only(parent) {
+                    return Reply::error(
+                        403,
+                        "insufficientParentPermissions",
+                        "The user does not have sufficient permissions for the parent folder.",
+                    );
+                }
             }
             open_session(state, base, metadata, size, None)
         }

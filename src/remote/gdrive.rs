@@ -13,13 +13,13 @@ use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use ureq::Body;
 use ureq::http::Response;
+use ureq::{Body, RequestExt};
 
 use super::format::MARKER_NAME;
 use super::format::valid_file_id;
@@ -154,22 +154,41 @@ impl Pacer {
             .map_or(now, |start| start.max(now))
     }
 
-    fn reserve(slot: &Mutex<Instant>, interval: Duration, burst: u32) {
+    fn reserve(
+        slot: &Mutex<Instant>,
+        interval: Duration,
+        burst: u32,
+        deadline: Option<Instant>,
+    ) -> bool {
+        let now = Instant::now();
+        if deadline.is_some_and(|limit| now >= limit) {
+            return false;
+        }
         let start = {
             let mut slot = slot.lock().unwrap_or_else(|poison| poison.into_inner());
-            Self::admit(&mut slot, Instant::now(), interval, burst)
+            let mut candidate = *slot;
+            let next = Self::admit(&mut candidate, now, interval, burst);
+            if deadline.is_some_and(|limit| next >= limit) {
+                return false;
+            }
+            *slot = candidate;
+            next
         };
         let now = Instant::now();
         if start > now {
+            if deadline.is_some_and(|limit| start >= limit) {
+                return false;
+            }
             std::thread::sleep(start - now);
         }
+        deadline.is_none_or(|limit| Instant::now() < limit)
     }
 
-    fn wait(&self, policy: &RetryPolicy, write: bool) {
-        if write {
-            Self::reserve(&self.next_write, policy.write_interval, 1);
+    fn wait(&self, policy: &RetryPolicy, write: bool, deadline: Option<Instant>) -> bool {
+        if write && !Self::reserve(&self.next_write, policy.write_interval, 1, deadline) {
+            return false;
         }
-        Self::reserve(&self.next_any, policy.min_interval, policy.burst);
+        Self::reserve(&self.next_any, policy.min_interval, policy.burst, deadline)
     }
 }
 
@@ -546,7 +565,34 @@ enum SessionStatus {
     Expired,
 }
 
-pub(crate) fn http_agent() -> ureq::Agent {
+/// Clamps each HTTP exchange (and its body read) to the client's active
+/// operation deadline while keeping the agent's connection pool intact.
+struct DeadlineMiddleware(Arc<Mutex<Option<Instant>>>);
+
+impl ureq::middleware::Middleware for DeadlineMiddleware {
+    fn handle(
+        &self,
+        request: ureq::http::Request<ureq::SendBody>,
+        next: ureq::middleware::MiddlewareNext,
+    ) -> Result<Response<Body>, ureq::Error> {
+        let deadline = *self.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        let Some(deadline) = deadline else {
+            return next.handle(request);
+        };
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(ureq::Error::Timeout(ureq::Timeout::Global));
+        };
+        if remaining.is_zero() {
+            return Err(ureq::Error::Timeout(ureq::Timeout::Global));
+        }
+        let Some(config) = request.middleware_config() else {
+            return Err(ureq::Error::Timeout(ureq::Timeout::Global));
+        };
+        next.handle(config.timeout_global(Some(remaining)).build())
+    }
+}
+
+fn http_agent_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
     ureq::Agent::config_builder()
         .http_status_as_error(false)
         // Resumable uploads answer 308 without a Location; never follow it.
@@ -556,6 +602,15 @@ pub(crate) fn http_agent() -> ureq::Agent {
         .timeout_recv_response(Some(Duration::from_secs(120)))
         .timeout_send_body(Some(Duration::from_secs(600)))
         .timeout_recv_body(Some(Duration::from_secs(600)))
+}
+
+pub(crate) fn http_agent() -> ureq::Agent {
+    http_agent_config().build().new_agent()
+}
+
+fn http_agent_with_deadline(deadline: Arc<Mutex<Option<Instant>>>) -> ureq::Agent {
+    http_agent_config()
+        .middleware(DeadlineMiddleware(deadline))
         .build()
         .new_agent()
 }
@@ -584,6 +639,11 @@ fn retry_after(response: &Response<Body>) -> Option<Duration> {
 fn classify(op: &str, result: Result<Response<Body>, ureq::Error>) -> Outcome {
     let mut response = match result {
         Ok(response) => response,
+        Err(ureq::Error::Timeout(ureq::Timeout::Global)) => {
+            return Outcome::Fail(RemoteError::Network(format!(
+                "{op}: operation deadline exceeded"
+            )));
+        }
         Err(error) => return Outcome::Retry(format!("{op}: {error}"), None, "network"),
     };
     let status = response.status().as_u16();
@@ -686,6 +746,9 @@ fn parse_json<T: DeserializeOwned>(op: &str, mut response: Response<Body>) -> St
                 "{op}: unexpected response: {error}"
             ))),
         },
+        Err(ureq::Error::Timeout(ureq::Timeout::Global)) => Step::Fail(RemoteError::Network(
+            format!("{op}: operation deadline exceeded"),
+        )),
         Err(error) => Step::Retry(format!("{op}: read response: {error}")),
     }
 }
@@ -719,6 +782,7 @@ pub(crate) struct GoogleDrive {
     tokens: Box<dyn TokenSource>,
     cached: Mutex<Option<(String, Instant)>>,
     policy: RetryPolicy,
+    deadline: Arc<Mutex<Option<Instant>>>,
     pacer: Pacer,
     multipart_limit: u64,
     chunk: u64,
@@ -737,12 +801,14 @@ impl GoogleDrive {
         tokens: Box<dyn TokenSource>,
         policy: RetryPolicy,
     ) -> Self {
+        let deadline = Arc::new(Mutex::new(None));
         Self {
-            agent: http_agent(),
+            agent: http_agent_with_deadline(Arc::clone(&deadline)),
             api_base: api_base.trim_end_matches('/').to_string(),
             tokens,
             cached: Mutex::new(None),
             policy,
+            deadline,
             pacer: Pacer::new(),
             multipart_limit: MULTIPART_LIMIT,
             chunk: UPLOAD_CHUNK,
@@ -757,6 +823,51 @@ impl GoogleDrive {
     /// Applies to every later request.
     pub(crate) fn set_retry_policy(&mut self, policy: RetryPolicy) {
         self.policy = policy;
+    }
+
+    /// Sets or clears a shared wall-clock deadline across subsequent requests
+    /// and retries; `None` restores unbounded per-request timeouts.
+    pub(crate) fn set_deadline(&mut self, deadline: Option<Instant>) {
+        *self
+            .deadline
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = deadline;
+    }
+
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        *self
+            .deadline
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn deadline_exceeded(&self) -> bool {
+        self.deadline().is_some_and(|limit| Instant::now() >= limit)
+    }
+
+    /// Sleeps `delay` before a retry unless the operation deadline leaves no
+    /// room for another attempt; returns `false` when the budget is spent.
+    fn sleep_before_retry(
+        &self,
+        class: RequestClass,
+        reason: &'static str,
+        delay: Duration,
+    ) -> bool {
+        let delay = match self.deadline() {
+            Some(limit) => {
+                let Some(remaining) = limit.checked_duration_since(Instant::now()) else {
+                    return false;
+                };
+                if remaining.is_zero() || delay >= remaining {
+                    return false;
+                }
+                delay
+            }
+            None => delay,
+        };
+        telemetry::retry(class, reason, delay);
+        std::thread::sleep(delay);
+        !self.deadline_exceeded()
     }
 
     /// Smaller upload thresholds let tests exercise multi-chunk sessions.
@@ -817,18 +928,42 @@ impl GoogleDrive {
     where
         S: FnMut(&ureq::Agent, &str) -> Result<Response<Body>, ureq::Error>,
     {
+        let deadline = self.deadline();
         let queued = Instant::now();
-        self.pacer.wait(&self.policy, write);
+        if !self.pacer.wait(&self.policy, write, deadline) {
+            return (
+                Outcome::Fail(RemoteError::Network(format!(
+                    "{op}: operation deadline exceeded"
+                ))),
+                String::new(),
+            );
+        }
         let paced = queued.elapsed();
         let authorizing = Instant::now();
         let bearer = match self.bearer() {
             Ok(bearer) => bearer,
             Err(RemoteError::Network(detail)) => {
+                if self.deadline_exceeded() {
+                    return (
+                        Outcome::Fail(RemoteError::Network(format!(
+                            "{detail} (operation deadline exceeded)"
+                        ))),
+                        String::new(),
+                    );
+                }
                 return (Outcome::Retry(detail, None, "network"), String::new());
             }
             Err(error) => return (Outcome::Fail(error), String::new()),
         };
         let token_wait = authorizing.elapsed();
+        if self.deadline_exceeded() {
+            return (
+                Outcome::Fail(RemoteError::Network(format!(
+                    "{op}: operation deadline exceeded"
+                ))),
+                bearer,
+            );
+        }
         let started = Instant::now();
         let sent = send(&self.agent, &bearer);
         let status = sent
@@ -872,6 +1007,11 @@ impl GoogleDrive {
         let mut attempt = 0u32;
         let mut tries = 0u32;
         loop {
+            if self.deadline_exceeded() {
+                return Err(RemoteError::Network(format!(
+                    "{op}: operation deadline exceeded"
+                )));
+            }
             tries += 1;
             let (outcome, bearer) = self.attempt(op, write, tries, &mut send);
             let detail = match outcome {
@@ -898,12 +1038,22 @@ impl GoogleDrive {
                     detail.0
                 )));
             }
+            if self.deadline_exceeded() {
+                return Err(RemoteError::Network(format!(
+                    "{} (operation deadline exceeded)",
+                    detail.0
+                )));
+            }
             let delay = detail
                 .1
                 .map(|after| after.min(self.policy.cap))
                 .unwrap_or_else(|| self.policy.delay(attempt));
-            telemetry::retry(request_class(op), detail.2, delay);
-            std::thread::sleep(delay);
+            if !self.sleep_before_retry(request_class(op), detail.2, delay) {
+                return Err(RemoteError::Network(format!(
+                    "{} (operation deadline exceeded)",
+                    detail.0
+                )));
+            }
         }
     }
 
@@ -1567,6 +1717,11 @@ impl GoogleDrive {
         let mut tries = 0u32;
         let mut chunk = Vec::new();
         loop {
+            if self.deadline_exceeded() {
+                return Err(RemoteError::Network(
+                    "upload chunk: operation deadline exceeded".to_string(),
+                ));
+            }
             let len = self.chunk.min(size - offset);
             if len == 0 {
                 // Everything was acknowledged but no metadata was returned yet.
@@ -1631,9 +1786,19 @@ impl GoogleDrive {
                     detail.0
                 )));
             }
+            if self.deadline_exceeded() {
+                return Err(RemoteError::Network(format!(
+                    "{} (operation deadline exceeded)",
+                    detail.0
+                )));
+            }
             let delay = self.policy.delay(failures);
-            telemetry::retry(RequestClass::Upload, detail.1, delay);
-            std::thread::sleep(delay);
+            if !self.sleep_before_retry(RequestClass::Upload, detail.1, delay) {
+                return Err(RemoteError::Network(format!(
+                    "{} (operation deadline exceeded)",
+                    detail.0
+                )));
+            }
             offset = match self.query_session(session, size)? {
                 SessionStatus::Offset(confirmed) if confirmed <= size => confirmed,
                 SessionStatus::Offset(_) => {
@@ -1748,6 +1913,12 @@ impl GoogleDrive {
         let url = self.url(&format!("/drive/v3/files/{}", file.id));
         let mut failures = 0u32;
         while have < size {
+            if self.deadline_exceeded() {
+                return Err(RemoteError::Network(format!(
+                    "download {}: operation deadline exceeded",
+                    file.name
+                )));
+            }
             output.seek(SeekFrom::Start(have))?;
             let range = format!("bytes={have}-{}", size - 1);
             let start = have;
@@ -1786,6 +1957,12 @@ impl GoogleDrive {
                 )));
             }
             if let Some(CopyFailure::Read(error)) = copied.1 {
+                if self.deadline_exceeded() {
+                    return Err(RemoteError::Network(format!(
+                        "download {}: operation deadline exceeded ({error})",
+                        file.name
+                    )));
+                }
                 if copied.0 == 0 {
                     failures += 1;
                     if failures >= self.policy.attempts {
@@ -1795,8 +1972,12 @@ impl GoogleDrive {
                         )));
                     }
                     let delay = self.policy.delay(failures);
-                    telemetry::retry(RequestClass::Download, "body", delay);
-                    std::thread::sleep(delay);
+                    if !self.sleep_before_retry(RequestClass::Download, "body", delay) {
+                        return Err(RemoteError::Network(format!(
+                            "download {}: operation deadline exceeded ({error})",
+                            file.name
+                        )));
+                    }
                 } else {
                     failures = 0;
                 }
@@ -3033,5 +3214,107 @@ mod tests {
         let tighter = policy.bounded(10, Duration::from_secs(64));
         assert_eq!(tighter.attempts, 3);
         assert_eq!(tighter.cap, Duration::from_secs(4));
+    }
+
+    #[test]
+    fn operation_deadline_bounds_stalled_request_regardless_of_attempt_budget() {
+        let fake = FakeDrive::start();
+        fake.set_delay(Some(Duration::from_secs(5)));
+        let mut policy = FakeDrive::fast_policy();
+        policy.attempts = 10;
+        let mut drive = GoogleDrive::with_endpoint(fake.base_url(), fake.tokens(), policy);
+        drive.set_deadline(Some(Instant::now() + Duration::from_millis(350)));
+
+        let started = Instant::now();
+        let result = drive.list(ROOT_ID, false);
+        let elapsed = started.elapsed();
+        assert!(matches!(result, Err(RemoteError::Network(_))), "{result:?}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "stalled request took {elapsed:?}"
+        );
+        assert_eq!(fake.count(Op::List), 1);
+
+        // Clearing the deadline and delay restores normal requests.
+        fake.set_delay(None);
+        drive.set_deadline(None);
+        assert!(drive.list(ROOT_ID, false).unwrap().is_empty());
+    }
+
+    #[test]
+    fn operation_deadline_caps_retries_and_spans_multiple_calls() {
+        let fake = FakeDrive::start();
+        fake.set_delay(Some(Duration::from_millis(120)));
+        let mut policy = FakeDrive::fast_policy();
+        policy.attempts = 10;
+        for _ in 0..policy.attempts {
+            fake.fault(Op::List, Fault::Status(503, "backendError"));
+        }
+        let mut drive = GoogleDrive::with_endpoint(fake.base_url(), fake.tokens(), policy);
+        drive.set_deadline(Some(Instant::now() + Duration::from_millis(350)));
+
+        let started = Instant::now();
+        let result = drive.list(ROOT_ID, false);
+        let elapsed = started.elapsed();
+        assert!(matches!(result, Err(RemoteError::Network(_))), "{result:?}");
+        assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
+        let attempts_used = fake.count(Op::List);
+        assert!(
+            attempts_used > 0 && attempts_used < policy.attempts as usize,
+            "expected deadline to stop retries before attempt budget, got {attempts_used}"
+        );
+
+        // A follow-up call under the same expired deadline fails at once with no HTTP traffic.
+        let follow_up_start = Instant::now();
+        let second = drive.get(ROOT_ID);
+        assert!(matches!(second, Err(RemoteError::Network(_))), "{second:?}");
+        assert!(follow_up_start.elapsed() < Duration::from_millis(100));
+        assert_eq!(fake.count(Op::Get), 0);
+    }
+
+    #[test]
+    fn operation_deadline_bounds_download_body_and_resumable_upload() {
+        let fake = FakeDrive::start();
+        let bytes = pattern(4096);
+        let id = fake.insert(ROOT_ID, "slow.zpk", None, &bytes);
+        let mut drive = fake.client().with_upload_sizes(1024, 256 << 10);
+        let file = drive.get(&id).unwrap();
+
+        // Stalled response body during download_to.
+        let dir = crate::remote::TestDir::new("deadline-download");
+        let dest = dir.path().join("slow.zpk");
+        fake.fault(Op::Media, Fault::DelayBody(Duration::from_secs(5)));
+        drive.set_deadline(Some(Instant::now() + Duration::from_millis(350)));
+        let started = Instant::now();
+        let download = drive.download_to(&file, &dest);
+        assert!(
+            matches!(download, Err(RemoteError::Network(_))),
+            "{download:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "download_to took {:?}",
+            started.elapsed()
+        );
+
+        // Stalled chunk during send_session.
+        drive.set_deadline(None);
+        let upload_bytes = pattern((256 << 10) + 17);
+        let (_dir, source) = temp_file(&upload_bytes);
+        let mut checkpoint = UploadCheckpoint {
+            file_id: drive.generate_ids(1).unwrap().remove(0),
+            session_uri: None,
+        };
+        fake.fault(Op::Chunk, Fault::Delay(Duration::from_secs(5)));
+        drive.set_deadline(Some(Instant::now() + Duration::from_millis(350)));
+        let started = Instant::now();
+        let upload =
+            drive.upload_file(ROOT_ID, "up.zpk", &source, &mut checkpoint, &mut |_| Ok(()));
+        assert!(matches!(upload, Err(RemoteError::Network(_))), "{upload:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "upload_file took {:?}",
+            started.elapsed()
+        );
     }
 }
