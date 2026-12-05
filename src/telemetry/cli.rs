@@ -107,7 +107,7 @@ pub(crate) fn execute(
 ) -> Result<String, Failure> {
     let root = paths.state.join(DIR_NAME);
     match command {
-        TelemetryCommand::Status => status(paths, &root, env),
+        TelemetryCommand::Status => status(paths, &root, env, now_ms),
         TelemetryCommand::Report {
             since,
             json,
@@ -139,16 +139,17 @@ pub(crate) fn execute(
                 Some(Level::Full) => Level::Full,
                 _ => Level::Standard,
             };
-            set_level(paths, env, level)
+            set_level(paths, env, level, now_ms)
         }
-        TelemetryCommand::Off => set_level(paths, env, Level::Off),
-        TelemetryCommand::Level { level } => set_level(paths, env, level),
+        TelemetryCommand::Off => set_level(paths, env, Level::Off, now_ms),
+        TelemetryCommand::Level { level } => set_level(paths, env, level, now_ms),
         TelemetryCommand::Purge { yes } => purge(&root, yes),
     }
 }
 
-fn status(paths: &Paths, root: &Path, env: Option<&str>) -> Result<String, Failure> {
+fn status(paths: &Paths, root: &Path, env: Option<&str>, now_ms: u64) -> Result<String, Failure> {
     let (level, source) = resolve_level(None, env, &paths.config)?;
+    let (removed, _) = writer::sweep_expired(&paths.state, system::utc_day(now_ms));
     let source = match source {
         LevelSource::Config => format!(
             "{} {}",
@@ -179,6 +180,9 @@ fn status(paths: &Paths, root: &Path, env: Option<&str>) -> Result<String, Failu
             human_bytes(bytes)
         ));
     }
+    if removed > 0 {
+        out.push_str(&format!("removed {removed} expired telemetry file(s)\n"));
+    }
     out.push_str(&format!(
         "retention: {RETENTION_DAYS} days; cap per instance {} at standard, {} at full\n",
         human_bytes(Level::Standard.cap_bytes()),
@@ -206,8 +210,14 @@ pub(crate) fn stored_bytes(state_dir: &Path) -> Result<u64, String> {
     Ok(total)
 }
 
-fn set_level(paths: &Paths, env: Option<&str>, level: Level) -> Result<String, Failure> {
+fn set_level(
+    paths: &Paths,
+    env: Option<&str>,
+    level: Level,
+    now_ms: u64,
+) -> Result<String, Failure> {
     save_config_level(&paths.config, level)?;
+    let (removed, _) = writer::sweep_expired(&paths.state, system::utc_day(now_ms));
     let mut out = format!(
         "telemetry level set to {} in {}; a running zdrive keeps its level until it restarts\n",
         level.as_str(),
@@ -227,6 +237,9 @@ fn set_level(paths: &Paths, env: Option<&str>, level: Level) -> Result<String, F
     }
     if level == Level::Off {
         out.push_str("existing telemetry is kept; delete it with: zdrive telemetry purge --yes\n");
+    }
+    if removed > 0 {
+        out.push_str(&format!("removed {removed} expired telemetry file(s)\n"));
     }
     Ok(out)
 }

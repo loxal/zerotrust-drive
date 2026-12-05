@@ -209,6 +209,8 @@ pub(crate) fn start_telemetry(options: &RunOptions, mode: &'static str, remote_k
     let started = remote::config::Paths::from_env()
         .map_err(|error| error.to_string())
         .and_then(|paths| {
+            let today = telemetry::system::utc_day(telemetry::system::now_ms());
+            let _ = telemetry::sweep_expired(&paths.state, today);
             let env = std::env::var(telemetry::ENV_VAR).ok();
             let (level, _) =
                 telemetry::resolve_level(options.telemetry, env.as_deref(), &paths.config)?;

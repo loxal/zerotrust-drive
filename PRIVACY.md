@@ -113,7 +113,9 @@ email address.
 **Where and how long.** Records are kept in
 `$XDG_STATE_HOME/zerotrust-drive/telemetry/` (by default
 `~/.local/state/zerotrust-drive/telemetry/`) for 30 days, capped at 64 MiB per
-instance at `standard` and 256 MiB at `full`.
+instance at `standard` and 256 MiB at `full`. Expired records of every instance
+are deleted whenever zdrive starts or a telemetry command runs, also while
+telemetry is off.
 
 **Opting out.** Any one of these turns telemetry off:
 

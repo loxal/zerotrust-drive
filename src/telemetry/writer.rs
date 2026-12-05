@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use super::{Level, Options, Record, Shared, system};
+use super::{DIR_NAME, Level, Options, RETENTION_DAYS, Record, Shared, system, tar};
 
 pub(crate) enum Message {
     Line {
@@ -283,6 +283,36 @@ pub(crate) fn day_files(dir: &Path) -> std::io::Result<Vec<(i64, PathBuf, u64)>>
     }
     files.sort();
     Ok(files)
+}
+
+/// Deletes expired day files across every instance below `state_dir`.
+/// Returns `(removed, errors)`; errors are counted and never propagated.
+pub(crate) fn sweep_expired(state_dir: &Path, today: i64) -> (usize, usize) {
+    let dirs = match tar::instance_dirs(&state_dir.join(DIR_NAME)) {
+        Ok(dirs) => dirs,
+        Err(_) => return (0, 1),
+    };
+    let mut removed = 0usize;
+    let mut errors = 0usize;
+    for (_, dir) in dirs {
+        let files = match day_files(&dir) {
+            Ok(files) => files,
+            Err(_) => {
+                errors += 1;
+                continue;
+            }
+        };
+        for (day, path, _) in files {
+            if day < today && today.saturating_sub(day) > RETENTION_DAYS {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => removed += 1,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => errors += 1,
+                }
+            }
+        }
+    }
+    (removed, errors)
 }
 
 fn ensure_private_dir(path: &Path) -> std::io::Result<()> {

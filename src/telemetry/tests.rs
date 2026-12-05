@@ -302,6 +302,130 @@ fn files_rotate_by_utc_day_and_expire_after_thirty_days() {
 }
 
 #[test]
+fn expired_telemetry_of_every_instance_is_swept_even_when_off() {
+    let dir = TestDir::new("telemetry-sweep");
+    let state = dir.path().join("state");
+    let root = state.join(DIR_NAME);
+    let today = system::days_from_civil(2026, 12, 5);
+
+    // Missing telemetry root counts as zero removed and zero errors.
+    assert_eq!(sweep_expired(&state, today), (0, 0));
+
+    let instance_a = root.join("a");
+    let instance_b = root.join("b");
+    let invalid_dir = root.join("Not An Instance");
+    for d in [&instance_a, &instance_b, &invalid_dir] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    let expired_a = instance_a.join(system::day_file_name(today - 40));
+    let recent_a = instance_a.join(system::day_file_name(today - 1));
+    let boundary_a = instance_a.join(system::day_file_name(today - RETENTION_DAYS));
+    let today_a = instance_a.join(system::day_file_name(today));
+    let future_a = instance_a.join(system::day_file_name(today + 2));
+    let non_day_a = instance_a.join("notes.txt");
+
+    let expired_b = instance_b.join(system::day_file_name(today - 40));
+    let recent_b = instance_b.join(system::day_file_name(today - 1));
+
+    let expired_invalid = invalid_dir.join(system::day_file_name(today - 40));
+
+    for path in [
+        &expired_a,
+        &recent_a,
+        &boundary_a,
+        &today_a,
+        &future_a,
+        &non_day_a,
+        &expired_b,
+        &recent_b,
+        &expired_invalid,
+    ] {
+        std::fs::write(path, b"{}\n").unwrap();
+    }
+
+    assert_eq!(sweep_expired(&state, today), (2, 0));
+    assert!(!expired_a.exists());
+    assert!(!expired_b.exists());
+    assert!(recent_a.exists());
+    assert!(recent_b.exists());
+    assert!(boundary_a.exists());
+    assert!(today_a.exists());
+    assert!(future_a.exists());
+    assert!(non_day_a.exists());
+    assert!(expired_invalid.exists());
+    assert!(instance_a.is_dir());
+    assert!(instance_b.is_dir());
+
+    // An unusable telemetry root counts an error without propagating it.
+    let blocked_state = dir.path().join("blocked");
+    std::fs::create_dir_all(&blocked_state).unwrap();
+    std::fs::write(blocked_state.join(DIR_NAME), b"not a dir").unwrap();
+    assert_eq!(sweep_expired(&blocked_state, today), (0, 1));
+}
+
+#[test]
+fn telemetry_status_and_off_sweep_expired_files_across_instances() {
+    let dir = TestDir::new("telemetry-cli-sweep");
+    let paths = crate::remote::config::Paths {
+        config: dir.path().join("config").join("zerotrust-drive"),
+        state: dir.path().join("state").join("zerotrust-drive"),
+        data: dir.path().join("data").join("zerotrust-drive"),
+    };
+    let root = paths.state.join(DIR_NAME);
+    let today = system::days_from_civil(2026, 12, 5);
+    let now_ms = (today as u64) * DAY_MS + 1_000;
+
+    let removed_service = root.join("removed-service");
+    let only_old = root.join("only-old");
+    std::fs::create_dir_all(&removed_service).unwrap();
+    std::fs::create_dir_all(&only_old).unwrap();
+
+    let expired_1 = removed_service.join(system::day_file_name(today - 40));
+    let recent_1 = removed_service.join(system::day_file_name(today - 1));
+    let expired_2 = only_old.join(system::day_file_name(today - 50));
+    std::fs::write(&expired_1, vec![b'x'; 64]).unwrap();
+    std::fs::write(&recent_1, vec![b'y'; 10]).unwrap();
+    std::fs::write(&expired_2, vec![b'z'; 64]).unwrap();
+
+    let off = cli::execute(TelemetryCommand::Off, &paths, None, now_ms).unwrap();
+    assert!(off.contains("removed 2 expired telemetry file(s)"), "{off}");
+    assert!(!expired_1.exists());
+    assert!(!expired_2.exists());
+    assert!(recent_1.exists());
+    assert!(removed_service.is_dir());
+    assert!(only_old.is_dir());
+    assert_eq!(stored_bytes(&paths.state).unwrap(), 10);
+
+    // Prints nothing new when nothing expired.
+    let off_again = cli::execute(TelemetryCommand::Off, &paths, None, now_ms).unwrap();
+    assert!(!off_again.contains("expired telemetry file"), "{off_again}");
+
+    // Even with telemetry off, `status` sweeps before computing stored bytes.
+    let expired_3 = only_old.join(system::day_file_name(today - 35));
+    std::fs::write(&expired_3, vec![b'w'; 64]).unwrap();
+    let status = cli::execute(TelemetryCommand::Status, &paths, None, now_ms).unwrap();
+    assert!(status.starts_with("telemetry: off"), "{status}");
+    assert!(status.contains("only-old: 0 files, 0 B"), "{status}");
+    assert!(
+        status.contains("removed-service: 1 files, 10 B"),
+        "{status}"
+    );
+    assert!(
+        status.contains("removed 1 expired telemetry file(s)"),
+        "{status}"
+    );
+    assert!(!expired_3.exists());
+    assert_eq!(stored_bytes(&paths.state).unwrap(), 10);
+
+    let status_again = cli::execute(TelemetryCommand::Status, &paths, None, now_ms).unwrap();
+    assert!(
+        !status_again.contains("expired telemetry file"),
+        "{status_again}"
+    );
+}
+
+#[test]
 fn the_size_cap_deletes_the_oldest_files_first_and_then_drops() {
     const CAP: u64 = 8 << 10;
     let telemetry = TestTelemetry::start_with(Level::Standard, options(CAP));

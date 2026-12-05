@@ -26,6 +26,7 @@ mod writer;
 
 pub(crate) use cli::{TelemetryCommand, human_bytes, run, stored_bytes};
 pub(crate) use system::kernel_release;
+pub(crate) use writer::sweep_expired;
 
 use std::cell::Cell;
 use std::path::Path;
