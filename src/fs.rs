@@ -79,6 +79,10 @@ struct V2DirtyFile {
     /// the overlay is materialized.
     discard_from: Option<u64>,
     chunks: BTreeMap<u64, Vec<u8>>,
+    /// Canonical digests of untouched base chunks from `base_root` (valid only
+    /// for chunks strictly before any `discard_from` shrink) so flushing an
+    /// identical rewrite avoids emitting new immutable objects.
+    base_chunk_digests: BTreeMap<u64, [u8; 32]>,
 }
 
 impl V2DirtyFile {
@@ -89,12 +93,22 @@ impl V2DirtyFile {
             logical_size: base_size,
             discard_from: None,
             chunks: BTreeMap::new(),
+            base_chunk_digests: BTreeMap::new(),
         }
     }
 
     fn visible_base_size(&self) -> u64 {
         self.base_size
             .min(self.discard_from.unwrap_or(self.base_size))
+    }
+
+    fn untouched_base_chunk_digest(&self, chunk_index: u64, base_chunk: &[u8]) -> Option<[u8; 32]> {
+        let visible = self.visible_base_size();
+        if visible == self.base_size || chunk_index < visible / v2::CHUNK_SIZE as u64 {
+            Some(v2::canonical_chunk_digest(base_chunk))
+        } else {
+            None
+        }
     }
 
     fn missing_chunks(&self, first: u64, last: u64) -> usize {
@@ -185,11 +199,12 @@ impl V2DirtyFile {
                 continue;
             }
             let mut chunk = self.load_visible_base_chunk(base_path, key, chunk_index)?;
+            let base_digest = self.untouched_base_chunk_digest(chunk_index, &chunk);
             if chunk.len() < required_len {
                 Self::reserve_compact_chunk(&mut chunk, required_len)?;
                 chunk.resize(required_len, 0);
             }
-            staged.push((chunk_index, chunk));
+            staged.push((chunk_index, chunk, base_digest));
         }
         for &(chunk_index, required_len) in &required_lengths {
             let Some(chunk) = self.chunks.get_mut(&chunk_index) else {
@@ -200,8 +215,11 @@ impl V2DirtyFile {
             }
         }
         let inserted = staged.len();
-        for (chunk_index, chunk) in staged {
+        for (chunk_index, chunk, base_digest) in staged {
             self.chunks.insert(chunk_index, chunk);
+            if let Some(digest) = base_digest {
+                self.base_chunk_digests.insert(chunk_index, digest);
+            }
         }
         for &(chunk_index, required_len) in &required_lengths {
             let chunk = self
@@ -246,6 +264,13 @@ impl V2DirtyFile {
         let first_removed = new_size.div_ceil(v2::CHUNK_SIZE as u64);
         let before = self.chunks.len();
         self.chunks.retain(|chunk, _| *chunk < first_removed);
+        self.base_chunk_digests
+            .retain(|chunk, _| *chunk < first_removed);
+        let visible_base = self.visible_base_size();
+        if visible_base < self.base_size {
+            let boundary = visible_base / v2::CHUNK_SIZE as u64;
+            self.base_chunk_digests.retain(|chunk, _| *chunk < boundary);
+        }
         if new_size != 0 {
             let last = (new_size - 1) / v2::CHUNK_SIZE as u64;
             let tail = (new_size % v2::CHUNK_SIZE as u64) as usize;
@@ -2824,23 +2849,7 @@ impl ZeroTrustFs {
                 "v2 mount has no pinned immutable namespace",
             )
         })?;
-        let mut root = dirty.base_root.clone();
-        let mut size = dirty.base_size;
-
-        if let Some(discard_from) = dirty.discard_from
-            && discard_from < size
-        {
-            root = v2::truncate_file_with_pin(
-                &self.inner.base_path,
-                &key,
-                &root,
-                size,
-                discard_from,
-                Some(namespace_pin),
-            )?;
-            size = discard_from;
-        }
-
+        let mut updates = Vec::with_capacity(dirty.chunks.len());
         for (&chunk_index, chunk) in &dirty.chunks {
             let offset = chunk_index
                 .checked_mul(v2::CHUNK_SIZE as u64)
@@ -2854,31 +2863,23 @@ impl ZeroTrustFs {
                     .min(v2::CHUNK_SIZE as u64),
             )
             .map_err(|_| std::io::Error::from_raw_os_error(libc::EFBIG))?;
-            if len != 0 {
-                (root, size) = v2::write_file_range_with_pin(
-                    &self.inner.base_path,
-                    &key,
-                    &root,
-                    size,
-                    offset,
-                    &chunk[..len],
-                    Some(namespace_pin),
-                )?;
-            }
+            updates.push(v2::DirtyChunkUpdate {
+                chunk_index,
+                bytes: &chunk[..len],
+                base_canonical_digest: dirty.base_chunk_digests.get(&chunk_index).copied(),
+            });
         }
-
-        if size != dirty.logical_size {
-            root = v2::truncate_file_with_pin(
-                &self.inner.base_path,
-                &key,
-                &root,
-                size,
-                dirty.logical_size,
-                Some(namespace_pin),
-            )?;
-            size = dirty.logical_size;
-        }
-        Ok((root, size))
+        v2::write_file_chunks_with_pin(
+            &self.inner.base_path,
+            &key,
+            &dirty.base_root,
+            dirty.base_size,
+            dirty.logical_size,
+            dirty.discard_from,
+            updates,
+            v2::ObjectDurability::Deferred,
+            Some(namespace_pin),
+        )
     }
 
     /// Read a v2 range through the pending overlay. One bounded response and
@@ -9818,5 +9819,307 @@ mod tests {
             reopened.read_v2_inode_range(small, 0, 16).unwrap(),
             b"gen-6"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn v2_overlay_flush_of_16_dirty_chunks_batches_objects_and_sync_barrier() {
+        use crate::fault::{DurabilityEvent, FaultInjectionGuard};
+
+        let dir = crate::remote::TestDir::new("v2-batched-16-chunk-flush");
+        let mut ztfs = ZeroTrustFs::new_v2("pw", dir.path().to_path_buf());
+        ztfs.stop_debounce_thread_for_test();
+        let ino = add_v2_file(&ztfs, "sixteen.bin");
+        ztfs.open_inode(ino).unwrap();
+
+        // 1. Write 16 distinct dirty chunks into the overlay (at V2_DIRTY_CHUNK_LIMIT).
+        for chunk in 0..V2_DIRTY_CHUNK_LIMIT {
+            let offset = chunk as u64 * v2::CHUNK_SIZE as u64;
+            ztfs.write_inode_content(ino, offset, &[chunk as u8 + 1; 32])
+                .unwrap();
+        }
+        assert_eq!(ztfs.inner.v2_dirty.lock().unwrap().chunk_count, 16);
+
+        let objects_before = v2_object_count(dir.path());
+        let writes = v2::ObjectWriteCounterGuard::start();
+        let reads = v2::ObjectReadCounterGuard::start();
+        let recorder = FaultInjectionGuard::record();
+        ztfs.fsync_inode(ino).unwrap();
+        let checkpoints = recorder.checkpoints();
+        let write_counts = writes.snapshot();
+        let read_counts = reads.snapshot();
+        drop(recorder);
+
+        // 16 data + 1 tree + 1 file root = 18 file objects (+ 1 index + 1 generation = 20 total).
+        assert_eq!(write_counts.data, 16);
+        assert_eq!(write_counts.tree, 1);
+        assert_eq!(write_counts.file_root, 1);
+        assert_eq!(write_counts.index, 1);
+        assert_eq!(write_counts.generation, 1);
+        assert_eq!(write_counts.total(), 20);
+        assert_eq!(v2_object_count(dir.path()) - objects_before, 20);
+        assert_eq!(read_counts.data, 0);
+
+        let barrier_positions: Vec<usize> = checkpoints
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, cp)| {
+                (cp.event == DurabilityEvent::DirectorySync
+                    && cp.context == "sync deferred v2 objects before generation commit")
+                    .then_some(idx)
+            })
+            .collect();
+        assert_eq!(
+            barrier_positions.len(),
+            1,
+            "expected exactly one objects-directory barrier for the 16-chunk flush"
+        );
+        let barrier_idx = barrier_positions[0];
+        let before_barrier = &checkpoints[..barrier_idx];
+        assert_eq!(
+            before_barrier
+                .iter()
+                .filter(|cp| cp.event == DurabilityEvent::FileSync)
+                .count(),
+            18,
+            "16 data + 1 tree + 1 file root deferred writes must emit 18 FileSyncs before the barrier"
+        );
+        assert_eq!(
+            before_barrier
+                .iter()
+                .filter(|cp| cp.event == DurabilityEvent::DirectorySync)
+                .count(),
+            0,
+            "deferred object writes must emit zero DirectorySyncs before the barrier"
+        );
+        let root_stage_idx = checkpoints
+            .iter()
+            .position(|cp| cp.context == "stage authenticated v2 root")
+            .expect("root staging checkpoint must follow the barrier");
+        assert!(
+            barrier_idx < root_stage_idx,
+            "the deferred-objects barrier must precede generation commit and root staging"
+        );
+
+        // 2. Overwrite all 16 chunks of the now-committed 16-chunk file.
+        for chunk in 0..V2_DIRTY_CHUNK_LIMIT {
+            let offset = chunk as u64 * v2::CHUNK_SIZE as u64;
+            ztfs.write_inode_content(ino, offset, &[chunk as u8 + 100; 32])
+                .unwrap();
+        }
+        let objects_before = v2_object_count(dir.path());
+        writes.reset();
+        reads.reset();
+        let recorder = FaultInjectionGuard::record();
+        ztfs.fsync_inode(ino).unwrap();
+        let update_checkpoints = recorder.checkpoints();
+        let update_writes = writes.snapshot();
+        let update_reads = reads.snapshot();
+        drop(recorder);
+
+        assert_eq!(update_writes.data, 16);
+        assert_eq!(update_writes.tree, 1);
+        assert_eq!(update_writes.file_root, 1);
+        assert_eq!(update_writes.index, 1);
+        assert_eq!(update_writes.generation, 1);
+        assert_eq!(update_writes.total(), 20);
+        assert_eq!(v2_object_count(dir.path()) - objects_before, 20);
+        assert_eq!(
+            update_reads.data, 0,
+            "batched flush must use overlay bytes directly without re-reading base chunks"
+        );
+        assert_eq!(update_reads.tree, 1);
+        assert_eq!(update_reads.file_root, 1);
+
+        let update_barrier_idx = update_checkpoints
+            .iter()
+            .position(|cp| {
+                cp.event == DurabilityEvent::DirectorySync
+                    && cp.context == "sync deferred v2 objects before generation commit"
+            })
+            .expect("overwrite flush must emit the single deferred-objects barrier");
+        assert_eq!(
+            update_checkpoints[..update_barrier_idx]
+                .iter()
+                .filter(|cp| cp.event == DurabilityEvent::FileSync)
+                .count(),
+            18
+        );
+        assert_eq!(
+            update_checkpoints[..update_barrier_idx]
+                .iter()
+                .filter(|cp| cp.event == DurabilityEvent::DirectorySync)
+                .count(),
+            0
+        );
+
+        // 3. Rewriting all 16 chunks with identical bytes produces zero new file objects
+        //    and reuses the exact same encoded file root.
+        let root_before_noop = ztfs.inner.state.read().unwrap().inodes[&ino]
+            .disk_filename
+            .clone();
+        for chunk in 0..V2_DIRTY_CHUNK_LIMIT {
+            let offset = chunk as u64 * v2::CHUNK_SIZE as u64;
+            ztfs.write_inode_content(ino, offset, &[chunk as u8 + 100; 32])
+                .unwrap();
+        }
+        writes.reset();
+        let recorder = FaultInjectionGuard::record();
+        ztfs.fsync_inode(ino).unwrap();
+        let noop_checkpoints = recorder.checkpoints();
+        let noop_writes = writes.snapshot();
+        drop(recorder);
+
+        assert_eq!(noop_writes.data, 0);
+        assert_eq!(noop_writes.tree, 0);
+        assert_eq!(noop_writes.file_root, 0);
+        assert_eq!(
+            ztfs.inner.state.read().unwrap().inodes[&ino].disk_filename,
+            root_before_noop,
+            "identical rewrite of all 16 chunks must reuse the existing file root"
+        );
+        assert!(
+            !noop_checkpoints
+                .iter()
+                .any(|cp| cp.context == "sync deferred v2 objects before generation commit"),
+            "no-op file flush writes no deferred objects and needs no objects-directory barrier"
+        );
+
+        // 4. Shrink then rewrite identical prefix on the shrunk boundary chunk must still
+        //    truncate the on-disk chunk rather than falsely skipping it as a no-op.
+        let shrink_ino = add_v2_file(&ztfs, "shrink-prefix.bin");
+        ztfs.open_inode(shrink_ino).unwrap();
+        ztfs.write_inode_content(shrink_ino, 0, b"abcdefghij")
+            .unwrap();
+        ztfs.fsync_inode(shrink_ino).unwrap();
+        ztfs.truncate_inode(shrink_ino, 5).unwrap();
+        ztfs.write_inode_content(shrink_ino, 0, b"a").unwrap();
+        ztfs.fsync_inode(shrink_ino).unwrap();
+        ztfs.release_inode(shrink_ino).unwrap();
+        ztfs.release_inode(ino).unwrap();
+        drop(writes);
+        drop(reads);
+        drop(ztfs);
+
+        // Reopen proves root-last recovery and full reachability validation of both files.
+        let reopened = ZeroTrustFs::new_v2("pw", dir.path().to_path_buf());
+        for chunk in 0..V2_DIRTY_CHUNK_LIMIT {
+            let offset = chunk as u64 * v2::CHUNK_SIZE as u64;
+            assert_eq!(
+                reopened.read_v2_inode_range(ino, offset, 32).unwrap(),
+                vec![chunk as u8 + 100; 32]
+            );
+        }
+        assert_eq!(
+            reopened.read_v2_inode_range(shrink_ino, 0, 16).unwrap(),
+            b"abcde"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn v2_overlay_flush_crash_before_barrier_recovers_old_and_gc_handles_orphans() {
+        use crate::fault::{DurabilityCheckpoint, DurabilityEvent, FaultInjectionGuard};
+
+        let root_dir = crate::remote::TestDir::new("v2-pre-barrier-crash");
+        let baseline = root_dir.path().join("baseline");
+        let ino;
+        {
+            let mut ztfs = ZeroTrustFs::new_v2("pw", baseline.clone());
+            ztfs.stop_debounce_thread_for_test();
+            ino = add_v2_file(&ztfs, "sixteen.bin");
+            ztfs.open_inode(ino).unwrap();
+            ztfs.write_inode_content(ino, 0, b"old-generation").unwrap();
+            ztfs.fsync_inode(ino).unwrap();
+            ztfs.release_inode(ino).unwrap();
+        }
+        let old_root = fs::read(baseline.join(v2::ROOT_FILE)).unwrap();
+        let baseline_preview = v2::gc_preview(&baseline, "pw").unwrap();
+        assert_eq!(baseline_preview.candidate_objects, 0);
+
+        let fault_cases = [
+            (
+                "mid-data-fsync",
+                DurabilityCheckpoint::new(DurabilityEvent::FileSync, "publish immutable v2 object"),
+                8usize,
+            ),
+            (
+                "file-root-fsync",
+                DurabilityCheckpoint::new(DurabilityEvent::FileSync, "publish immutable v2 object"),
+                18usize,
+            ),
+            (
+                "objects-barrier",
+                DurabilityCheckpoint::new(
+                    DurabilityEvent::DirectorySync,
+                    "sync deferred v2 objects before generation commit",
+                ),
+                1usize,
+            ),
+        ];
+
+        for (label, checkpoint, occurrence) in fault_cases {
+            let crashed = root_dir.path().join(label);
+            copy_test_directory(&baseline, &crashed);
+            {
+                let mut ztfs = ZeroTrustFs::new_v2("pw", crashed.clone());
+                ztfs.stop_debounce_thread_for_test();
+                ztfs.open_inode(ino).unwrap();
+                for chunk in 0..V2_DIRTY_CHUNK_LIMIT {
+                    let offset = chunk as u64 * v2::CHUNK_SIZE as u64;
+                    ztfs.write_inode_content(ino, offset, &[chunk as u8 + 50; 16])
+                        .unwrap();
+                }
+                let injector = FaultInjectionGuard::fail_at_matching(checkpoint, occurrence);
+                let result = ztfs.fsync_inode(ino);
+                drop(injector);
+                assert!(result.is_err(), "{label}: expected injected crash");
+                // Stop Drop from flushing after the simulated crash.
+                *ztfs.inner.persistence_failure.lock().unwrap() =
+                    Some("simulated crash before barrier".to_string());
+            }
+
+            // Simulate a torn deferred object file left behind in objects/ on power loss.
+            let objects_dir = crashed
+                .join(v2::OBJECT_DIRECTORY)
+                .join(v2::OBJECTS_DIRECTORY);
+            let torn_name = "deadbeefdeadbeefdeadbeefdeadbeef.z2";
+            fs::write(objects_dir.join(torn_name), b"torn-deferred-bytes").unwrap();
+
+            // Reopen must recover the exact old generation untouched.
+            assert_eq!(fs::read(crashed.join(v2::ROOT_FILE)).unwrap(), old_root);
+            {
+                let reopened = ZeroTrustFs::new_v2("pw", crashed.clone());
+                assert_eq!(
+                    reopened.read_v2_inode_range(ino, 0, 32).unwrap(),
+                    b"old-generation",
+                    "{label}: chunk 0 did not recover exact old generation"
+                );
+                assert!(
+                    reopened
+                        .read_v2_inode_range(ino, v2::CHUNK_SIZE as u64, 16)
+                        .unwrap()
+                        .is_empty(),
+                    "{label}: old generation must not grow past original EOF"
+                );
+            }
+
+            // GC preview must see the exact baseline reachable set, classify the
+            // unreachable deferred objects as candidates, and preserve the torn file.
+            let preview = v2::gc_preview(&crashed, "pw").unwrap();
+            assert_eq!(
+                preview.reachable_objects, baseline_preview.reachable_objects,
+                "{label}: reachable object count changed across pre-barrier crash"
+            );
+            assert!(
+                preview.candidate_objects > 0,
+                "{label}: expected unreachable deferred objects to be detected as GC candidates"
+            );
+            assert_eq!(
+                preview.preserved_unidentified_objects, 1,
+                "{label}: expected the torn deferred object to be preserved cleanly by C5 GC"
+            );
+            fs::remove_dir_all(&crashed).unwrap();
+        }
     }
 }

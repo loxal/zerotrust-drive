@@ -1,4 +1,4 @@
-// Copyright 2026 Alexander Orlov <alexander.orlov@loxal.net>
+// SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
 
 //! Opt-in real-process crash tests for the v2 root-last protocol, offline GC,
 //! and explicit v1-to-v2 migration.
@@ -1533,7 +1533,14 @@ fn run_process_crash_matrix(
     let normal_checkpoints =
         trace_normal_write(&matrix, &baseline, &suite.join("normal-trace"), retention);
     assert_normal_checkpoint_coverage(&normal_checkpoints);
-    assert_checkpoint_count("normal write", &normal_checkpoints, 46);
+    // Deferred data/tree/file-root writes replace three per-object DirectorySyncs
+    // with one pre-generation objects-directory barrier (46 - 3 + 1 = 44).
+    assert_checkpoint_count("normal write", &normal_checkpoints, 44);
+    checkpoint_with_context(
+        &normal_checkpoints,
+        DurabilityEvent::DirectorySync,
+        "sync deferred v2 objects before generation commit",
+    );
     checkpoint_with_context(
         &normal_checkpoints,
         DurabilityEvent::Rename,

@@ -7,11 +7,12 @@
 //! are immutable objects too. `_root.age` is the only mutable visibility
 //! pointer and is atomically switched after every referenced object is durable.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -185,6 +186,7 @@ pub(crate) struct V2NamespacePin {
     objects_identity: (u64, u64),
     #[cfg(unix)]
     evidence_identity: (u64, u64),
+    pending_deferred_objects: AtomicBool,
 }
 
 impl V2NamespacePin {
@@ -226,6 +228,7 @@ impl V2NamespacePin {
                 namespace_identity,
                 objects_identity,
                 evidence_identity,
+                pending_deferred_objects: AtomicBool::new(false),
             };
             pin.verify(base_path)?;
             Ok(pin)
@@ -320,6 +323,9 @@ impl V2NamespacePin {
                     )
                 },
             )?;
+            if created && durability == ObjectDurability::Deferred {
+                self.pending_deferred_objects.store(true, Ordering::Release);
+            }
             self.verify(base_path)?;
             Ok(created)
         }
@@ -335,7 +341,23 @@ impl V2NamespacePin {
         self.objects.sync_all()?;
         crate::telemetry::duration("v2.objects_barrier", started.elapsed());
         fault::checkpoint(DurabilityEvent::DirectorySync, context)?;
-        self.verify(base_path)
+        self.verify(base_path)?;
+        self.pending_deferred_objects
+            .store(false, Ordering::Release);
+        Ok(())
+    }
+
+    /// Runs [`Self::sync_objects`] once if any deferred object was written
+    /// through this pin since the last completed barrier.
+    pub(crate) fn sync_pending_objects(
+        &self,
+        base_path: &Path,
+        context: &str,
+    ) -> std::io::Result<()> {
+        if self.pending_deferred_objects.load(Ordering::Acquire) {
+            self.sync_objects(base_path, context)?;
+        }
+        Ok(())
     }
 
     /// Unlinks the regular object file `name` if its complete bytes do not
@@ -1097,6 +1119,83 @@ mod object_read_counter {
 #[cfg(test)]
 pub(crate) use object_read_counter::Guard as ObjectReadCounterGuard;
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ObjectWriteCounts {
+    pub(crate) data: usize,
+    pub(crate) tree: usize,
+    pub(crate) file_root: usize,
+    pub(crate) index: usize,
+    pub(crate) generation: usize,
+}
+
+#[cfg(test)]
+impl ObjectWriteCounts {
+    pub(crate) fn total(self) -> usize {
+        self.data + self.tree + self.file_root + self.index + self.generation
+    }
+}
+
+#[cfg(test)]
+mod object_write_counter {
+    use super::{ObjectKind, ObjectWriteCounts};
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNTS: Cell<ObjectWriteCounts> = const {
+            Cell::new(ObjectWriteCounts {
+                data: 0,
+                tree: 0,
+                file_root: 0,
+                index: 0,
+                generation: 0,
+            })
+        };
+    }
+
+    pub(crate) struct Guard {
+        previous: ObjectWriteCounts,
+    }
+
+    impl Guard {
+        pub(crate) fn start() -> Self {
+            let previous = COUNTS.with(|cell| cell.replace(ObjectWriteCounts::default()));
+            Self { previous }
+        }
+
+        pub(crate) fn snapshot(&self) -> ObjectWriteCounts {
+            COUNTS.with(Cell::get)
+        }
+
+        pub(crate) fn reset(&self) {
+            COUNTS.with(|cell| cell.set(ObjectWriteCounts::default()));
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            COUNTS.with(|cell| cell.set(self.previous));
+        }
+    }
+
+    pub(super) fn record(kind: ObjectKind) {
+        COUNTS.with(|cell| {
+            let mut counts = cell.get();
+            match kind {
+                ObjectKind::Data => counts.data += 1,
+                ObjectKind::Tree => counts.tree += 1,
+                ObjectKind::FileRoot => counts.file_root += 1,
+                ObjectKind::Index => counts.index += 1,
+                ObjectKind::Generation => counts.generation += 1,
+            }
+            cell.set(counts);
+        });
+    }
+}
+
+#[cfg(test)]
+pub(crate) use object_write_counter::Guard as ObjectWriteCounterGuard;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ValidatedTreeSummary {
     max_rel_chunk: u64,
@@ -1358,6 +1457,20 @@ fn digest_bytes(bytes: &[u8]) -> [u8; 32] {
     Blake2s256::digest(bytes).into()
 }
 
+fn canonical_chunk_slice(bytes: &[u8]) -> &[u8] {
+    let end = bytes
+        .iter()
+        .rposition(|&byte| byte != 0)
+        .map_or(0, |index| index + 1);
+    &bytes[..end]
+}
+
+/// Canonical digest of a chunk's logical bytes, trimming trailing zeroes
+/// because sparse v2 reads synthesize zeroes past a stored chunk tail.
+pub(crate) fn canonical_chunk_digest(bytes: &[u8]) -> [u8; 32] {
+    digest_bytes(canonical_chunk_slice(bytes))
+}
+
 fn object_name(id: &[u8; 16]) -> String {
     format!("{}.z2", to_hex(id))
 }
@@ -1523,6 +1636,24 @@ fn write_object_with_pin(
     plaintext: &[u8],
     namespace_pin: Option<&V2NamespacePin>,
 ) -> std::io::Result<ObjectRef> {
+    write_object_with_pin_and_durability(
+        base_path,
+        key,
+        kind,
+        plaintext,
+        ObjectDurability::Immediate,
+        namespace_pin,
+    )
+}
+
+fn write_object_with_pin_and_durability(
+    base_path: &Path,
+    key: &[u8; 32],
+    kind: ObjectKind,
+    plaintext: &[u8],
+    durability: ObjectDurability,
+    namespace_pin: Option<&V2NamespacePin>,
+) -> std::io::Result<ObjectRef> {
     if plaintext.len() as u64 > kind.max_plaintext_len() {
         return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
     }
@@ -1546,7 +1677,7 @@ fn write_object_with_pin(
                 base_path,
                 &name,
                 &ciphertext,
-                ObjectDurability::Immediate,
+                durability,
                 "publish immutable v2 object",
             ),
             None => {
@@ -1560,6 +1691,8 @@ fn write_object_with_pin(
         };
         match result {
             Ok(true) => {
+                #[cfg(test)]
+                object_write_counter::record(kind);
                 crate::telemetry::counter("v2.objects_written", 1);
                 crate::telemetry::counter("v2.bytes_written", ciphertext.len() as u64);
                 return Ok(reference);
@@ -1682,11 +1815,28 @@ fn write_tree_with_pin(
     node: &TreeNode,
     namespace_pin: Option<&V2NamespacePin>,
 ) -> std::io::Result<ObjectRef> {
-    write_object_with_pin(
+    write_tree_with_pin_and_durability(
+        base_path,
+        key,
+        node,
+        ObjectDurability::Immediate,
+        namespace_pin,
+    )
+}
+
+fn write_tree_with_pin_and_durability(
+    base_path: &Path,
+    key: &[u8; 32],
+    node: &TreeNode,
+    durability: ObjectDurability,
+    namespace_pin: Option<&V2NamespacePin>,
+) -> std::io::Result<ObjectRef> {
+    write_object_with_pin_and_durability(
         base_path,
         key,
         ObjectKind::Tree,
         &serialize_metadata(node, "tree node")?,
+        durability,
         namespace_pin,
     )
 }
@@ -1874,11 +2024,28 @@ fn write_file_root_with_pin(
     root: &FileRoot,
     namespace_pin: Option<&V2NamespacePin>,
 ) -> std::io::Result<String> {
-    let reference = write_object_with_pin(
+    write_file_root_with_pin_and_durability(
+        base_path,
+        key,
+        root,
+        ObjectDurability::Immediate,
+        namespace_pin,
+    )
+}
+
+fn write_file_root_with_pin_and_durability(
+    base_path: &Path,
+    key: &[u8; 32],
+    root: &FileRoot,
+    durability: ObjectDurability,
+    namespace_pin: Option<&V2NamespacePin>,
+) -> std::io::Result<String> {
+    let reference = write_object_with_pin_and_durability(
         base_path,
         key,
         ObjectKind::FileRoot,
         &serialize_metadata(root, "file root")?,
+        durability,
         namespace_pin,
     )?;
     Ok(encode_file_root(&reference))
@@ -1968,6 +2135,7 @@ pub(crate) fn write_file_range(
     write_file_range_with_pin(base_path, key, encoded_root, file_size, offset, data, None)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn write_file_range_with_pin(
     base_path: &Path,
     key: &[u8; 32],
@@ -2058,6 +2226,472 @@ pub(crate) fn write_file_range_with_pin(
     }
     root.size = new_size;
     let encoded = write_file_root_with_pin(base_path, key, &root, namespace_pin)?;
+    Ok((encoded, root.size))
+}
+
+/// One full visible dirty chunk supplied by the write overlay for batched
+/// materialization into an immutable v2 file tree.
+pub(crate) struct DirtyChunkUpdate<'a> {
+    pub(crate) chunk_index: u64,
+    pub(crate) bytes: &'a [u8],
+    /// Canonical digest of the untouched base chunk from `base_root` when the
+    /// chunk lies strictly before any `discard_from` shrink. When the updated
+    /// chunk hashes to the same canonical digest, no new data object or tree
+    /// rewrite is needed for this slot.
+    pub(crate) base_canonical_digest: Option<[u8; 32]>,
+}
+
+fn set_tree_slot(node: &mut TreeNode, slot: u8, child: Option<ObjectRef>) {
+    match node.slots.binary_search_by_key(&slot, |entry| entry.slot) {
+        Ok(index) => match child {
+            Some(child) => node.slots[index].child = child,
+            None => {
+                node.slots.remove(index);
+            }
+        },
+        Err(index) => {
+            if let Some(child) = child {
+                node.slots.insert(index, TreeSlot { slot, child });
+            }
+        }
+    }
+}
+
+/// Applies a sorted batch of chunk slot updates and optional post-shrink
+/// pruning to one subtree rooted at `node_ref`, writing each changed tree node
+/// bottom-up once.
+#[allow(clippy::too_many_arguments)]
+fn cow_apply_batch(
+    base_path: &Path,
+    key: &[u8; 32],
+    mut node_ref: Option<ObjectRef>,
+    height: u8,
+    prefix: u64,
+    prune_after_chunk: Option<u64>,
+    updates: &[(u64, Option<ObjectRef>)],
+    durability: ObjectDurability,
+    namespace_pin: Option<&V2NamespacePin>,
+) -> std::io::Result<Option<ObjectRef>> {
+    let subtree_mask: u64 = if height >= MAX_TREE_HEIGHT {
+        u64::MAX
+    } else {
+        (1u64 << (u32::from(height + 1) * 8)) - 1
+    };
+    let subtree_max = prefix | subtree_mask;
+
+    let effective_prune = match prune_after_chunk {
+        Some(max_chunk) if node_ref.is_some() => {
+            if prefix > max_chunk {
+                node_ref = None;
+                None
+            } else if max_chunk >= subtree_max {
+                None
+            } else {
+                Some(max_chunk)
+            }
+        }
+        _ => None,
+    };
+
+    if effective_prune.is_none() && updates.is_empty() {
+        return Ok(node_ref);
+    }
+
+    let original = match node_ref {
+        Some(reference) => Some(read_tree_with_pin(
+            base_path,
+            key,
+            &reference,
+            height,
+            namespace_pin,
+        )?),
+        None => None,
+    };
+    let mut node = match &original {
+        Some(existing) => existing.clone(),
+        None => TreeNode {
+            format_version: FORMAT_VERSION,
+            height,
+            slots: Vec::new(),
+        },
+    };
+
+    if let Some(max_chunk) = effective_prune {
+        let max_slot = digit(max_chunk, height);
+        node.slots.retain(|entry| entry.slot <= max_slot);
+    }
+
+    if height == 0 {
+        for &(chunk_index, data_ref) in updates {
+            set_tree_slot(&mut node, digit(chunk_index, 0), data_ref);
+        }
+    } else {
+        let prune_slot = effective_prune.map(|max_chunk| digit(max_chunk, height));
+        let mut prune_slot_handled = false;
+
+        let mut index = 0usize;
+        while index < updates.len() {
+            let slot = digit(updates[index].0, height);
+            let start = index;
+            while index < updates.len() && digit(updates[index].0, height) == slot {
+                index += 1;
+            }
+            let group = &updates[start..index];
+            let child_prefix = prefix | (u64::from(slot) << (u32::from(height) * 8));
+            let old_child = find_child(&node, slot);
+            let child_prune = if prune_slot == Some(slot) {
+                prune_slot_handled = true;
+                effective_prune
+            } else {
+                None
+            };
+            let new_child = cow_apply_batch(
+                base_path,
+                key,
+                old_child,
+                height - 1,
+                child_prefix,
+                child_prune,
+                group,
+                durability,
+                namespace_pin,
+            )?;
+            set_tree_slot(&mut node, slot, new_child);
+        }
+
+        if let Some(slot) = prune_slot
+            && !prune_slot_handled
+            && let Some(old_child) = find_child(&node, slot)
+        {
+            let child_prefix = prefix | (u64::from(slot) << (u32::from(height) * 8));
+            let new_child = cow_apply_batch(
+                base_path,
+                key,
+                Some(old_child),
+                height - 1,
+                child_prefix,
+                effective_prune,
+                &[],
+                durability,
+                namespace_pin,
+            )?;
+            set_tree_slot(&mut node, slot, new_child);
+        }
+    }
+
+    if node.slots.is_empty() {
+        Ok(None)
+    } else if original.as_ref() == Some(&node) {
+        Ok(node_ref)
+    } else {
+        write_tree_with_pin_and_durability(base_path, key, &node, durability, namespace_pin)
+            .map(Some)
+    }
+}
+
+/// Applies `updates` and `prune_after_chunk` to `(base_tree, base_height)`,
+/// growing the tree in memory to `height >= base_height` without writing
+/// intermediate wrapper nodes.
+#[allow(clippy::too_many_arguments)]
+fn apply_batch_at_height(
+    base_path: &Path,
+    key: &[u8; 32],
+    base_tree: Option<ObjectRef>,
+    base_height: u8,
+    height: u8,
+    prefix: u64,
+    prune_after_chunk: Option<u64>,
+    updates: &[(u64, Option<ObjectRef>)],
+    durability: ObjectDurability,
+    namespace_pin: Option<&V2NamespacePin>,
+) -> std::io::Result<Option<ObjectRef>> {
+    if height == base_height {
+        return cow_apply_batch(
+            base_path,
+            key,
+            base_tree,
+            base_height,
+            prefix,
+            prune_after_chunk,
+            updates,
+            durability,
+            namespace_pin,
+        );
+    }
+
+    let mut node = TreeNode {
+        format_version: FORMAT_VERSION,
+        height,
+        slots: Vec::new(),
+    };
+    let mut slot_zero_handled = false;
+
+    let mut index = 0usize;
+    while index < updates.len() {
+        let slot = digit(updates[index].0, height);
+        let start = index;
+        while index < updates.len() && digit(updates[index].0, height) == slot {
+            index += 1;
+        }
+        let group = &updates[start..index];
+        let child_prefix = prefix | (u64::from(slot) << (u32::from(height) * 8));
+        let new_child = if slot == 0 {
+            slot_zero_handled = true;
+            apply_batch_at_height(
+                base_path,
+                key,
+                base_tree,
+                base_height,
+                height - 1,
+                child_prefix,
+                prune_after_chunk,
+                group,
+                durability,
+                namespace_pin,
+            )?
+        } else {
+            cow_apply_batch(
+                base_path,
+                key,
+                None,
+                height - 1,
+                child_prefix,
+                None,
+                group,
+                durability,
+                namespace_pin,
+            )?
+        };
+        set_tree_slot(&mut node, slot, new_child);
+    }
+
+    if !slot_zero_handled && base_tree.is_some() {
+        let new_child = apply_batch_at_height(
+            base_path,
+            key,
+            base_tree,
+            base_height,
+            height - 1,
+            prefix,
+            prune_after_chunk,
+            &[],
+            durability,
+            namespace_pin,
+        )?;
+        set_tree_slot(&mut node, 0, new_child);
+    }
+
+    if node.slots.is_empty() {
+        Ok(None)
+    } else {
+        write_tree_with_pin_and_durability(base_path, key, &node, durability, namespace_pin)
+            .map(Some)
+    }
+}
+
+/// Materializes a batch of full visible dirty chunks (plus any overlay shrink
+/// and target logical size) into an immutable v2 file root in one pass:
+/// loads the existing file root once, writes each changed data chunk and each
+/// changed tree node bottom-up once using `durability`, and writes at most one
+/// new file root.
+///
+/// When `durability == ObjectDurability::Deferred` and `namespace_pin` is
+/// `Some`, callers must run [`V2NamespacePin::sync_objects`] (or
+/// [`V2NamespacePin::sync_pending_objects`], which
+/// `commit_with_phase_and_lineage` runs automatically) before publishing any
+/// generation or root that references the returned file root.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_file_chunks_with_pin<'a, I>(
+    base_path: &Path,
+    key: &[u8; 32],
+    encoded_root: &str,
+    base_size: u64,
+    logical_size: u64,
+    discard_from: Option<u64>,
+    chunks: I,
+    durability: ObjectDurability,
+    namespace_pin: Option<&V2NamespacePin>,
+) -> std::io::Result<(String, u64)>
+where
+    I: IntoIterator<Item = DirtyChunkUpdate<'a>>,
+{
+    if let Some(pin) = namespace_pin {
+        pin.verify(base_path)?;
+    }
+    let effective_discard = discard_from.map_or(logical_size, |value| value.min(logical_size));
+    let visible_base = base_size.min(effective_discard);
+
+    if logical_size == 0 {
+        if base_size == 0 {
+            return Ok((encoded_root.to_string(), 0));
+        }
+        let mut root =
+            load_file_root_with_pin(base_path, key, encoded_root, base_size, namespace_pin)?;
+        root.tree = None;
+        root.height = 0;
+        root.size = 0;
+        let encoded = write_file_root_with_pin_and_durability(
+            base_path,
+            key,
+            &root,
+            durability,
+            namespace_pin,
+        )?;
+        if let Some(pin) = namespace_pin {
+            pin.verify(base_path)?;
+        }
+        return Ok((encoded, 0));
+    }
+
+    let shrink_boundary = if visible_base < base_size {
+        Some(visible_base / CHUNK_SIZE as u64)
+    } else {
+        None
+    };
+
+    let mut normalized: BTreeMap<u64, (&'a [u8], Option<[u8; 32]>)> = BTreeMap::new();
+    for update in chunks {
+        let offset = update
+            .chunk_index
+            .checked_mul(CHUNK_SIZE as u64)
+            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EFBIG))?;
+        if offset >= logical_size {
+            continue;
+        }
+        let max_len = usize::try_from((logical_size - offset).min(CHUNK_SIZE as u64))
+            .map_err(|_| std::io::Error::from_raw_os_error(libc::EFBIG))?;
+        let effective_bytes = &update.bytes[..update.bytes.len().min(max_len)];
+        let trusted_base_digest = match shrink_boundary {
+            Some(boundary) if update.chunk_index >= boundary => None,
+            _ => update.base_canonical_digest,
+        };
+        normalized.insert(update.chunk_index, (effective_bytes, trusted_base_digest));
+    }
+
+    let mut pending_chunks: BTreeMap<u64, Option<&'a [u8]>> = BTreeMap::new();
+    for (&chunk_index, &(bytes, base_digest)) in &normalized {
+        let canonical = canonical_chunk_slice(bytes);
+        if let Some(expected_base_digest) = base_digest
+            && digest_bytes(canonical) == expected_base_digest
+        {
+            continue;
+        }
+        if canonical.is_empty() {
+            pending_chunks.insert(chunk_index, None);
+        } else {
+            pending_chunks.insert(chunk_index, Some(canonical));
+        }
+    }
+
+    if visible_base == base_size && pending_chunks.is_empty() && logical_size == base_size {
+        return Ok((encoded_root.to_string(), base_size));
+    }
+
+    let mut root = load_file_root_with_pin(base_path, key, encoded_root, base_size, namespace_pin)?;
+
+    let (base_tree, base_height, prune_after_chunk, tail_truncation) =
+        if visible_base == 0 && base_size > 0 {
+            (None, 0u8, None, None)
+        } else if visible_base < base_size {
+            let max_chunk = (visible_base - 1) / CHUNK_SIZE as u64;
+            let tail_len = (visible_base % CHUNK_SIZE as u64) as usize;
+            let truncated_tail = if tail_len != 0 && !normalized.contains_key(&max_chunk) {
+                let mut tail = load_chunk(base_path, key, &root, max_chunk, namespace_pin)?;
+                if tail.len() > tail_len {
+                    tail.truncate(tail_len);
+                    let data_ref = if tail.iter().all(|&byte| byte == 0) {
+                        None
+                    } else {
+                        Some(write_object_with_pin_and_durability(
+                            base_path,
+                            key,
+                            ObjectKind::Data,
+                            &tail,
+                            durability,
+                            namespace_pin,
+                        )?)
+                    };
+                    Some((max_chunk, data_ref))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            (root.tree, root.height, Some(max_chunk), truncated_tail)
+        } else {
+            (root.tree, root.height, None, None)
+        };
+
+    let mut slot_updates: BTreeMap<u64, Option<ObjectRef>> = BTreeMap::new();
+    if let Some((chunk_index, data_ref)) = tail_truncation {
+        slot_updates.insert(chunk_index, data_ref);
+    }
+    for (chunk_index, maybe_bytes) in pending_chunks {
+        let data_ref = match maybe_bytes {
+            Some(bytes) => Some(write_object_with_pin_and_durability(
+                base_path,
+                key,
+                ObjectKind::Data,
+                bytes,
+                durability,
+                namespace_pin,
+            )?),
+            None => None,
+        };
+        slot_updates.insert(chunk_index, data_ref);
+    }
+
+    let max_written_height = slot_updates
+        .iter()
+        .filter_map(|(&chunk_index, data_ref)| data_ref.map(|_| required_height(chunk_index)))
+        .max()
+        .unwrap_or(0);
+    if max_written_height > MAX_TREE_HEIGHT {
+        return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
+    }
+    let target_height = base_height.max(max_written_height);
+
+    // A short tree addresses only 256^(target_height + 1) chunks; drop any
+    // clear-only update above that range so its low digits cannot alias a
+    // populated low slot.
+    let sorted_updates: Vec<(u64, Option<ObjectRef>)> = slot_updates
+        .into_iter()
+        .filter(|&(chunk_index, data_ref)| {
+            data_ref.is_some() || required_height(chunk_index) <= target_height
+        })
+        .collect();
+
+    let new_tree = if base_tree.is_none() && sorted_updates.is_empty() {
+        None
+    } else {
+        apply_batch_at_height(
+            base_path,
+            key,
+            base_tree,
+            base_height,
+            target_height,
+            0,
+            prune_after_chunk,
+            &sorted_updates,
+            durability,
+            namespace_pin,
+        )?
+    };
+    let new_height = if new_tree.is_none() { 0 } else { target_height };
+
+    if new_tree == root.tree && new_height == root.height && logical_size == root.size {
+        return Ok((encoded_root.to_string(), root.size));
+    }
+
+    root.tree = new_tree;
+    root.height = new_height;
+    root.size = logical_size;
+    let encoded =
+        write_file_root_with_pin_and_durability(base_path, key, &root, durability, namespace_pin)?;
+    if let Some(pin) = namespace_pin {
+        pin.verify(base_path)?;
+    }
     Ok((encoded, root.size))
 }
 
@@ -2300,6 +2934,7 @@ pub(crate) fn truncate_file(
     truncate_file_with_pin(base_path, key, encoded_root, old_size, new_size, None)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn truncate_file_with_pin(
     base_path: &Path,
     key: &[u8; 32],
@@ -4003,6 +4638,12 @@ fn commit_with_phase_and_lineage(
                 "v2 root changed before copy-on-write generation preparation",
             ));
         }
+        if let Some(pin) = namespace_pin {
+            pin.sync_pending_objects(
+                base_path,
+                "sync deferred v2 objects before generation commit",
+            )?;
+        }
         let (generation, number, lineage_id) = write_generation(
             base_path,
             key,
@@ -4429,6 +5070,8 @@ pub(crate) fn fast_forward_pinned(
                 generation,
             )?;
         }
+        namespace_pin
+            .sync_pending_objects(base_path, "sync deferred v2 objects before fast-forward")?;
         publish_prepared_generation(
             base_path,
             key,
@@ -7670,6 +8313,413 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
 
+        drop(pin);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batched_deferred_16_chunk_write_and_barrier_counts_match_batch() {
+        let directory = test_directory("batched-deferred-16-chunks");
+        fs::create_dir_all(&directory).unwrap();
+        ensure_layout(&directory).unwrap();
+        let key = test_key();
+        let pin = V2NamespacePin::capture(&directory).unwrap();
+        let objects_dir = selected_object_directory(&directory)
+            .unwrap()
+            .join(OBJECTS_DIRECTORY);
+        let count_objects = || fs::read_dir(&objects_dir).unwrap().count();
+
+        // 1. Initial 16-chunk write (height 0): 16 data + 1 tree + 1 file root = 18 objects,
+        //    18 deferred FileSyncs, and 1 DirectorySync barrier.
+        let initial_chunks: Vec<Vec<u8>> = (0..16u8).map(|i| vec![i + 1; 64]).collect();
+        let logical_size = 15 * CHUNK_SIZE as u64 + 64;
+        let before_objects = count_objects();
+        let reads = ObjectReadCounterGuard::start();
+        let writes = ObjectWriteCounterGuard::start();
+        let recorder = FaultInjectionGuard::record();
+
+        let (root_v1, size_v1) = write_file_chunks_with_pin(
+            &directory,
+            &key,
+            "",
+            0,
+            logical_size,
+            None,
+            initial_chunks
+                .iter()
+                .enumerate()
+                .map(|(idx, bytes)| DirtyChunkUpdate {
+                    chunk_index: idx as u64,
+                    bytes: bytes.as_slice(),
+                    base_canonical_digest: Some(canonical_chunk_digest(&[])),
+                }),
+            ObjectDurability::Deferred,
+            Some(&pin),
+        )
+        .unwrap();
+        let before_barrier_events = recorder.events();
+        pin.sync_pending_objects(&directory, "batched deferred barrier")
+            .unwrap();
+        // Calling sync_pending_objects a second time with no new deferred writes is a no-op.
+        pin.sync_pending_objects(&directory, "batched deferred barrier")
+            .unwrap();
+        let all_events = recorder.events();
+        let write_counts = writes.snapshot();
+        let read_counts = reads.snapshot();
+        drop(recorder);
+
+        assert_eq!(size_v1, logical_size);
+        assert_eq!(write_counts.data, 16);
+        assert_eq!(write_counts.tree, 1);
+        assert_eq!(write_counts.file_root, 1);
+        assert_eq!(write_counts.total(), 18);
+        assert_eq!(count_objects() - before_objects, 18);
+        assert_eq!(read_counts, ObjectReadCounts::default());
+        assert_eq!(
+            before_barrier_events
+                .iter()
+                .filter(|&&e| e == DurabilityEvent::FileSync)
+                .count(),
+            18
+        );
+        assert_eq!(
+            before_barrier_events
+                .iter()
+                .filter(|&&e| e == DurabilityEvent::DirectorySync)
+                .count(),
+            0
+        );
+        assert_eq!(
+            all_events
+                .iter()
+                .filter(|&&e| e == DurabilityEvent::FileSync)
+                .count(),
+            18
+        );
+        assert_eq!(
+            all_events
+                .iter()
+                .filter(|&&e| e == DurabilityEvent::DirectorySync)
+                .count(),
+            1
+        );
+        validate_reachable_file_with_pin(&directory, &key, &root_v1, size_v1, &pin).unwrap();
+        for (idx, expected) in initial_chunks.iter().enumerate() {
+            let offset = idx as u64 * CHUNK_SIZE as u64;
+            assert_eq!(
+                read_file_range(&directory, &key, &root_v1, size_v1, offset, 64).unwrap(),
+                *expected
+            );
+        }
+
+        // 2. Overwrite all 16 chunks of the existing file: loads file root once and tree once,
+        //    never re-reads base data chunks, writes 18 deferred objects and 1 barrier.
+        let updated_chunks: Vec<Vec<u8>> = (0..16u8).map(|i| vec![i + 100; 64]).collect();
+        let before_objects = count_objects();
+        reads.reset();
+        writes.reset();
+        let recorder = FaultInjectionGuard::record();
+
+        let (root_v2, size_v2) = write_file_chunks_with_pin(
+            &directory,
+            &key,
+            &root_v1,
+            size_v1,
+            logical_size,
+            None,
+            updated_chunks
+                .iter()
+                .enumerate()
+                .map(|(idx, bytes)| DirtyChunkUpdate {
+                    chunk_index: idx as u64,
+                    bytes: bytes.as_slice(),
+                    base_canonical_digest: Some(canonical_chunk_digest(&initial_chunks[idx])),
+                }),
+            ObjectDurability::Deferred,
+            Some(&pin),
+        )
+        .unwrap();
+        pin.sync_pending_objects(&directory, "batched deferred barrier")
+            .unwrap();
+        let update_events = recorder.events();
+        let update_writes = writes.snapshot();
+        let update_reads = reads.snapshot();
+        drop(recorder);
+
+        assert_eq!(size_v2, logical_size);
+        assert_ne!(root_v2, root_v1);
+        assert_eq!(update_writes.data, 16);
+        assert_eq!(update_writes.tree, 1);
+        assert_eq!(update_writes.file_root, 1);
+        assert_eq!(update_writes.total(), 18);
+        assert_eq!(count_objects() - before_objects, 18);
+        assert_eq!(update_reads.data, 0);
+        assert_eq!(update_reads.tree, 1);
+        assert_eq!(update_reads.file_root, 1);
+        assert_eq!(
+            update_events
+                .iter()
+                .filter(|&&e| e == DurabilityEvent::FileSync)
+                .count(),
+            18
+        );
+        assert_eq!(
+            update_events
+                .iter()
+                .filter(|&&e| e == DurabilityEvent::DirectorySync)
+                .count(),
+            1
+        );
+        validate_reachable_file_with_pin(&directory, &key, &root_v2, size_v2, &pin).unwrap();
+        for (idx, expected) in updated_chunks.iter().enumerate() {
+            let offset = idx as u64 * CHUNK_SIZE as u64;
+            assert_eq!(
+                read_file_range(&directory, &key, &root_v2, size_v2, offset, 64).unwrap(),
+                *expected
+            );
+        }
+
+        // 3. Identical rewrite of all 16 chunks is a complete no-op: 0 reads, 0 writes, 0 syncs.
+        let before_objects = count_objects();
+        reads.reset();
+        writes.reset();
+        let recorder = FaultInjectionGuard::record();
+
+        let (root_noop, size_noop) = write_file_chunks_with_pin(
+            &directory,
+            &key,
+            &root_v2,
+            size_v2,
+            logical_size,
+            None,
+            updated_chunks
+                .iter()
+                .enumerate()
+                .map(|(idx, bytes)| DirtyChunkUpdate {
+                    chunk_index: idx as u64,
+                    bytes: bytes.as_slice(),
+                    base_canonical_digest: Some(canonical_chunk_digest(bytes)),
+                }),
+            ObjectDurability::Deferred,
+            Some(&pin),
+        )
+        .unwrap();
+        pin.sync_pending_objects(&directory, "batched deferred barrier")
+            .unwrap();
+        assert_eq!((root_noop, size_noop), (root_v2, size_v2));
+        assert_eq!(writes.snapshot().total(), 0);
+        assert_eq!(reads.snapshot(), ObjectReadCounts::default());
+        assert_eq!(count_objects(), before_objects);
+        assert!(recorder.checkpoints().is_empty());
+
+        drop(recorder);
+        drop(writes);
+        drop(reads);
+        drop(pin);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batched_write_handles_multi_height_growth_shrink_and_zero_clearing() {
+        let directory = test_directory("batched-edge-cases");
+        fs::create_dir_all(&directory).unwrap();
+        ensure_layout(&directory).unwrap();
+        let key = test_key();
+        let pin = V2NamespacePin::capture(&directory).unwrap();
+
+        // 1. Multi-height creation in one batch (chunks 0, 1, 256, 257 => height 1):
+        //    4 data + 2 leaf trees + 1 root tree + 1 file root = 8 objects.
+        let logical_size = 257 * CHUNK_SIZE as u64 + 10;
+        let writes = ObjectWriteCounterGuard::start();
+        let (root1, size1) = write_file_chunks_with_pin(
+            &directory,
+            &key,
+            "",
+            0,
+            logical_size,
+            None,
+            [
+                DirtyChunkUpdate {
+                    chunk_index: 0,
+                    bytes: b"chunk-0000",
+                    base_canonical_digest: Some(canonical_chunk_digest(&[])),
+                },
+                DirtyChunkUpdate {
+                    chunk_index: 1,
+                    bytes: b"chunk-0001",
+                    base_canonical_digest: Some(canonical_chunk_digest(&[])),
+                },
+                DirtyChunkUpdate {
+                    chunk_index: 256,
+                    bytes: b"chunk-0256",
+                    base_canonical_digest: Some(canonical_chunk_digest(&[])),
+                },
+                DirtyChunkUpdate {
+                    chunk_index: 257,
+                    bytes: b"chunk-0257",
+                    base_canonical_digest: Some(canonical_chunk_digest(&[])),
+                },
+            ],
+            ObjectDurability::Deferred,
+            Some(&pin),
+        )
+        .unwrap();
+        pin.sync_pending_objects(&directory, "barrier").unwrap();
+        assert_eq!(writes.snapshot().data, 4);
+        assert_eq!(writes.snapshot().tree, 3);
+        assert_eq!(writes.snapshot().file_root, 1);
+        assert_eq!(size1, logical_size);
+        validate_reachable_file_with_pin(&directory, &key, &root1, size1, &pin).unwrap();
+
+        // 2. Simultaneous shrink (`discard_from = 5`) and write at chunk 300:
+        //    chunk 0 tail is truncated to 5 bytes, chunks 1/256/257 are pruned,
+        //    and chunk 300 gets new bytes.
+        let size2_target = 300 * CHUNK_SIZE as u64 + 4;
+        let (root2, size2) = write_file_chunks_with_pin(
+            &directory,
+            &key,
+            &root1,
+            size1,
+            size2_target,
+            Some(5),
+            [DirtyChunkUpdate {
+                chunk_index: 300,
+                bytes: b"far!",
+                base_canonical_digest: None,
+            }],
+            ObjectDurability::Deferred,
+            Some(&pin),
+        )
+        .unwrap();
+        pin.sync_pending_objects(&directory, "barrier").unwrap();
+        assert_eq!(size2, size2_target);
+        validate_reachable_file_with_pin(&directory, &key, &root2, size2, &pin).unwrap();
+        assert_eq!(
+            read_file_range(&directory, &key, &root2, size2, 0, 10).unwrap(),
+            b"chunk\0\0\0\0\0"
+        );
+        assert_eq!(
+            read_file_range(&directory, &key, &root2, size2, CHUNK_SIZE as u64, 10).unwrap(),
+            vec![0u8; 10]
+        );
+        assert_eq!(
+            read_file_range(&directory, &key, &root2, size2, 256 * CHUNK_SIZE as u64, 10).unwrap(),
+            vec![0u8; 10]
+        );
+        assert_eq!(
+            read_file_range(&directory, &key, &root2, size2, 300 * CHUNK_SIZE as u64, 4).unwrap(),
+            b"far!"
+        );
+
+        // 3. Clearing all populated chunks with zeroes drops the tree and resets height to 0.
+        let (root3, size3) = write_file_chunks_with_pin(
+            &directory,
+            &key,
+            &root2,
+            size2,
+            size2,
+            None,
+            [
+                DirtyChunkUpdate {
+                    chunk_index: 0,
+                    bytes: &[0u8; 5],
+                    base_canonical_digest: None,
+                },
+                DirtyChunkUpdate {
+                    chunk_index: 300,
+                    bytes: &[0u8; 4],
+                    base_canonical_digest: None,
+                },
+            ],
+            ObjectDurability::Deferred,
+            Some(&pin),
+        )
+        .unwrap();
+        pin.sync_pending_objects(&directory, "barrier").unwrap();
+        validate_reachable_file_with_pin(&directory, &key, &root3, size3, &pin).unwrap();
+        let parsed3 = load_file_root_with_pin(&directory, &key, &root3, size3, Some(&pin)).unwrap();
+        assert_eq!(parsed3.tree, None);
+        assert_eq!(parsed3.height, 0);
+
+        // 4. Clearing a far chunk (300, whose low digit is 44) on a height-0 tree
+        //    must not alias or disturb populated chunk 44.
+        let size4_init = 44 * CHUNK_SIZE as u64 + 4;
+        let (root4, size4) = write_file_chunks_with_pin(
+            &directory,
+            &key,
+            "",
+            0,
+            size4_init,
+            None,
+            [DirtyChunkUpdate {
+                chunk_index: 44,
+                bytes: b"keep",
+                base_canonical_digest: None,
+            }],
+            ObjectDurability::Deferred,
+            Some(&pin),
+        )
+        .unwrap();
+        let size4_grown = 300 * CHUNK_SIZE as u64 + 8;
+        let (root4b, size4b) = write_file_chunks_with_pin(
+            &directory,
+            &key,
+            &root4,
+            size4,
+            size4_grown,
+            None,
+            [DirtyChunkUpdate {
+                chunk_index: 300,
+                bytes: &[0u8; 8],
+                base_canonical_digest: None,
+            }],
+            ObjectDurability::Deferred,
+            Some(&pin),
+        )
+        .unwrap();
+        pin.sync_pending_objects(&directory, "barrier").unwrap();
+        validate_reachable_file_with_pin(&directory, &key, &root4b, size4b, &pin).unwrap();
+        assert_eq!(
+            read_file_range(&directory, &key, &root4b, size4b, 44 * CHUNK_SIZE as u64, 4).unwrap(),
+            b"keep"
+        );
+
+        // 5. Truncate to zero from non-empty clears the tree; 0 -> 0 is a no-op.
+        let (root_zero, size_zero) = write_file_chunks_with_pin(
+            &directory,
+            &key,
+            &root4b,
+            size4b,
+            0,
+            Some(0),
+            [],
+            ObjectDurability::Deferred,
+            Some(&pin),
+        )
+        .unwrap();
+        assert_eq!(size_zero, 0);
+        pin.sync_pending_objects(&directory, "barrier").unwrap();
+        validate_reachable_file_with_pin(&directory, &key, &root_zero, 0, &pin).unwrap();
+
+        writes.reset();
+        let (root_zero_noop, size_zero_noop) = write_file_chunks_with_pin(
+            &directory,
+            &key,
+            &root_zero,
+            0,
+            0,
+            Some(0),
+            [],
+            ObjectDurability::Deferred,
+            Some(&pin),
+        )
+        .unwrap();
+        assert_eq!((root_zero_noop, size_zero_noop), (root_zero, 0));
+        assert_eq!(writes.snapshot().total(), 0);
+
+        drop(writes);
         drop(pin);
         fs::remove_dir_all(directory).unwrap();
     }
