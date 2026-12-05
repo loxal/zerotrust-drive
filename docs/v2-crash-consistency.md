@@ -271,15 +271,15 @@ authenticated plan's quarantine without unlinking its bytes. The durable
 source-or-quarantine location of each candidate is its progress state: the
 destination file and destination directory are synchronized before the source
 directory, and the final marker records whole-plan completion.
-`--gc-v2-restore` additively reverses a partial or complete quarantine until
-purge intent exists. New physical purge is disabled on current platforms. No
-portable primitive can atomically authenticate an inode while excluding a
-concurrent rename, write, or hard-link mutation, so destructive truncation or
-unlink could erase newly arrived conflict evidence. `--gc-v2-purge`
-authenticates and revalidates a new plan, then fails without changing names or
-bytes, publishing intent, or creating tombstones. It remains only for
-backward-compatible completion of authenticated, already-zero tombstone
-evidence. Plans and markers are
+`--gc-v2-restore` additively reverses a partial or complete quarantine.
+Physical purge is disabled on current platforms. No portable primitive can
+atomically authenticate an inode while excluding a concurrent rename, write, or
+hard-link mutation, so destructive truncation or unlink could erase newly
+arrived conflict evidence. `--gc-v2-purge` authenticates the plan and fails
+unconditionally without changing names or bytes, pointing to quarantine and
+restore; any legacy purge artifacts (`purge-tombstones`, `purge.intent.age`,
+`purge.complete.age`) are preserved and fail closed across preview, quarantine,
+restore, and purge. Plans and markers are
 written under fresh recognized staging names, file-synchronized, and published
 to their final names by atomic no-replace rename plus directory `fsync`, so a
 partial staged write cannot wedge resume. Every mutating operation holds the
@@ -288,7 +288,7 @@ rename, directory `fsync`, cleanup, and recovery checkpoint.
 
 One shared 250,000-entry budget covers immutable-object and namespace
 inventory, ready controls, normal-write and migration evidence, migration
-receipts, GC operations, controls, quarantines, and compatibility tombstones.
+receipts, GC operations, controls, and quarantines.
 Authenticated plan ciphertext is limited to 64 MiB, and preview rejects an
 oversized scan or plan before creating persistent GC state.
 
@@ -333,9 +333,10 @@ provider sibling preservation, lineage/origin validation, sparse-tree edge
 cases, identical-write no-op behavior, and missing reachable objects.
 
 The offline-GC tests apply the same exhaustive returned-error method across
-quarantine, restore, staged controls, and compatibility purge recovery, then
-re-authenticate the live root and resume the exact plan. Separate regressions
-prove a new purge leaves the complete tree byte-for-byte unchanged.
+quarantine, restore, and staged controls, then re-authenticate the live root
+and resume the exact plan. Separate regressions prove `--gc-v2-purge`
+authenticates the plan and leaves the complete tree byte-for-byte unchanged,
+and that legacy purge artifacts fail closed without being touched.
 
 An additional opt-in harness runs the normal commit and recovery traces in
 fresh subprocesses and delivers `SIGKILL` immediately after each selected
@@ -418,8 +419,8 @@ store.
   Historical growth and evidence retirement therefore remain open policy
   problems for sustained write-heavy use.
 - Portable pathname APIs do not provide a transaction against a hostile sync
-  provider. Rather than retain a final destructive race window, new purge
-  fails read-only before intent publication. Pausing sync remains mandatory
+  provider. Rather than retain a final destructive race window, physical purge
+  is disabled and fails without mutating the store. Pausing sync remains mandatory
   for quarantine and restore because no local check is a provider transaction.
 - Pinned `openat` object I/O and pre/post identity checks do not make the
   top-level root exchange and child namespace one atomic provider operation.

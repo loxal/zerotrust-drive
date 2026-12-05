@@ -121,7 +121,7 @@ struct Cli {
     gc_v2_quarantine: Option<String>,
 
     /// Additively restore every exact object from a partial or completed v2 GC
-    /// quarantine before purge intent exists.
+    /// quarantine.
     #[arg(
         long,
         value_name = "PLAN_ID",
@@ -129,8 +129,9 @@ struct Cli {
     )]
     gc_v2_restore: Option<String>,
 
-    /// Resume authenticated compatibility evidence for an already-reclaimed
-    /// purge. New physical purge is disabled because it cannot be race-free.
+    /// Physical v2 GC purge is disabled because it cannot be race-free;
+    /// authenticates the plan and exits with an error without modifying the
+    /// store. Use --gc-v2-quarantine and --gc-v2-restore instead.
     #[arg(
         long,
         value_name = "PLAN_ID",
@@ -1137,12 +1138,8 @@ fn main() {
             return;
         }
         if let Some(plan_id) = cli.gc_v2_purge.as_deref() {
-            let (count, bytes) = v2::gc_purge(&base_path, &passphrase, plan_id)
-                .unwrap_or_else(|e| exit_with_error(e));
-            eprintln!(
-                "zerotrust-drive: completed compatibility recovery for {count} already-reclaimed v2 objects ({bytes} prior ciphertext bytes); authenticated plan, completion evidence, and zero-length purge tombstones remain"
-            );
-            return;
+            let Err(error) = v2::gc_purge(&base_path, &passphrase, plan_id);
+            exit_with_error(error);
         }
         unreachable!("gc_requested requires one GC action");
     }
@@ -2025,5 +2022,21 @@ mod main_tests {
         assert!(!cli.run.service);
         assert!(Cli::try_parse_from(["zdrive", "--telemetry", "verbose"]).is_err());
         assert!(Cli::try_parse_from(["zdrive", "--telemetry-instance", "../x"]).is_err());
+    }
+
+    #[test]
+    fn gc_v2_purge_flag_remains_parseable() {
+        let plan_id = "a".repeat(64);
+        let cli = Cli::try_parse_from([
+            "zdrive",
+            "--encrypted-dir",
+            "/tmp/store",
+            "--gc-v2-purge",
+            &plan_id,
+            "--confirm-sync-paused",
+        ])
+        .unwrap();
+        assert_eq!(cli.gc_v2_purge.as_deref(), Some(plan_id.as_str()));
+        assert!(cli.confirm_sync_paused);
     }
 }

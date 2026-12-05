@@ -389,17 +389,16 @@ GC. Run `--gc-v2` first; it does not modify the encrypted backing store or persi
 a deterministic plan ID. Use that exact ID with `--gc-v2-quarantine` and
 `--confirm-sync-paused`. Quarantine is resumable and moves exact object bytes without unlinking them.
 After validation, restore that exact plan when the objects should return to the live namespace.
-New physical purge is unavailable. `--gc-v2-purge` authenticates and revalidates a new plan, then
-returns read-only before intent, tombstone creation, or any byte/name change. The flag remains only
-to complete authenticated compatibility evidence when every candidate already has an exact
-zero-length tombstone; a full tombstone or quarantined object is preserved and refused.
+Physical purge is disabled. `--gc-v2-purge` authenticates the plan and then returns an error
+pointing to quarantine and restore without changing any byte or name. Any legacy purge artifacts
+are preserved and fail closed.
 
-Do not delete the authenticated GC operation directory by hand. Preview, quarantine, and purge
-stop on pending migration/rekey state, provider siblings, unknown or untrusted evidence, or a
-stale live inventory. Restore is intentionally narrower and additive before purge intent: it
-authenticates the current key, stored GC operation, and exact candidate state and remains available
-after unrelated live-root or evidence drift so it can put authenticated quarantined bytes back.
-Missing/corrupt planned objects or ambiguous source/quarantine copies still fail closed. The
+Do not delete the authenticated GC operation directory by hand. Preview and quarantine stop on
+pending migration/rekey state, provider siblings, unknown or legacy purge evidence, or a stale
+live inventory. Restore is intentionally narrower and additive: it authenticates the current key,
+stored GC operation, and exact candidate state and remains available after unrelated live-root or
+evidence drift so it can put authenticated quarantined bytes back. Missing/corrupt planned
+objects, ambiguous source/quarantine copies, or legacy purge artifacts still fail closed. The
 confirmation flag records an operator assertion; it cannot pause a provider, exclude a remote
 writer, or prove that every replica has converged.
 

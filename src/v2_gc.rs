@@ -5,10 +5,10 @@
 //! The collector never mutates the authenticated root or an immutable object.
 //! A read-only preview authenticates every strong root and the complete object
 //! graph first. An explicitly confirmed operation can then move only proven
-//! unreachable objects into a plan-bound quarantine. New destructive physical
-//! reclaim is disabled because current platforms provide no race-free
-//! exclusive-mutation primitive. Purge only validates and completes legacy
-//! operations whose authenticated zero-length tombstones already exist.
+//! unreachable objects into a plan-bound quarantine, and restore can return
+//! them. Destructive physical reclaim is disabled because current platforms
+//! provide no race-free exclusive-mutation primitive; `--gc-v2-purge`
+//! authenticates the plan and refuses without modifying the store.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -29,8 +29,6 @@ const GC_VERSION: u32 = 1;
 const GC_DIRECTORY: &str = "gc";
 const GC_QUARANTINE_DIRECTORY: &str = "quarantine";
 const GC_PURGE_TOMBSTONE_DIRECTORY: &str = "purge-tombstones";
-const GC_PURGE_TOMBSTONE_PREFIX: &str = "purge-";
-const GC_PURGE_TOMBSTONE_SUFFIX: &str = ".tombstone";
 const GC_PLAN_FILE: &str = "plan.age";
 const GC_QUARANTINE_COMPLETE_FILE: &str = "quarantine.complete.age";
 const GC_RESTORE_COMPLETE_FILE: &str = "restore.complete.age";
@@ -48,26 +46,16 @@ enum GcControlKind {
     Plan,
     Quarantine,
     Restore,
-    PurgeIntent,
-    Purge,
 }
 
 impl GcControlKind {
-    const ALL: [Self; 5] = [
-        Self::Plan,
-        Self::Quarantine,
-        Self::Restore,
-        Self::PurgeIntent,
-        Self::Purge,
-    ];
+    const ALL: [Self; 3] = [Self::Plan, Self::Quarantine, Self::Restore];
 
     fn token(self) -> &'static str {
         match self {
             Self::Plan => "plan",
             Self::Quarantine => "quarantine",
             Self::Restore => "restore",
-            Self::PurgeIntent => "purge-intent",
-            Self::Purge => "purge",
         }
     }
 
@@ -76,17 +64,13 @@ impl GcControlKind {
             Self::Plan => GC_PLAN_FILE,
             Self::Quarantine => GC_QUARANTINE_COMPLETE_FILE,
             Self::Restore => GC_RESTORE_COMPLETE_FILE,
-            Self::PurgeIntent => GC_PURGE_INTENT_FILE,
-            Self::Purge => GC_PURGE_COMPLETE_FILE,
         }
     }
 
     fn maximum_ciphertext_len(self) -> u64 {
         match self {
             Self::Plan => MAX_GC_PLAN_CIPHERTEXT,
-            Self::Quarantine | Self::Restore | Self::PurgeIntent | Self::Purge => {
-                MAX_METADATA_OBJECT + V1_CIPHERTEXT_OVERHEAD
-            }
+            Self::Quarantine | Self::Restore => MAX_METADATA_OBJECT + V1_CIPHERTEXT_OVERHEAD,
         }
     }
 }
@@ -1142,14 +1126,12 @@ struct OperationPaths {
     gc_root: PathBuf,
     operation: PathBuf,
     quarantine: PathBuf,
-    purge_tombstones: PathBuf,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GcOperationPhase {
     Active,
     Restored,
-    Purged,
 }
 
 fn operation_paths(base_path: &Path, id: &str) -> std::io::Result<OperationPaths> {
@@ -1160,23 +1142,9 @@ fn operation_paths(base_path: &Path, id: &str) -> std::io::Result<OperationPaths
     Ok(OperationPaths {
         objects: namespace.join(OBJECTS_DIRECTORY),
         quarantine: operation.join(GC_QUARANTINE_DIRECTORY),
-        purge_tombstones: operation.join(GC_PURGE_TOMBSTONE_DIRECTORY),
         gc_root,
         operation,
     })
-}
-
-fn purge_tombstone_name(id: &[u8; 16]) -> String {
-    format!(
-        "{GC_PURGE_TOMBSTONE_PREFIX}{}{GC_PURGE_TOMBSTONE_SUFFIX}",
-        to_hex(id)
-    )
-}
-
-fn purge_tombstone_id(name: &str) -> Option<[u8; 16]> {
-    name.strip_prefix(GC_PURGE_TOMBSTONE_PREFIX)
-        .and_then(|value| value.strip_suffix(GC_PURGE_TOMBSTONE_SUFFIX))
-        .and_then(from_hex)
 }
 
 fn control_stage_name(kind: GcControlKind, nonce: &[u8; 16]) -> String {
@@ -1423,8 +1391,6 @@ fn marker_kind(operation: &str) -> std::io::Result<GcControlKind> {
     Ok(match operation {
         "quarantine" => GcControlKind::Quarantine,
         "restore" => GcControlKind::Restore,
-        "purge-intent" => GcControlKind::PurgeIntent,
-        "purge" => GcControlKind::Purge,
         _ => return Err(io_invalid("unsupported v2 GC marker operation")),
     })
 }
@@ -1580,217 +1546,25 @@ fn validate_quarantine_inventory(
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PurgeTombstoneState {
-    Full,
-    Reclaimed,
-}
-
-#[derive(Clone, Debug)]
-struct PurgeTombstoneEvidence {
-    state: PurgeTombstoneState,
-    identity: FileIdentity,
-}
-
-fn verify_reclaimed_tombstone_at(path: &Path) -> std::io::Result<()> {
-    let before = fs::symlink_metadata(path)?;
-    if !before.file_type().is_file() || before.file_type().is_symlink() || before.len() != 0 {
-        return Err(io_invalid(format!(
-            "v2 GC purge tombstone {} is not an explicit zero-length regular file",
-            path.display()
-        )));
-    }
-    #[cfg(unix)]
-    if before.nlink() != 1 {
-        return Err(io_invalid(format!(
-            "v2 GC purge tombstone {} has {} hard links; preserving every name",
-            path.display(),
-            before.nlink()
-        )));
-    }
-    let after = fs::symlink_metadata(path)?;
-    #[cfg(unix)]
-    if after.dev() != before.dev()
-        || after.ino() != before.ino()
-        || after.nlink() != 1
-        || after.len() != 0
-    {
-        return Err(io_invalid(format!(
-            "v2 GC purge tombstone {} changed identity while being inspected",
-            path.display()
-        )));
-    }
-    #[cfg(not(unix))]
-    if !after.file_type().is_file() || after.file_type().is_symlink() || after.len() != 0 {
-        return Err(io_invalid(format!(
-            "v2 GC purge tombstone {} changed while being inspected",
-            path.display()
-        )));
-    }
-    Ok(())
-}
-
-fn inspect_purge_tombstones_with_budget(
-    base_path: &Path,
-    paths: &OperationPaths,
-    plan: &GcPlan,
-    budget: &mut crate::v2_migrate::GcScanBudget,
-) -> std::io::Result<HashMap<[u8; 16], PurgeTombstoneEvidence>> {
-    let metadata = match fs::symlink_metadata(&paths.purge_tombstones) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
-        Err(error) => return Err(error),
-    };
-    if !metadata.file_type().is_dir() || metadata.file_type().is_symlink() {
-        return Err(io_invalid(format!(
-            "{} is not a real v2 GC purge-tombstone directory",
-            paths.purge_tombstones.display()
-        )));
-    }
-    let expected: HashMap<_, _> = plan
-        .core
-        .candidates
-        .iter()
-        .map(|candidate| (candidate.reference.id, candidate))
-        .collect();
-    let mut tombstones = HashMap::new();
-    for entry in fs::read_dir(&paths.purge_tombstones)? {
-        let entry = entry?;
-        budget
-            .charge("v2 GC purge-tombstone inventory")
-            .map_err(io_invalid)?;
-        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-            return Err(io_invalid(
-                "v2 GC purge tombstones contain non-UTF-8 conflict evidence",
-            ));
-        };
-        let id = purge_tombstone_id(&name).ok_or_else(|| {
-            io_invalid(format!(
-                "v2 GC purge tombstones contain unexpected entry {name:?}; preserving it"
-            ))
-        })?;
-        if name != purge_tombstone_name(&id) {
-            return Err(io_invalid(format!(
-                "v2 GC purge tombstones contain noncanonical entry {name:?}; preserving it"
-            )));
-        }
-        let candidate = expected.get(&id).ok_or_else(|| {
-            io_invalid(format!(
-                "v2 GC purge tombstone {name:?} is not named by its authenticated plan; preserving it"
-            ))
-        })?;
-        let entry_path = entry.path();
-        let entry_metadata = fs::symlink_metadata(&entry_path)?;
-        let state = if entry_metadata.len() == 0 {
-            verify_reclaimed_tombstone_at(&entry_path)?;
-            PurgeTombstoneState::Reclaimed
-        } else {
-            verify_object_at(&entry_path, candidate)?;
-            PurgeTombstoneState::Full
-        };
-        let identity = FileIdentity {
-            relative_path: checked_relative(base_path, &entry_path)?,
-            ciphertext_len: match state {
-                PurgeTombstoneState::Full => candidate.ciphertext_len,
-                PurgeTombstoneState::Reclaimed => 0,
-            },
-            digest: match state {
-                PurgeTombstoneState::Full => candidate.reference.digest,
-                PurgeTombstoneState::Reclaimed => digest_bytes(&[]),
-            },
-        };
-        if tombstones
-            .insert(id, PurgeTombstoneEvidence { state, identity })
-            .is_some()
-        {
-            return Err(io_invalid(format!(
-                "v2 GC purge tombstone {name:?} is duplicated; preserving every name"
-            )));
-        }
-        if tombstones.len() > MAX_GC_OBJECTS {
-            return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
-        }
-    }
-    Ok(tombstones)
-}
-
-fn inspect_purge_tombstones(
-    base_path: &Path,
-    paths: &OperationPaths,
-    plan: &GcPlan,
-) -> std::io::Result<HashMap<[u8; 16], PurgeTombstoneEvidence>> {
-    let mut budget = crate::v2_migrate::GcScanBudget::production();
-    inspect_purge_tombstones_with_budget(base_path, paths, plan, &mut budget)
-}
-
 fn operation_phase(
-    base_path: &Path,
     paths: &OperationPaths,
     key: &[u8; 32],
     plan: &GcPlan,
     budget: &mut crate::v2_migrate::GcScanBudget,
-) -> std::io::Result<(GcOperationPhase, HashMap<[u8; 16], PurgeTombstoneEvidence>)> {
+) -> std::io::Result<GcOperationPhase> {
     validate_quarantine_inventory(paths, plan, budget)?;
-    let tombstones = inspect_purge_tombstones_with_budget(base_path, paths, plan, budget)?;
-    let quarantine_complete = read_marker(paths, key, &plan.plan_id, "quarantine")?;
+    let _quarantine_complete = read_marker(paths, key, &plan.plan_id, "quarantine")?;
     let restore_complete = read_marker(paths, key, &plan.plan_id, "restore")?;
-    let purge_intent = read_marker(paths, key, &plan.plan_id, "purge-intent")?;
-    let purge_complete = read_marker(paths, key, &plan.plan_id, "purge")?;
-    if restore_complete && (purge_intent || purge_complete) {
-        return Err(io_invalid(format!(
-            "v2 GC operation {} has contradictory restore and purge evidence",
-            plan.plan_id
-        )));
-    }
-    if purge_complete && (!purge_intent || !quarantine_complete) {
-        return Err(io_invalid(format!(
-            "v2 GC operation {} has purge completion without its authenticated prerequisites",
-            plan.plan_id
-        )));
-    }
-    if purge_intent && !quarantine_complete {
-        return Err(io_invalid(format!(
-            "v2 GC operation {} has purge intent without completed quarantine",
-            plan.plan_id
-        )));
-    }
-    if !purge_intent && !tombstones.is_empty() {
-        return Err(io_invalid(format!(
-            "v2 GC operation {} has purge tombstones without durable authenticated purge intent; preserving them",
-            plan.plan_id
-        )));
-    }
 
     for candidate in &plan.core.candidates {
         let state = candidate_state(paths, candidate)?;
-        let tombstone = tombstones
-            .get(&candidate.reference.id)
-            .map(|evidence| evidence.state);
         let valid = if restore_complete {
-            state == QuarantineState::Source && tombstone.is_none()
-        } else if purge_complete {
-            state == QuarantineState::Missing && tombstone == Some(PurgeTombstoneState::Reclaimed)
-        } else if purge_intent {
-            matches!(
-                (state, tombstone),
-                (QuarantineState::Quarantined, None)
-                    | (
-                        QuarantineState::Missing,
-                        Some(PurgeTombstoneState::Full | PurgeTombstoneState::Reclaimed)
-                    )
-            )
-        } else if quarantine_complete {
-            tombstone.is_none()
-                && matches!(
-                    state,
-                    QuarantineState::Source | QuarantineState::Quarantined
-                )
+            state == QuarantineState::Source
         } else {
-            tombstone.is_none()
-                && matches!(
-                    state,
-                    QuarantineState::Source | QuarantineState::Quarantined
-                )
+            matches!(
+                state,
+                QuarantineState::Source | QuarantineState::Quarantined
+            )
         };
         if !valid {
             return Err(io_invalid(format!(
@@ -1803,12 +1577,10 @@ fn operation_phase(
     }
     let phase = if restore_complete {
         GcOperationPhase::Restored
-    } else if purge_complete {
-        GcOperationPhase::Purged
     } else {
         GcOperationPhase::Active
     };
-    Ok((phase, tombstones))
+    Ok(phase)
 }
 
 fn audit_gc_operations_with_budget(
@@ -1878,13 +1650,18 @@ fn audit_gc_operations_with_budget(
             }
             if matches!(
                 name.as_str(),
+                GC_PURGE_TOMBSTONE_DIRECTORY | GC_PURGE_INTENT_FILE | GC_PURGE_COMPLETE_FILE
+            ) {
+                return Err(io_invalid(format!(
+                    "v2 GC operation {id} contains unsupported legacy purge evidence {name:?}; preserving it"
+                )));
+            }
+            if matches!(
+                name.as_str(),
                 GC_PLAN_FILE
                     | GC_QUARANTINE_DIRECTORY
-                    | GC_PURGE_TOMBSTONE_DIRECTORY
                     | GC_QUARANTINE_COMPLETE_FILE
                     | GC_RESTORE_COMPLETE_FILE
-                    | GC_PURGE_INTENT_FILE
-                    | GC_PURGE_COMPLETE_FILE
             ) {
                 continue;
             }
@@ -1904,9 +1681,7 @@ fn audit_gc_operations_with_budget(
                 )));
             }
             if child_names.iter().any(|name| {
-                name != GC_QUARANTINE_DIRECTORY
-                    && name != GC_PURGE_TOMBSTONE_DIRECTORY
-                    && parse_control_stage_name(name).is_none()
+                name != GC_QUARANTINE_DIRECTORY && parse_control_stage_name(name).is_none()
             }) {
                 return Err(io_invalid(format!(
                     "incomplete v2 GC operation {id} contains unauthenticated control artifacts"
@@ -1923,17 +1698,6 @@ fn audit_gc_operations_with_budget(
                     )));
                 }
             }
-            if child_names.contains(GC_PURGE_TOMBSTONE_DIRECTORY) {
-                let metadata = fs::symlink_metadata(&paths.purge_tombstones)?;
-                if !metadata.file_type().is_dir()
-                    || metadata.file_type().is_symlink()
-                    || fs::read_dir(&paths.purge_tombstones)?.next().is_some()
-                {
-                    return Err(io_invalid(format!(
-                        "incomplete v2 GC operation {id} has ambiguous purge tombstones"
-                    )));
-                }
-            }
             continue;
         };
         if !child_names.contains(GC_QUARANTINE_DIRECTORY) {
@@ -1941,17 +1705,16 @@ fn audit_gc_operations_with_budget(
                 "authenticated v2 GC operation {id} has no quarantine directory"
             )));
         }
-        let (phase, tombstones) = operation_phase(base_path, &paths, key, &plan, budget)?;
+        let phase = operation_phase(&paths, key, &plan, budget)?;
         if phase == GcOperationPhase::Active && resume_plan_id != Some(id.as_str()) {
             return Err(io_invalid(format!(
-                "v2 GC operation {id} is incomplete; resume quarantine, restore, or purge before starting another preview"
+                "v2 GC operation {id} is incomplete; resume quarantine or restore before starting another preview"
             )));
         }
         if resume_plan_id == Some(id.as_str()) {
             continue;
         }
         anchors.extend(staged_control_anchors);
-        anchors.extend(tombstones.into_values().map(|evidence| evidence.identity));
         let (plan_identity, _) = file_identity(
             base_path,
             &paths.operation.join(GC_PLAN_FILE),
@@ -1961,8 +1724,6 @@ fn audit_gc_operations_with_budget(
         for (name, operation) in [
             (GC_QUARANTINE_COMPLETE_FILE, "quarantine"),
             (GC_RESTORE_COMPLETE_FILE, "restore"),
-            (GC_PURGE_INTENT_FILE, "purge-intent"),
-            (GC_PURGE_COMPLETE_FILE, "purge"),
         ] {
             if child_names.contains(name) {
                 if !read_marker(&paths, key, &id, operation)? {
@@ -2102,86 +1863,11 @@ fn openat_readonly(directory: &File, name: &str) -> std::io::Result<File> {
     }
 }
 
-#[cfg(unix)]
-fn openat_directory(directory: &File, name: &str) -> std::io::Result<File> {
-    let name = CString::new(name)?;
-    let descriptor = unsafe {
-        libc::openat(
-            directory.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if descriptor < 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(unsafe { File::from_raw_fd(descriptor) })
-    }
-}
-
-#[cfg(all(test, unix))]
-fn ensure_purge_tombstone_directory(
-    operation_directory: &File,
-    paths: &OperationPaths,
-) -> std::io::Result<File> {
-    let name = CString::new(GC_PURGE_TOMBSTONE_DIRECTORY)?;
-    let result = unsafe { libc::mkdirat(operation_directory.as_raw_fd(), name.as_ptr(), 0o700) };
-    let created = if result == 0 {
-        fault::checkpoint(
-            DurabilityEvent::Write,
-            "create v2 GC purge-tombstone directory",
-        )?;
-        true
-    } else {
-        let error = std::io::Error::last_os_error();
-        if error.kind() != std::io::ErrorKind::AlreadyExists {
-            return Err(error);
-        }
-        false
-    };
-    let directory = openat_directory(operation_directory, GC_PURGE_TOMBSTONE_DIRECTORY)?;
-    verify_open_directory_path(
-        &directory,
-        &paths.purge_tombstones,
-        "v2 GC purge-tombstone directory",
-    )?;
-    sync_open_directory(
-        operation_directory,
-        "persist v2 GC purge-tombstone directory name",
-    )?;
-    if !created {
-        fault::checkpoint(
-            DurabilityEvent::Recovery,
-            "resume existing v2 GC purge-tombstone directory",
-        )?;
-    }
-    Ok(directory)
-}
-
-#[cfg(all(test, not(unix)))]
-fn ensure_purge_tombstone_directory(
-    _operation_directory: &File,
-    _paths: &OperationPaths,
-) -> std::io::Result<File> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "pinned purge-tombstone directory creation is unavailable on this platform",
-    ))
-}
-
 #[cfg(not(unix))]
 fn openat_readonly(_directory: &File, _name: &str) -> std::io::Result<File> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "directory-relative no-follow reads are unavailable on this platform",
-    ))
-}
-
-#[cfg(not(unix))]
-fn openat_directory(_directory: &File, _name: &str) -> std::io::Result<File> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "directory-relative no-follow directory opens are unavailable on this platform",
     ))
 }
 
@@ -2267,48 +1953,6 @@ fn verify_object_in_directory(
     identity: &ObjectIdentity,
 ) -> std::io::Result<OpenedObject> {
     verify_open_object(openat_readonly(directory, name)?, name, identity)
-}
-
-#[cfg(unix)]
-fn verify_reclaimed_tombstone_in_directory(
-    directory: &File,
-    name: &str,
-) -> std::io::Result<OpenedObject> {
-    let file = openat_readonly(directory, name)?;
-    let before = file.metadata()?;
-    if !before.is_file() || before.len() != 0 || before.nlink() != 1 {
-        return Err(io_invalid(format!(
-            "v2 GC purge tombstone {name:?} is not the exact single-link reclaimed file"
-        )));
-    }
-    let after = file.metadata()?;
-    if after.dev() != before.dev()
-        || after.ino() != before.ino()
-        || after.nlink() != 1
-        || after.len() != 0
-    {
-        return Err(io_invalid(format!(
-            "v2 GC purge tombstone {name:?} changed identity while being verified"
-        )));
-    }
-    Ok(OpenedObject {
-        file,
-        verified: VerifiedObject {
-            device: after.dev(),
-            inode: after.ino(),
-        },
-    })
-}
-
-#[cfg(not(unix))]
-fn verify_reclaimed_tombstone_in_directory(
-    _directory: &File,
-    _name: &str,
-) -> std::io::Result<OpenedObject> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "pinned reclaimed tombstone verification is unavailable on this platform",
-    ))
 }
 
 #[cfg(not(unix))]
@@ -2826,12 +2470,9 @@ fn quarantine_plan(base_path: &Path, key: &[u8; 32], plan: &GcPlan) -> std::io::
     }
     persist_gc_plan(base_path, key, plan)?;
     let paths = operation_paths(base_path, &plan.plan_id)?;
-    if read_marker(&paths, key, &plan.plan_id, "restore")?
-        || read_marker(&paths, key, &plan.plan_id, "purge-intent")?
-        || read_marker(&paths, key, &plan.plan_id, "purge")?
-    {
+    if read_marker(&paths, key, &plan.plan_id, "restore")? {
         return Err(io_invalid(
-            "v2 GC plan has already entered restore or purge; it cannot be quarantined again",
+            "v2 GC plan has already been restored; it cannot be quarantined again",
         ));
     }
     validate_resume_snapshot(base_path, key, plan)?;
@@ -3010,14 +2651,6 @@ pub(crate) fn gc_restore(
 ) -> Result<usize, String> {
     ensure_gc_mutation_supported()?;
     let (key, _, plan, paths) = load_existing_operation(base_path, passphrase, plan_id, false)?;
-    if read_marker(&paths, &key, plan_id, "purge-intent").map_err(|error| error.to_string())?
-        || read_marker(&paths, &key, plan_id, "purge").map_err(|error| error.to_string())?
-    {
-        return Err(
-            "v2 GC purge has started; restoring an incomplete set would hide deletion evidence"
-                .to_string(),
-        );
-    }
     let objects_directory =
         open_real_directory(&paths.objects).map_err(|error| error.to_string())?;
     let quarantine_directory =
@@ -3099,286 +2732,16 @@ pub(crate) fn gc_restore(
     Ok(plan.core.candidates.len())
 }
 
-fn validate_purge_snapshot(
-    base_path: &Path,
-    key: &[u8; 32],
-    plan: &GcPlan,
-    intent_exists: bool,
-) -> std::io::Result<HashMap<[u8; 16], PurgeTombstoneEvidence>> {
-    let (_, current_kdf_fingerprint) = load_kdf_with_fingerprint(base_path)
-        .map_err(io_invalid)?
-        .ok_or_else(|| io_invalid("KDF metadata disappeared during v2 GC purge"))?;
-    if current_kdf_fingerprint != plan.core.kdf_fingerprint {
-        return Err(io_invalid(
-            "KDF metadata changed before v2 GC purge; preserving the quarantine",
-        ));
-    }
-    let current = collect_live_scan(
-        base_path,
-        key,
-        &current_kdf_fingerprint,
-        Some(&plan.plan_id),
-    )?;
-    if current.object_namespace != plan.core.object_namespace
-        || current.anchors != plan.core.anchors
-    {
-        return Err(io_invalid(
-            "v2 GC anchors changed before purge; preserving the quarantine",
-        ));
-    }
-    let candidate_ids: HashSet<_> = plan
-        .core
-        .candidates
-        .iter()
-        .map(|candidate| candidate.reference.id)
-        .collect();
-    let expected_objects: Vec<_> = plan
-        .core
-        .objects
-        .iter()
-        .filter(|object| !candidate_ids.contains(&object.reference.id))
-        .cloned()
-        .collect();
-    let current_objects: Vec<_> = current.inventory.values().cloned().collect();
-    let preserved_ids: HashSet<_> = plan
-        .core
-        .preserved_unidentified
-        .iter()
-        .map(|object| object.reference.id)
-        .collect();
-    let expected_protected: HashSet<_> = expected_objects
-        .iter()
-        .filter(|object| !preserved_ids.contains(&object.reference.id))
-        .map(|object| object.reference.id)
-        .collect();
-    if current_objects != expected_objects || current.protected != expected_protected {
-        return Err(io_invalid(
-            "v2 object inventory changed after quarantine; refusing purge",
-        ));
-    }
-    let paths = operation_paths(base_path, &plan.plan_id)?;
-    let tombstones = inspect_purge_tombstones(base_path, &paths, plan)?;
-    if !intent_exists && !tombstones.is_empty() {
-        return Err(io_invalid(
-            "v2 GC purge tombstones exist before durable authenticated purge intent; preserving them",
-        ));
-    }
-    for candidate in &plan.core.candidates {
-        let state = candidate_state(&paths, candidate)?;
-        let tombstone = tombstones
-            .get(&candidate.reference.id)
-            .map(|evidence| evidence.state);
-        match (state, tombstone) {
-            (QuarantineState::Quarantined, None) => {}
-            (
-                QuarantineState::Missing,
-                Some(PurgeTombstoneState::Full | PurgeTombstoneState::Reclaimed),
-            ) if intent_exists => {}
-            (QuarantineState::Missing, None) if !intent_exists => {
-                return Err(io_invalid(format!(
-                    "v2 GC candidate {} disappeared before durable purge intent",
-                    object_name(&candidate.reference.id)
-                )));
-            }
-            (QuarantineState::Source, _) => {
-                return Err(io_invalid(format!(
-                    "v2 GC candidate {} reappeared in the live object namespace",
-                    object_name(&candidate.reference.id)
-                )));
-            }
-            (QuarantineState::Both, _) => {
-                return Err(io_invalid(format!(
-                    "v2 GC candidate {} exists in source and quarantine; preserving both",
-                    object_name(&candidate.reference.id)
-                )));
-            }
-            (state, tombstone) => {
-                return Err(io_invalid(format!(
-                    "v2 GC candidate {} has ambiguous purge state {state:?} with tombstone {tombstone:?}; preserving every name",
-                    object_name(&candidate.reference.id)
-                )));
-            }
-        }
-    }
-    Ok(tombstones)
-}
-
 pub(crate) fn gc_purge(
     base_path: &Path,
     passphrase: &str,
     plan_id: &str,
-) -> Result<(usize, u64), String> {
-    ensure_gc_mutation_supported()?;
-    let (key, _, plan, paths) = load_existing_operation(base_path, passphrase, plan_id, true)?;
-    let operation_directory =
-        open_real_directory(&paths.operation).map_err(|error| error.to_string())?;
-    verify_open_directory_path(
-        &operation_directory,
-        &paths.operation,
-        "v2 GC operation directory",
+) -> Result<std::convert::Infallible, String> {
+    let _ = load_existing_operation(base_path, passphrase, plan_id, true)?;
+    Err(
+        "physical v2 GC reclaim is disabled: current platforms provide no primitive which can atomically authenticate an inode and exclude concurrent rename, write, or hard-link mutation; use --gc-v2-quarantine to isolate unreachable objects or --gc-v2-restore to return them; no bytes or names were changed"
+            .to_string(),
     )
-    .map_err(|error| error.to_string())?;
-    if !read_marker(&paths, &key, plan_id, "quarantine").map_err(|error| error.to_string())? {
-        return Err("v2 GC quarantine is incomplete; resume it before purge".to_string());
-    }
-    if read_marker(&paths, &key, plan_id, "restore").map_err(|error| error.to_string())? {
-        return Err("v2 GC plan was restored and cannot be purged".to_string());
-    }
-    let intent_exists =
-        read_marker(&paths, &key, plan_id, "purge-intent").map_err(|error| error.to_string())?;
-    if !intent_exists {
-        return Err(
-            "physical v2 GC reclaim is disabled: current platforms provide no primitive which can atomically authenticate an inode and exclude concurrent rename, write, or hard-link mutation; the complete quarantine remains restorable and no purge intent was published"
-                .to_string(),
-        );
-    }
-    let tombstones =
-        validate_purge_snapshot(base_path, &key, &plan, true).map_err(|error| error.to_string())?;
-    for candidate in &plan.core.candidates {
-        let state = candidate_state(&paths, candidate).map_err(|error| error.to_string())?;
-        let tombstone = tombstones
-            .get(&candidate.reference.id)
-            .map(|evidence| evidence.state);
-        if state != QuarantineState::Missing || tombstone != Some(PurgeTombstoneState::Reclaimed) {
-            return Err(format!(
-                "physical v2 GC reclaim cannot safely resume candidate {} from state {state:?} with tombstone {tombstone:?}; preserving the complete quarantine or full tombstone",
-                object_name(&candidate.reference.id)
-            ));
-        }
-    }
-    let quarantine_directory = openat_directory(&operation_directory, GC_QUARANTINE_DIRECTORY)
-        .map_err(|error| error.to_string())?;
-    let purge_tombstone_directory =
-        openat_directory(&operation_directory, GC_PURGE_TOMBSTONE_DIRECTORY)
-            .map_err(|error| error.to_string())?;
-    write_marker(&paths, &key, plan_id, "quarantine").map_err(|error| error.to_string())?;
-    write_marker(&paths, &key, plan_id, "purge-intent").map_err(|error| error.to_string())?;
-    fault::checkpoint(
-        DurabilityEvent::Recovery,
-        "resume durably published authenticated v2 GC purge intent",
-    )
-    .map_err(|error| error.to_string())?;
-
-    let objects_directory =
-        open_real_directory(&paths.objects).map_err(|error| error.to_string())?;
-    verify_open_directory_path(
-        &operation_directory,
-        &paths.operation,
-        "v2 GC operation directory",
-    )
-    .map_err(|error| error.to_string())?;
-    for candidate in &plan.core.candidates {
-        verify_open_directory_path(
-            &operation_directory,
-            &paths.operation,
-            "v2 GC operation directory",
-        )
-        .map_err(|error| error.to_string())?;
-        verify_open_directory_path(&objects_directory, &paths.objects, "v2 object namespace")
-            .map_err(|error| error.to_string())?;
-        verify_open_directory_path(
-            &quarantine_directory,
-            &paths.quarantine,
-            "v2 GC quarantine directory",
-        )
-        .map_err(|error| error.to_string())?;
-        verify_open_directory_path(
-            &purge_tombstone_directory,
-            &paths.purge_tombstones,
-            "v2 GC purge-tombstone directory",
-        )
-        .map_err(|error| error.to_string())?;
-        let name = object_name(&candidate.reference.id);
-        let tombstone_name = purge_tombstone_name(&candidate.reference.id);
-        let (state, _, _) =
-            candidate_state_in_directories(&objects_directory, &quarantine_directory, candidate)
-                .map_err(|error| error.to_string())?;
-        if state != QuarantineState::Missing {
-            return Err(format!(
-                "v2 GC compatibility recovery observed candidate {name} change to state {state:?}; preserving every name"
-            ));
-        }
-        let reclaimed =
-            verify_reclaimed_tombstone_in_directory(&purge_tombstone_directory, &tombstone_name)
-                .map_err(|error| error.to_string())?;
-        sync_open_file(
-            &reclaimed.file,
-            "persist resumed reclaimed v2 GC purge tombstone",
-        )
-        .map_err(|error| error.to_string())?;
-        sync_open_directory(
-            &purge_tombstone_directory,
-            "recover reclaimed v2 GC purge tombstone name",
-        )
-        .map_err(|error| error.to_string())?;
-        sync_open_directory(
-            &quarantine_directory,
-            "recover empty v2 GC quarantine namespace",
-        )
-        .map_err(|error| error.to_string())?;
-        fault::checkpoint(
-            DurabilityEvent::Recovery,
-            "resume previously reclaimed v2 GC purge tombstone",
-        )
-        .map_err(|error| error.to_string())?;
-    }
-    let tombstones =
-        validate_purge_snapshot(base_path, &key, &plan, true).map_err(|error| error.to_string())?;
-    verify_open_directory_path(
-        &operation_directory,
-        &paths.operation,
-        "v2 GC operation directory",
-    )
-    .map_err(|error| error.to_string())?;
-    verify_open_directory_path(&objects_directory, &paths.objects, "v2 object namespace")
-        .map_err(|error| error.to_string())?;
-    verify_open_directory_path(
-        &quarantine_directory,
-        &paths.quarantine,
-        "v2 GC quarantine directory",
-    )
-    .map_err(|error| error.to_string())?;
-    require_candidate_state_in_directories(
-        &objects_directory,
-        &quarantine_directory,
-        &plan.core.candidates,
-        QuarantineState::Missing,
-        "purge completion",
-    )
-    .map_err(|error| error.to_string())?;
-    verify_open_directory_path(
-        &purge_tombstone_directory,
-        &paths.purge_tombstones,
-        "v2 GC purge-tombstone directory",
-    )
-    .map_err(|error| error.to_string())?;
-    for candidate in &plan.core.candidates {
-        if tombstones
-            .get(&candidate.reference.id)
-            .map(|evidence| evidence.state)
-            != Some(PurgeTombstoneState::Reclaimed)
-        {
-            return Err(format!(
-                "v2 GC candidate {} has no exact reclaimed tombstone before purge completion",
-                object_name(&candidate.reference.id)
-            ));
-        }
-    }
-    write_marker(&paths, &key, plan_id, "purge").map_err(|error| error.to_string())?;
-    verify_open_directory_path(
-        &operation_directory,
-        &paths.operation,
-        "v2 GC operation directory",
-    )
-    .map_err(|error| error.to_string())?;
-    audit_gc_operations(base_path, &key, Some(plan_id)).map_err(|error| error.to_string())?;
-    let bytes = plan
-        .core
-        .candidates
-        .iter()
-        .map(|candidate| candidate.ciphertext_len)
-        .sum();
-    Ok((plan.core.candidates.len(), bytes))
 }
 
 #[cfg(test)]
@@ -3709,6 +3072,8 @@ mod tests {
             error.contains("physical v2 GC reclaim is disabled"),
             "{error}"
         );
+        assert!(error.contains("--gc-v2-quarantine"), "{error}");
+        assert!(error.contains("--gc-v2-restore"), "{error}");
         assert!(
             !purge_paths
                 .objects
@@ -3717,7 +3082,12 @@ mod tests {
         );
         assert!(purge_paths.operation.join(GC_PLAN_FILE).exists());
         assert_eq!(fs::read(&quarantine_path).unwrap(), quarantine_before);
-        assert!(!purge_paths.purge_tombstones.exists());
+        assert!(
+            !purge_paths
+                .operation
+                .join(GC_PURGE_TOMBSTONE_DIRECTORY)
+                .exists()
+        );
         assert!(!purge_paths.operation.join(GC_PURGE_INTENT_FILE).exists());
         assert!(!purge_paths.operation.join(GC_PURGE_COMPLETE_FILE).exists());
         assert_eq!(tree_snapshot(&purge_dir), purge_before);
@@ -4331,38 +3701,6 @@ mod tests {
     }
 
     #[test]
-    fn purge_revalidates_root_after_durable_intent() {
-        let (directory, key, _, id) = quarantined_store("purge-root-race");
-        let paths = operation_paths(&directory, &id).unwrap();
-        write_marker(&paths, &key, &id, "purge-intent").unwrap();
-        let quarantined_names: Vec<_> = fs::read_dir(&paths.quarantine)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-
-        let (mut index, previous) = load(&directory, &key).unwrap();
-        index.inodes.get_mut(&2).unwrap().mtime_secs += 1;
-        let (_, current_kdf) = load_kdf_with_fingerprint(&directory).unwrap().unwrap();
-        commit(
-            &directory,
-            &key,
-            &serde_json::to_vec(&index).unwrap(),
-            Some(&previous),
-            &current_kdf,
-        )
-        .unwrap();
-
-        let error = gc_purge(&directory, PASSPHRASE, &id).unwrap_err();
-        assert!(error.contains("anchors changed"), "{error}");
-        for name in quarantined_names {
-            assert!(paths.quarantine.join(name).exists());
-        }
-        assert!(!paths.operation.join(GC_PURGE_COMPLETE_FILE).exists());
-
-        fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
     fn purge_preserves_a_newly_hardlinked_quarantine_candidate() {
         let (directory, key, _, id) = quarantined_store("purge-hardlink-race");
         let paths = operation_paths(&directory, &id).unwrap();
@@ -4387,77 +3725,128 @@ mod tests {
     }
 
     #[test]
-    fn purge_completion_resumes_from_an_existing_zero_tombstone() {
-        let (directory, key, _, id) = quarantined_store("purge-zero-resume");
+    fn fabricated_legacy_purge_artifacts_fail_closed_and_stay_untouched() {
+        let (directory, _, _, id) = quarantined_store("legacy-purge-tombstones");
         let paths = operation_paths(&directory, &id).unwrap();
-        let plan = read_gc_plan(&directory, &key, &id).unwrap().unwrap();
-        let candidate = &plan.core.candidates[0];
-        let source_name = object_name(&candidate.reference.id);
-        let tombstone_name = purge_tombstone_name(&candidate.reference.id);
-        let operation_directory = open_real_directory(&paths.operation).unwrap();
-        let quarantine_directory = open_real_directory(&paths.quarantine).unwrap();
-        let tombstone_directory =
-            ensure_purge_tombstone_directory(&operation_directory, &paths).unwrap();
-        write_marker(&paths, &key, &id, "purge-intent").unwrap();
-        renameat_noreplace_names(
-            &quarantine_directory,
-            &source_name,
-            &tombstone_directory,
-            &tombstone_name,
+
+        let tombstones_dir = paths.operation.join(GC_PURGE_TOMBSTONE_DIRECTORY);
+        fs::create_dir(&tombstones_dir).unwrap();
+        fs::write(
+            tombstones_dir.join("purge-00000000000000000000000000000001.tombstone"),
+            b"",
         )
         .unwrap();
-        verify_object_in_directory(&tombstone_directory, &tombstone_name, candidate).unwrap();
-        let tombstone_path = paths.purge_tombstones.join(&tombstone_name);
-        let exact = OpenOptions::new()
-            .write(true)
-            .open(&tombstone_path)
-            .unwrap();
-        exact.set_len(0).unwrap();
-        exact.sync_all().unwrap();
-        tombstone_directory.sync_all().unwrap();
-        quarantine_directory.sync_all().unwrap();
+        let before_tombstones = tree_snapshot(&directory);
 
-        assert_eq!(gc_purge(&directory, PASSPHRASE, &id).unwrap().0, 1);
-        assert!(read_marker(&paths, &key, &id, "purge").unwrap());
-        assert_eq!(
-            fs::symlink_metadata(paths.purge_tombstones.join(tombstone_name))
-                .unwrap()
-                .len(),
-            0
-        );
+        for error in [
+            gc_preview(&directory, PASSPHRASE).unwrap_err(),
+            gc_quarantine(&directory, PASSPHRASE, &id).unwrap_err(),
+            gc_restore(&directory, PASSPHRASE, &id).unwrap_err(),
+            gc_purge(&directory, PASSPHRASE, &id).unwrap_err(),
+        ] {
+            assert!(
+                error.contains(GC_PURGE_TOMBSTONE_DIRECTORY) && error.contains("preserving it"),
+                "{error}"
+            );
+            assert_eq!(tree_snapshot(&directory), before_tombstones);
+        }
+        fs::remove_dir_all(&tombstones_dir).unwrap();
 
+        for marker_name in [GC_PURGE_INTENT_FILE, GC_PURGE_COMPLETE_FILE] {
+            let marker_path = paths.operation.join(marker_name);
+            fs::write(&marker_path, b"legacy-purge-evidence").unwrap();
+            let before_marker = tree_snapshot(&directory);
+            for error in [
+                gc_preview(&directory, PASSPHRASE).unwrap_err(),
+                gc_quarantine(&directory, PASSPHRASE, &id).unwrap_err(),
+                gc_restore(&directory, PASSPHRASE, &id).unwrap_err(),
+                gc_purge(&directory, PASSPHRASE, &id).unwrap_err(),
+            ] {
+                assert!(
+                    error.contains(marker_name) && error.contains("preserving it"),
+                    "{error}"
+                );
+                assert_eq!(tree_snapshot(&directory), before_marker);
+            }
+            fs::remove_file(&marker_path).unwrap();
+        }
+
+        let staged_purge = paths
+            .operation
+            .join("gc-stage-purge-intent-00000000000000000000000000000001.pending");
+        fs::write(&staged_purge, b"staged-legacy-purge").unwrap();
+        let before_staged = tree_snapshot(&directory);
+        for error in [
+            gc_preview(&directory, PASSPHRASE).unwrap_err(),
+            gc_quarantine(&directory, PASSPHRASE, &id).unwrap_err(),
+            gc_restore(&directory, PASSPHRASE, &id).unwrap_err(),
+            gc_purge(&directory, PASSPHRASE, &id).unwrap_err(),
+        ] {
+            assert!(error.contains("unexpected entry"), "{error}");
+            assert_eq!(tree_snapshot(&directory), before_staged);
+        }
+        fs::remove_file(&staged_purge).unwrap();
         fs::remove_dir_all(directory).unwrap();
+
+        let (incomplete_dir, _, _, _) = create_store("legacy-purge-incomplete-op");
+        let incomplete_id = "1".repeat(64);
+        let incomplete_paths = operation_paths(&incomplete_dir, &incomplete_id).unwrap();
+        fs::create_dir_all(
+            incomplete_paths
+                .operation
+                .join(GC_PURGE_TOMBSTONE_DIRECTORY),
+        )
+        .unwrap();
+        let before_incomplete = tree_snapshot(&incomplete_dir);
+        for error in [
+            gc_preview(&incomplete_dir, PASSPHRASE).unwrap_err(),
+            gc_quarantine(&incomplete_dir, PASSPHRASE, &incomplete_id).unwrap_err(),
+        ] {
+            assert!(
+                error.contains(GC_PURGE_TOMBSTONE_DIRECTORY) && error.contains("preserving it"),
+                "{error}"
+            );
+            assert_eq!(tree_snapshot(&incomplete_dir), before_incomplete);
+        }
+        fs::remove_dir_all(incomplete_dir).unwrap();
     }
 
     #[test]
-    fn purge_preserves_an_existing_full_tombstone() {
-        let (directory, key, _, id) = quarantined_store("purge-full-preserved");
-        let paths = operation_paths(&directory, &id).unwrap();
-        let plan = read_gc_plan(&directory, &key, &id).unwrap().unwrap();
-        let candidate = &plan.core.candidates[0];
-        let source_name = object_name(&candidate.reference.id);
-        let tombstone_name = purge_tombstone_name(&candidate.reference.id);
-        let operation_directory = open_real_directory(&paths.operation).unwrap();
-        let quarantine_directory = open_real_directory(&paths.quarantine).unwrap();
-        let tombstone_directory =
-            ensure_purge_tombstone_directory(&operation_directory, &paths).unwrap();
-        write_marker(&paths, &key, &id, "purge-intent").unwrap();
-        renameat_noreplace_names(
-            &quarantine_directory,
-            &source_name,
-            &tombstone_directory,
-            &tombstone_name,
-        )
-        .unwrap();
-        tombstone_directory.sync_all().unwrap();
-        quarantine_directory.sync_all().unwrap();
-        let tombstone_path = paths.purge_tombstones.join(&tombstone_name);
-        let before = fs::read(&tombstone_path).unwrap();
+    fn purge_authenticates_plan_before_unconditional_refusal() {
+        let (directory, _, _, id) = quarantined_store("purge-auth-refusal");
+        let before = tree_snapshot(&directory);
 
-        let error = gc_purge(&directory, PASSPHRASE, &id).unwrap_err();
-        assert!(error.contains("cannot safely resume"), "{error}");
-        assert_eq!(fs::read(&tombstone_path).unwrap(), before);
-        assert!(!paths.operation.join(GC_PURGE_COMPLETE_FILE).exists());
+        let wrong_passphrase = gc_purge(&directory, "wrong-passphrase", &id).unwrap_err();
+        assert!(
+            !wrong_passphrase.contains("physical v2 GC reclaim is disabled"),
+            "{wrong_passphrase}"
+        );
+        assert_eq!(tree_snapshot(&directory), before);
+
+        let missing_plan = "a".repeat(64);
+        let unknown_plan = gc_purge(&directory, PASSPHRASE, &missing_plan).unwrap_err();
+        assert!(
+            !unknown_plan.contains("physical v2 GC reclaim is disabled"),
+            "{unknown_plan}"
+        );
+        assert_eq!(tree_snapshot(&directory), before);
+
+        gc_restore(&directory, PASSPHRASE, &id).unwrap();
+        let before_restored = tree_snapshot(&directory);
+        let restored_refusal = gc_purge(&directory, PASSPHRASE, &id).unwrap_err();
+        assert!(
+            restored_refusal.contains("physical v2 GC reclaim is disabled"),
+            "{restored_refusal}"
+        );
+        assert!(
+            restored_refusal.contains("--gc-v2-quarantine"),
+            "{restored_refusal}"
+        );
+        assert!(
+            restored_refusal.contains("--gc-v2-restore"),
+            "{restored_refusal}"
+        );
+        assert_eq!(tree_snapshot(&directory), before_restored);
 
         fs::remove_dir_all(directory).unwrap();
     }
@@ -4659,7 +4048,12 @@ mod tests {
             "{error}"
         );
         assert_eq!(fs::read(candidate).unwrap(), before);
-        assert!(!purge_trace_paths.purge_tombstones.exists());
+        assert!(
+            !purge_trace_paths
+                .operation
+                .join(GC_PURGE_TOMBSTONE_DIRECTORY)
+                .exists()
+        );
         assert!(
             !purge_trace_paths
                 .operation

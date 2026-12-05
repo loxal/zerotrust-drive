@@ -58,7 +58,7 @@ environment or prompts on `/dev/tty`.
 | `src/fs.rs` | FUSE filesystem + encrypted directory index (InodeEntry tree) |
 | `src/crypto.rs` | Argon2id KDF + XChaCha20-Poly1305 encrypt/decrypt (+ retained v0 legacy readers for migration) |
 | `src/v2.rs` | Immutable chunk/tree objects, copy-on-write generations, authenticated root-last commit and recovery |
-| `src/v2_gc.rs` | Evidence-aware offline v2 preview, reversible quarantine/restore, and read-only compatibility handling for disabled physical purge |
+| `src/v2_gc.rs` | Evidence-aware offline v2 preview, reversible quarantine/restore, and authenticated refusal for disabled physical purge |
 | `src/v2_migrate.rs` | Explicit resumable v1-to-v2 migration with authenticated plan and per-file receipts |
 | `src/fault.rs` | Deterministic returned-error and test-only real-process kill injection at durability boundaries |
 | `src/migrate.rs` | Crash-safe v0→v1 on-disk format migration |

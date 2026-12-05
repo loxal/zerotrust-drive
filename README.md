@@ -226,8 +226,8 @@ V2 is currently a durability-focused beta. A bounded dirty overlay coalesces wri
 another chunk. This removes complete-file buffering and repeated object creation for edits that
 remain in one dirty interval, but close/fsync-heavy workloads and many small files can still amplify
 copy-on-write object counts and uploads. Evidence-aware orphan handling is explicit and offline: preview does not
-modify the encrypted backing store or persist a plan, and quarantine is reversible. New physical
-purge is refused before intent or tombstone creation because no supported portable primitive makes
+modify the encrypted backing store or persist a plan, and quarantine is reversible. Physical
+purge is disabled and refused without modifying the store because no supported portable primitive makes
 it safe against concurrent inode mutation. The quarantine framework selects only authenticated objects proven
 unreachable, never committed history or conflict/recovery evidence, but currently reclaims no
 storage. Sustained write-heavy production use is not yet recommended.
@@ -898,32 +898,30 @@ reversible:
     zerotrust-drive --encrypted-dir /fully/local/store --gc-v2-quarantine PLAN_ID --confirm-sync-paused
     zerotrust-drive --encrypted-dir /fully/local/store --gc-v2-restore PLAN_ID --confirm-sync-paused
 
-The `--gc-v2-purge` flag is retained only to finish authenticated compatibility evidence for an
-already-reclaimed zero tombstone. A new purge authenticates and revalidates the plan, then returns
-an unsupported error without changing any name or byte, publishing intent, or creating tombstones:
+Physical purge is disabled because no portable primitive can atomically authenticate an inode and
+exclude concurrent rename, write, or hard-link mutation. The `--gc-v2-purge` flag remains
+parseable; it authenticates the plan and returns an error naming quarantine and restore without
+changing any name or byte:
 
     zerotrust-drive --encrypted-dir /fully/local/store --gc-v2-purge PLAN_ID --confirm-sync-paused
 
 Every plan-consuming operation re-authenticates the plan, and every GC action holds the one-writer
-process lock. Preview,
-quarantine, and compatibility purge reject pending maintenance, provider siblings, unknown evidence, and stale
-live roots or object inventory. Restore is deliberately narrower and additive: before purge intent
-exists, it authenticates the current key, stored plan, GC controls, and exact candidate state, then
-can put the planned objects back even if unrelated live roots or evidence changed after quarantine.
-Missing planned bytes or ambiguous source/quarantine copies fail closed. Existing full tombstones
-and quarantined bytes are preserved; only a pre-existing, authenticated all-zero compatibility
-state can publish purge completion. Compact authenticated GC records and append-only staged-control
+process lock. Preview and quarantine reject pending maintenance, provider siblings, unknown or
+legacy purge evidence, and stale live roots or object inventory. Restore is deliberately narrower
+and additive: it authenticates the current key, stored plan, GC controls, and exact candidate
+state, then puts the planned objects back even if unrelated live roots or evidence changed after
+quarantine. Missing planned bytes, ambiguous source/quarantine copies, or legacy purge artifacts
+fail closed and stay untouched. Compact authenticated GC records and append-only staged-control
 evidence remain. Plans use portable authenticated store identity rather than a host-local absolute
-path; old
-path-bearing plans remain readable after relocation. V1 preview does not modify the encrypted
-backing store or persist GC state. This collector does not retire committed generations or
-recognized conflict/recovery evidence, and it cannot prove that a remote provider replica is
+path; old path-bearing plans remain readable after relocation. V1 preview does not modify the
+encrypted backing store or persist GC state. This collector does not retire committed generations
+or recognized conflict/recovery evidence, and it cannot prove that a remote provider replica is
 current.
 
 GC uses one shared 250,000-entry budget across immutable-object and namespace inventory, ready
-controls, normal-write and migration evidence, migration receipts, GC operations, controls,
-quarantines, and compatibility tombstones. Its authenticated plan ciphertext is capped at 64 MiB;
-preview refuses an oversized scan or plan before creating GC state.
+controls, normal-write and migration evidence, migration receipts, GC operations, controls, and
+quarantines. Its authenticated plan ciphertext is capped at 64 MiB; preview refuses an oversized
+scan or plan before creating GC state.
 
 ### Passphrase
 
