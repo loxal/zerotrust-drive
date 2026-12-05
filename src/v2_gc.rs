@@ -121,6 +121,8 @@ struct GcPlanCore {
     anchors: Vec<FileIdentity>,
     objects: Vec<ObjectIdentity>,
     candidates: Vec<ObjectIdentity>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    preserved_unidentified: Vec<ObjectIdentity>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +149,9 @@ pub(crate) struct GcPreview {
     pub(crate) candidate_objects: usize,
     pub(crate) candidate_bytes: u64,
     pub(crate) candidate_names: Vec<String>,
+    pub(crate) preserved_unidentified_objects: usize,
+    pub(crate) preserved_unidentified_bytes: u64,
+    pub(crate) preserved_unidentified_names: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -409,7 +414,20 @@ impl<'a> GraphWalker<'a> {
         Ok(())
     }
 
-    fn identify_orphan(&self, identity: &ObjectIdentity) -> std::io::Result<ExpectedObject> {
+    fn identify_orphan(
+        &self,
+        identity: &ObjectIdentity,
+    ) -> std::io::Result<Option<ExpectedObject>> {
+        let path = object_path(self.base_path, &identity.reference)?;
+        let ciphertext = read_bounded_regular(&path, MAX_INDEX_CIPHERTEXT)?;
+        if ciphertext.len() as u64 != identity.ciphertext_len
+            || digest_bytes(&ciphertext) != identity.reference.digest
+        {
+            return Err(io_invalid(format!(
+                "immutable v2 object {} changed while being scanned",
+                path.display()
+            )));
+        }
         let mut authenticated = Vec::new();
         for kind in [
             ObjectKind::Data,
@@ -418,19 +436,34 @@ impl<'a> GraphWalker<'a> {
             ObjectKind::Index,
             ObjectKind::Generation,
         ] {
-            if let Ok(bytes) = read_object(self.base_path, self.key, kind, &identity.reference) {
+            let max_ciphertext = kind
+                .max_plaintext_len()
+                .checked_add(V1_CIPHERTEXT_OVERHEAD)
+                .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EFBIG))?;
+            if ciphertext.len() as u64 > max_ciphertext {
+                continue;
+            }
+            if let Ok(bytes) = crate::crypto::decrypt_bytes(
+                self.key,
+                &ciphertext,
+                &object_aad(kind, &identity.reference.id),
+            ) && bytes.len() as u64 <= kind.max_plaintext_len()
+            {
                 authenticated.push((kind, bytes));
             }
         }
+        if authenticated.is_empty() {
+            return Ok(None);
+        }
         if authenticated.len() != 1 {
             return Err(io_invalid(format!(
-                "unreachable object {} does not authenticate as exactly one supported v2 object kind; preserving it",
+                "unreachable object {} authenticates as multiple supported v2 object kinds; preserving it",
                 object_name(&identity.reference.id)
             )));
         }
         let (kind, bytes) = authenticated.pop().expect("one authenticated kind");
         match kind {
-            ObjectKind::Data => Ok(ExpectedObject::Data),
+            ObjectKind::Data => Ok(Some(ExpectedObject::Data)),
             ObjectKind::Tree => {
                 let tree: TreeNode = serde_json::from_slice(&bytes).map_err(|error| {
                     io_invalid(format!("parse unreachable authenticated v2 tree: {error}"))
@@ -440,7 +473,7 @@ impl<'a> GraphWalker<'a> {
                         "unreachable authenticated v2 tree has invalid version/height",
                     ));
                 }
-                Ok(ExpectedObject::Tree(tree.height))
+                Ok(Some(ExpectedObject::Tree(tree.height)))
             }
             ObjectKind::FileRoot => {
                 let root: FileRoot = serde_json::from_slice(&bytes).map_err(|error| {
@@ -453,10 +486,10 @@ impl<'a> GraphWalker<'a> {
                         "unreachable authenticated v2 file root is malformed",
                     ));
                 }
-                Ok(ExpectedObject::FileRoot(root.size))
+                Ok(Some(ExpectedObject::FileRoot(root.size)))
             }
-            ObjectKind::Index => Ok(ExpectedObject::Index),
-            ObjectKind::Generation => Ok(ExpectedObject::Generation),
+            ObjectKind::Index => Ok(Some(ExpectedObject::Index)),
+            ObjectKind::Generation => Ok(Some(ExpectedObject::Generation)),
         }
     }
 }
@@ -944,17 +977,26 @@ fn scan_v2_with_context(
     walker.expectations = expectations;
     walker.protected = protected;
 
-    let candidates: Vec<_> = inventory
+    let unprotected: Vec<_> = inventory
         .values()
         .filter(|identity| !walker.protected.contains(&identity.reference.id))
         .cloned()
         .collect();
-    for candidate in &candidates {
-        let expected = walker.identify_orphan(candidate)?;
-        walker.walk_orphan(candidate.reference, expected)?;
+    let mut candidates = Vec::new();
+    let mut preserved_unidentified = Vec::new();
+    for identity in unprotected {
+        match walker.identify_orphan(&identity)? {
+            Some(expected) => {
+                walker.walk_orphan(identity.reference, expected)?;
+                candidates.push(identity);
+            }
+            None => {
+                preserved_unidentified.push(identity);
+            }
+        }
     }
 
-    let reachable_objects = inventory.len() - candidates.len();
+    let reachable_objects = walker.protected.len();
     drop(walker);
     // The authenticated plan owns the complete inventory. Move it in BTree
     // key order instead of retaining and cloning a second full object list.
@@ -967,6 +1009,7 @@ fn scan_v2_with_context(
         anchors,
         objects,
         candidates,
+        preserved_unidentified,
     };
     let id = plan_id(&core)?;
     let plan = GcPlan {
@@ -1015,29 +1058,53 @@ fn scan_for_command(base_path: &Path, passphrase: &str) -> Result<Option<Scan>, 
         .map_err(|error| error.to_string())
 }
 
-fn preview_from_scan(scan: Scan) -> GcPreview {
-    let candidate_bytes = scan
-        .plan
+fn preview_from_plan(plan: GcPlan) -> GcPreview {
+    let candidate_bytes = plan
         .core
         .candidates
         .iter()
         .map(|candidate| candidate.ciphertext_len)
         .sum();
-    let candidate_names: Vec<String> = scan
-        .plan
+    let candidate_names: Vec<String> = plan
         .core
         .candidates
         .iter()
         .map(|candidate| object_name(&candidate.reference.id))
         .collect();
+    let preserved_unidentified_bytes = plan
+        .core
+        .preserved_unidentified
+        .iter()
+        .map(|object| object.ciphertext_len)
+        .sum();
+    let preserved_unidentified_names: Vec<String> = plan
+        .core
+        .preserved_unidentified
+        .iter()
+        .map(|object| object_name(&object.reference.id))
+        .collect();
+    let reachable_objects = plan
+        .core
+        .objects
+        .len()
+        .saturating_sub(candidate_names.len() + preserved_unidentified_names.len());
     GcPreview {
         is_v2: true,
-        plan_id: Some(scan.plan.plan_id),
-        reachable_objects: scan.reachable_objects,
+        plan_id: Some(plan.plan_id),
+        reachable_objects,
         candidate_objects: candidate_names.len(),
         candidate_bytes,
         candidate_names,
+        preserved_unidentified_objects: preserved_unidentified_names.len(),
+        preserved_unidentified_bytes,
+        preserved_unidentified_names,
     }
+}
+
+fn preview_from_scan(scan: Scan) -> GcPreview {
+    let mut preview = preview_from_plan(scan.plan);
+    preview.reachable_objects = scan.reachable_objects;
+    preview
 }
 
 pub(crate) fn gc_preview(base_path: &Path, passphrase: &str) -> Result<GcPreview, String> {
@@ -1050,6 +1117,9 @@ pub(crate) fn gc_preview(base_path: &Path, passphrase: &str) -> Result<GcPreview
             candidate_objects: 0,
             candidate_bytes: 0,
             candidate_names: Vec::new(),
+            preserved_unidentified_objects: 0,
+            preserved_unidentified_bytes: 0,
+            preserved_unidentified_names: Vec::new(),
         }),
     }
 }
@@ -1223,6 +1293,20 @@ fn validate_plan(plan: &GcPlan, expected_id: &str, _base_path: &Path) -> std::io
             return Err(io_invalid("v2 GC candidate inventory is not canonical"));
         }
         prior = Some(candidate.reference.id);
+    }
+    let mut prior = None;
+    let mut preserved = HashSet::new();
+    for object in &plan.core.preserved_unidentified {
+        if prior.is_some_and(|id| id >= object.reference.id)
+            || !preserved.insert(object.reference.id)
+            || candidates.contains(&object.reference.id)
+            || object_ids.get(&object.reference.id).copied() != Some(object)
+        {
+            return Err(io_invalid(
+                "v2 GC preserved-unidentified inventory is not canonical",
+            ));
+        }
+        prior = Some(object.reference.id);
     }
     Ok(())
 }
@@ -2707,11 +2791,20 @@ fn validate_resume_snapshot(
         }
     }
     let current_objects: Vec<_> = current.inventory.values().cloned().collect();
+    let preserved_ids: HashSet<_> = plan
+        .core
+        .preserved_unidentified
+        .iter()
+        .map(|object| object.reference.id)
+        .collect();
     let expected_protected: HashSet<_> = plan
         .core
         .objects
         .iter()
-        .filter(|object| !candidate_ids.contains(&object.reference.id))
+        .filter(|object| {
+            !candidate_ids.contains(&object.reference.id)
+                && !preserved_ids.contains(&object.reference.id)
+        })
         .map(|object| object.reference.id)
         .collect();
     if current_objects != expected_objects || current.protected != expected_protected {
@@ -2883,25 +2976,7 @@ pub(crate) fn gc_quarantine(
         }
     };
     quarantine_plan(base_path, &key, &plan).map_err(|error| error.to_string())?;
-    let candidate_bytes = plan
-        .core
-        .candidates
-        .iter()
-        .map(|candidate| candidate.ciphertext_len)
-        .sum();
-    Ok(GcPreview {
-        is_v2: true,
-        plan_id: Some(plan.plan_id),
-        reachable_objects: plan.core.objects.len() - plan.core.candidates.len(),
-        candidate_objects: plan.core.candidates.len(),
-        candidate_bytes,
-        candidate_names: plan
-            .core
-            .candidates
-            .iter()
-            .map(|candidate| object_name(&candidate.reference.id))
-            .collect(),
-    })
+    Ok(preview_from_plan(plan))
 }
 
 fn load_existing_operation(
@@ -3065,8 +3140,15 @@ fn validate_purge_snapshot(
         .cloned()
         .collect();
     let current_objects: Vec<_> = current.inventory.values().cloned().collect();
+    let preserved_ids: HashSet<_> = plan
+        .core
+        .preserved_unidentified
+        .iter()
+        .map(|object| object.reference.id)
+        .collect();
     let expected_protected: HashSet<_> = expected_objects
         .iter()
+        .filter(|object| !preserved_ids.contains(&object.reference.id))
         .map(|object| object.reference.id)
         .collect();
     if current_objects != expected_objects || current.protected != expected_protected {
@@ -4585,5 +4667,174 @@ mod tests {
                 .exists()
         );
         fs::remove_dir_all(purge_trace).unwrap();
+    }
+
+    #[test]
+    fn torn_and_zero_length_orphans_are_preserved_unidentified_and_never_quarantined() {
+        let (directory, key, _, index) = create_store("torn-orphans");
+        let baseline = gc_preview(&directory, PASSPHRASE).unwrap();
+        assert_eq!(baseline.candidate_objects, 0);
+        assert_eq!(baseline.preserved_unidentified_objects, 0);
+
+        let valid_orphan = add_orphan(&directory, &key, b"valid authenticatable orphan");
+        let objects_dir = selected_object_directory(&directory)
+            .unwrap()
+            .join(OBJECTS_DIRECTORY);
+
+        let zero_id = [0x11; 16];
+        let zero_name = object_name(&zero_id);
+        let zero_path = objects_dir.join(&zero_name);
+        fs::write(&zero_path, b"").unwrap();
+
+        let short_id = [0x22; 16];
+        let short_name = object_name(&short_id);
+        let short_bytes = b"truncated-header".to_vec();
+        let short_path = objects_dir.join(&short_name);
+        fs::write(&short_path, &short_bytes).unwrap();
+
+        let torn_id = [0x33; 16];
+        let torn_name = object_name(&torn_id);
+        let valid_ct = encrypt_bytes(
+            &key,
+            b"payload that was truncated mid-write before fsync",
+            &object_aad(ObjectKind::Data, &torn_id),
+        )
+        .unwrap();
+        let torn_bytes = valid_ct[..valid_ct.len() - 8].to_vec();
+        let torn_path = objects_dir.join(&torn_name);
+        fs::write(&torn_path, &torn_bytes).unwrap();
+
+        let mut expected_preserved = vec![zero_name.clone(), short_name.clone(), torn_name.clone()];
+        expected_preserved.sort();
+        let expected_preserved_bytes = (short_bytes.len() + torn_bytes.len()) as u64;
+
+        let before = tree_snapshot(&directory);
+        let preview = gc_preview(&directory, PASSPHRASE).unwrap();
+        assert!(preview.is_v2);
+        assert_eq!(preview.reachable_objects, baseline.reachable_objects);
+        assert_eq!(preview.candidate_objects, 1);
+        assert_eq!(preview.candidate_names, vec![object_name(&valid_orphan.id)]);
+        assert_eq!(preview.preserved_unidentified_objects, 3);
+        assert_eq!(
+            preview.preserved_unidentified_bytes,
+            expected_preserved_bytes
+        );
+        assert_eq!(preview.preserved_unidentified_names, expected_preserved);
+        assert_eq!(tree_snapshot(&directory), before);
+
+        let plan_id = preview.plan_id.unwrap();
+        let quarantined = gc_quarantine(&directory, PASSPHRASE, &plan_id).unwrap();
+        assert_eq!(quarantined.reachable_objects, baseline.reachable_objects);
+        assert_eq!(quarantined.candidate_objects, 1);
+        assert_eq!(quarantined.preserved_unidentified_objects, 3);
+        assert_eq!(quarantined.preserved_unidentified_names, expected_preserved);
+
+        let paths = operation_paths(&directory, &plan_id).unwrap();
+        assert!(!paths.objects.join(object_name(&valid_orphan.id)).exists());
+        assert!(
+            paths
+                .quarantine
+                .join(object_name(&valid_orphan.id))
+                .exists()
+        );
+        for (path, expected_bytes) in [
+            (&zero_path, &b""[..]),
+            (&short_path, short_bytes.as_slice()),
+            (&torn_path, torn_bytes.as_slice()),
+        ] {
+            assert_eq!(fs::read(path).unwrap(), expected_bytes);
+            assert!(!paths.quarantine.join(path.file_name().unwrap()).exists());
+        }
+        assert_eq!(load(&directory, &key).unwrap().0, index);
+
+        assert_eq!(gc_restore(&directory, PASSPHRASE, &plan_id).unwrap(), 1);
+        assert!(paths.objects.join(object_name(&valid_orphan.id)).exists());
+        assert_eq!(fs::read(&zero_path).unwrap(), b"");
+        assert_eq!(fs::read(&short_path).unwrap(), short_bytes);
+        assert_eq!(fs::read(&torn_path).unwrap(), torn_bytes);
+        fs::remove_dir_all(directory).unwrap();
+
+        // With only torn/unidentified orphans in a store, preview succeeds and
+        // quarantine refuses to touch them.
+        let (only_torn_dir, only_torn_key, _, _) = create_store("torn-orphans-only");
+        let only_baseline = gc_preview(&only_torn_dir, PASSPHRASE).unwrap();
+        let only_objects = selected_object_directory(&only_torn_dir)
+            .unwrap()
+            .join(OBJECTS_DIRECTORY);
+        let only_zero = only_objects.join(&zero_name);
+        let only_short = only_objects.join(&short_name);
+        let only_torn_file = only_objects.join(&torn_name);
+        fs::write(&only_zero, b"").unwrap();
+        fs::write(&only_short, &short_bytes).unwrap();
+        fs::write(&only_torn_file, &torn_bytes).unwrap();
+        let _ = only_torn_key;
+
+        let only_torn = gc_preview(&only_torn_dir, PASSPHRASE).unwrap();
+        assert_eq!(only_torn.reachable_objects, only_baseline.reachable_objects);
+        assert_eq!(only_torn.candidate_objects, 0);
+        assert!(only_torn.candidate_names.is_empty());
+        assert_eq!(only_torn.preserved_unidentified_objects, 3);
+        assert_eq!(only_torn.preserved_unidentified_names, expected_preserved);
+
+        let only_torn_plan = only_torn.plan_id.unwrap();
+        let error = gc_quarantine(&only_torn_dir, PASSPHRASE, &only_torn_plan).unwrap_err();
+        assert!(error.contains("no orphan candidates"), "{error}");
+        assert_eq!(fs::read(&only_zero).unwrap(), b"");
+        assert_eq!(fs::read(&only_short).unwrap(), short_bytes);
+        assert_eq!(fs::read(&only_torn_file).unwrap(), torn_bytes);
+        assert!(
+            !selected_object_directory(&only_torn_dir)
+                .unwrap()
+                .join(GC_DIRECTORY)
+                .exists()
+        );
+
+        fs::remove_dir_all(only_torn_dir).unwrap();
+    }
+
+    #[test]
+    fn identify_orphan_propagates_io_errors_and_digest_changes() {
+        let (directory, key, _, _) = create_store("identify-orphan-io");
+        let orphan = add_orphan(&directory, &key, b"orphan for io error check");
+        let mut budget = crate::v2_migrate::GcScanBudget::production();
+        let (_, inventory) = inventory_objects(&directory, &mut budget).unwrap();
+        let identity = inventory.get(&orphan.id).unwrap().clone();
+        let walker = GraphWalker::new(&directory, &key, &inventory);
+        let path = object_path(&directory, &orphan).unwrap();
+
+        // Missing file after inventory must propagate NotFound, not return Ok(None).
+        let original = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let not_found = walker.identify_orphan(&identity).unwrap_err();
+        assert_eq!(not_found.kind(), std::io::ErrorKind::NotFound);
+
+        // A symlink at the object path triggers O_NOFOLLOW ELOOP, not Ok(None).
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&directory, &path).unwrap();
+            let symlink_err = walker.identify_orphan(&identity).unwrap_err();
+            assert_ne!(symlink_err.kind(), std::io::ErrorKind::InvalidData);
+            fs::remove_file(&path).unwrap();
+        }
+
+        // Different bytes after inventory must fail as a digest change, not Ok(None).
+        fs::write(&path, b"mutated after inventory").unwrap();
+        let changed_err = walker.identify_orphan(&identity).unwrap_err();
+        assert_eq!(changed_err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            changed_err
+                .to_string()
+                .contains("changed while being scanned"),
+            "{changed_err}"
+        );
+
+        // Restoring original bytes allows identification to succeed again.
+        fs::write(&path, &original).unwrap();
+        assert_eq!(
+            walker.identify_orphan(&identity).unwrap(),
+            Some(ExpectedObject::Data)
+        );
+
+        fs::remove_dir_all(directory).unwrap();
     }
 }

@@ -545,29 +545,39 @@ fn write_exclusive_verified_file_at(
         ));
     }
     let created_identity = (created_metadata.dev(), created_metadata.ino());
-    file.write_all(bytes)?;
-    fault::checkpoint(DurabilityEvent::Write, context)?;
-    let synced = std::time::Instant::now();
-    match durability {
-        ObjectDurability::Immediate => {
-            file.sync_all()?;
-            crate::telemetry::duration("v2.fsync", synced.elapsed());
-            fault::checkpoint(DurabilityEvent::FileSync, context)?;
-            drop(file);
-            directory.sync_all()?;
-            fault::checkpoint(DurabilityEvent::DirectorySync, context)?;
-        }
-        ObjectDurability::Deferred => {
-            // A plain fsync even on macOS, where `sync_all` would also drain
-            // the device cache; `sync_objects` does that once per batch.
-            // SAFETY: the descriptor is owned by `file` and stays open.
-            if unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
-                return Err(std::io::Error::last_os_error());
+    let write_and_sync = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        fault::checkpoint(DurabilityEvent::Write, context)?;
+        let synced = std::time::Instant::now();
+        match durability {
+            ObjectDurability::Immediate => {
+                file.sync_all()?;
+                crate::telemetry::duration("v2.fsync", synced.elapsed());
             }
-            crate::telemetry::duration("v2.deferred_fsync", synced.elapsed());
-            fault::checkpoint(DurabilityEvent::FileSync, context)?;
-            drop(file);
+            ObjectDurability::Deferred => {
+                // A plain fsync even on macOS, where `sync_all` would also drain
+                // the device cache; `sync_objects` does that once per batch.
+                // SAFETY: the descriptor is owned by `file` and stays open.
+                if unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                crate::telemetry::duration("v2.deferred_fsync", synced.elapsed());
+            }
         }
+        Ok(())
+    })();
+    if let Err(error) = write_and_sync {
+        // Keep `file` open across the (dev, ino) check and unlink so the
+        // kernel cannot recycle its inode to another file first.
+        unlink_partial_exclusive_file_at(directory, name, created_identity);
+        drop(file);
+        return Err(error);
+    }
+    fault::checkpoint(DurabilityEvent::FileSync, context)?;
+    drop(file);
+    if durability == ObjectDurability::Immediate {
+        directory.sync_all()?;
+        fault::checkpoint(DurabilityEvent::DirectorySync, context)?;
     }
     #[cfg(test)]
     namespace_test_hook::checkpoint("before pinned v2 object name verification");
@@ -609,6 +619,33 @@ fn write_exclusive_verified_file_at(
         )));
     }
     Ok(true)
+}
+
+/// Best-effort cleanup for a partial file this call itself created with
+/// `O_CREAT | O_EXCL` whose write or fsync failed. Re-checks `(dev, ino)`
+/// and link count before unlinking so a replaced or hard-linked entry is
+/// never disturbed.
+#[cfg(unix)]
+fn unlink_partial_exclusive_file_at(directory: &File, name: &OsStr, created_identity: (u64, u64)) {
+    let Ok(current) = openat_nofollow(directory, name, libc::O_RDONLY | libc::O_NONBLOCK, 0)
+        .and_then(|file| file.metadata())
+    else {
+        return;
+    };
+    if !current.is_file()
+        || current.nlink() != 1
+        || (current.dev(), current.ino()) != created_identity
+    {
+        return;
+    }
+    let Ok(c_name) = c_name(name, "pinned v2 entry name") else {
+        return;
+    };
+    // SAFETY: the descriptor is owned by the caller and the name is a single
+    // NUL-free path component verified to still match `created_identity`.
+    unsafe {
+        libc::unlinkat(directory.as_raw_fd(), c_name.as_ptr(), 0);
+    }
 }
 
 /// Reads the regular file `name` without following a symlink and, when its
@@ -3761,6 +3798,30 @@ fn commit_with_phase_and_lineage(
     })
 }
 
+/// Three-state classifier for reading back `_write.manifest` after
+/// `publish_noreplace` returns an error:
+/// - `Ok(actual)` => `actual == expected_ciphertext` (durable iff it is ours)
+/// - `Err(NotFound | InvalidData)` => `false` (absent or not a valid bounded regular manifest)
+/// - any other `Err(_)` (e.g. `EIO`, `EACCES`, `EINTR`, `ENOMEM`) => `true`
+///   (conservative unknown: keep the mount latched and let recovery decide)
+fn manifest_readback_indicates_own_intent(
+    readback: &std::io::Result<Vec<u8>>,
+    expected_ciphertext: &[u8],
+) -> bool {
+    match readback {
+        Ok(actual) => actual.as_slice() == expected_ciphertext,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+            ) =>
+        {
+            false
+        }
+        Err(_) => true,
+    }
+}
+
 /// Publishes an already materialized generation through the crash-safe
 /// manifest, root exchange and evidence protocol shared by local commits and
 /// remote fast-forwards. The caller has verified that no manifest is pending
@@ -3859,9 +3920,11 @@ fn publish_prepared_generation(
                 retained
             }
             Err(error) => {
+                #[cfg(test)]
+                namespace_test_hook::checkpoint("before v2 manifest publish failure readback");
+                let readback = read_bounded_regular(&manifest_path, MAX_MANIFEST_CIPHERTEXT);
                 *own_intent_may_be_durable =
-                    read_bounded_regular(&manifest_path, MAX_MANIFEST_CIPHERTEXT)
-                        .is_ok_and(|actual| actual == manifest_ciphertext);
+                    manifest_readback_indicates_own_intent(&readback, &manifest_ciphertext);
                 return Err(error);
             }
         };
@@ -6473,5 +6536,199 @@ mod tests {
         assert!(evidence.join(retained_root_name).exists());
 
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_pinned_object_write_unlinks_partial_file_after_identity_check() {
+        let directory = test_directory("failed-pinned-object-write-cleanup");
+        fs::create_dir_all(&directory).unwrap();
+        ensure_layout(&directory).unwrap();
+        let key = test_key();
+        let pin = V2NamespacePin::capture(&directory).unwrap();
+        let objects = selected_object_directory(&directory)
+            .unwrap()
+            .join(OBJECTS_DIRECTORY);
+        let list_objects = || -> std::collections::BTreeSet<String> {
+            fs::read_dir(&objects)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        let before = list_objects();
+
+        let injector = FaultInjectionGuard::fail_at_matching(
+            crate::fault::DurabilityCheckpoint::new(
+                DurabilityEvent::Write,
+                "publish immutable v2 object",
+            ),
+            1,
+        );
+        let error = write_object_with_pin(
+            &directory,
+            &key,
+            ObjectKind::Data,
+            b"partial payload that fails at write checkpoint",
+            Some(&pin),
+        )
+        .unwrap_err();
+        drop(injector);
+        assert!(fault::is_injected_crash(&error), "{error}");
+        assert_eq!(
+            list_objects(),
+            before,
+            "a failed O_EXCL immediate object write must unlink its own partial file"
+        );
+
+        let deferred_name = object_name(&[0x5a; 16]);
+        let injector = FaultInjectionGuard::fail_at_matching(
+            crate::fault::DurabilityCheckpoint::new(DurabilityEvent::Write, "deferred write fault"),
+            1,
+        );
+        let error = pin
+            .write_object_file(
+                &directory,
+                &deferred_name,
+                b"deferred partial payload",
+                ObjectDurability::Deferred,
+                "deferred write fault",
+            )
+            .unwrap_err();
+        drop(injector);
+        assert!(fault::is_injected_crash(&error), "{error}");
+        assert!(
+            !objects.join(&deferred_name).exists(),
+            "a failed O_EXCL deferred object write must unlink its own partial file"
+        );
+
+        // If the entry's (dev, ino) no longer matches, cleanup must preserve it.
+        let preserved_name = object_name(&[0x6b; 16]);
+        let preserved_path = objects.join(&preserved_name);
+        fs::write(&preserved_path, b"replacement bytes").unwrap();
+        let preserved_meta = fs::metadata(&preserved_path).unwrap();
+        let objects_dir = File::open(&objects).unwrap();
+        unlink_partial_exclusive_file_at(
+            &objects_dir,
+            OsStr::new(&preserved_name),
+            (preserved_meta.dev(), preserved_meta.ino().wrapping_add(1)),
+        );
+        assert_eq!(fs::read(&preserved_path).unwrap(), b"replacement bytes");
+
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn manifest_readback_classifier_is_three_state() {
+        let expected = b"authenticated-manifest-ciphertext";
+        assert!(manifest_readback_indicates_own_intent(
+            &Ok(expected.to_vec()),
+            expected,
+        ));
+        assert!(!manifest_readback_indicates_own_intent(
+            &Ok(b"different-manifest-ciphertext".to_vec()),
+            expected,
+        ));
+        assert!(!manifest_readback_indicates_own_intent(
+            &Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing")),
+            expected,
+        ));
+        assert!(!manifest_readback_indicates_own_intent(
+            &Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "not a bounded regular file"
+            )),
+            expected,
+        ));
+        for transient in [
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "EACCES"),
+            std::io::Error::new(std::io::ErrorKind::Interrupted, "EINTR"),
+            std::io::Error::new(std::io::ErrorKind::OutOfMemory, "ENOMEM"),
+            std::io::Error::from_raw_os_error(libc::EIO),
+            std::io::Error::other("transient provider readback failure"),
+        ] {
+            assert!(
+                manifest_readback_indicates_own_intent(&Err(transient), expected),
+                "unknown read-back errors must stay conservative (own_intent_may_be_durable = true)"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_publish_failure_readback_sets_own_intent_may_be_durable_conservatively() {
+        enum ReadbackCase {
+            NonNotFoundError,
+            Missing,
+            DifferentBytes,
+            MatchingBytes,
+        }
+
+        for (label, case, expected_flag) in [
+            ("non-notfound-err", ReadbackCase::NonNotFoundError, true),
+            ("missing", ReadbackCase::Missing, false),
+            ("different-bytes", ReadbackCase::DifferentBytes, false),
+            ("matching-bytes", ReadbackCase::MatchingBytes, true),
+        ] {
+            let directory = test_directory(&format!("manifest-readback-{label}"));
+            fs::create_dir_all(&directory).unwrap();
+            let key = test_key();
+            let old_index = index_with_file("old.txt");
+            let old_state = commit_index(&directory, &key, &old_index, None).unwrap();
+            let new_index = index_with_file("new.txt");
+            let json = serde_json::to_vec(&new_index).unwrap();
+            let pin = V2NamespacePin::capture(&directory).unwrap();
+
+            let injector = FaultInjectionGuard::fail_at_matching(
+                crate::fault::DurabilityCheckpoint::new(
+                    DurabilityEvent::Rename,
+                    "publish authenticated v2 manifest",
+                ),
+                1,
+            );
+            let hook_dir = directory.clone();
+            let hook = namespace_test_hook::Guard::arm(
+                "before v2 manifest publish failure readback",
+                move || {
+                    let manifest_path = hook_dir.join(WRITE_MANIFEST);
+                    match case {
+                        ReadbackCase::NonNotFoundError => {
+                            let backup = hook_dir.join("manifest-backup.keep");
+                            fs::rename(&manifest_path, &backup).unwrap();
+                            // O_NOFOLLOW on a symlink returns ELOOP (non-NotFound, non-InvalidData)
+                            // regardless of process UID.
+                            std::os::unix::fs::symlink(&backup, &manifest_path).unwrap();
+                        }
+                        ReadbackCase::Missing => {
+                            fs::remove_file(&manifest_path).unwrap();
+                        }
+                        ReadbackCase::DifferentBytes => {
+                            fs::write(&manifest_path, b"rival-manifest-ciphertext").unwrap();
+                        }
+                        ReadbackCase::MatchingBytes => {}
+                    }
+                },
+            );
+
+            let failure = commit_with_phase_pinned(
+                &directory,
+                &key,
+                &json,
+                Some(&old_state),
+                &kdf_fingerprint(),
+                &pin,
+            )
+            .unwrap_err();
+            drop(hook);
+            drop(injector);
+
+            assert!(failure.recovery_required, "{label}");
+            assert_eq!(
+                failure.own_intent_may_be_durable, expected_flag,
+                "case {label} produced wrong own_intent_may_be_durable"
+            );
+
+            drop(pin);
+            fs::remove_dir_all(directory).unwrap();
+        }
     }
 }

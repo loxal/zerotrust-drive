@@ -1071,13 +1071,25 @@ fn main() {
                 );
                 return;
             }
-            eprintln!(
-                "zerotrust-drive: v2 GC preview {}: {} reachable objects; {} quarantine candidates ({} ciphertext bytes)",
-                preview.plan_id.as_deref().unwrap_or("unavailable"),
-                preview.reachable_objects,
-                preview.candidate_objects,
-                preview.candidate_bytes
-            );
+            if preview.preserved_unidentified_objects == 0 {
+                eprintln!(
+                    "zerotrust-drive: v2 GC preview {}: {} reachable objects; {} quarantine candidates ({} ciphertext bytes)",
+                    preview.plan_id.as_deref().unwrap_or("unavailable"),
+                    preview.reachable_objects,
+                    preview.candidate_objects,
+                    preview.candidate_bytes
+                );
+            } else {
+                eprintln!(
+                    "zerotrust-drive: v2 GC preview {}: {} reachable objects; {} quarantine candidates ({} ciphertext bytes); {} preserved unidentified objects ({} bytes, never quarantined)",
+                    preview.plan_id.as_deref().unwrap_or("unavailable"),
+                    preview.reachable_objects,
+                    preview.candidate_objects,
+                    preview.candidate_bytes,
+                    preview.preserved_unidentified_objects,
+                    preview.preserved_unidentified_bytes
+                );
+            }
             for name in preview.candidate_names.iter().take(100) {
                 eprintln!("zerotrust-drive: candidate {name}");
             }
@@ -1085,6 +1097,15 @@ fn main() {
                 eprintln!(
                     "zerotrust-drive: {} additional candidates omitted from display",
                     preview.candidate_names.len() - 100
+                );
+            }
+            for name in preview.preserved_unidentified_names.iter().take(100) {
+                eprintln!("zerotrust-drive: preserved unidentified {name}");
+            }
+            if preview.preserved_unidentified_names.len() > 100 {
+                eprintln!(
+                    "zerotrust-drive: {} additional preserved unidentified objects omitted from display",
+                    preview.preserved_unidentified_names.len() - 100
                 );
             }
             eprintln!(
@@ -1099,6 +1120,12 @@ fn main() {
                 "zerotrust-drive: quarantined {} exact unreachable v2 objects ({} ciphertext bytes) under authenticated plan {plan_id}; object bytes were moved without being unlinked",
                 report.candidate_objects, report.candidate_bytes
             );
+            if report.preserved_unidentified_objects > 0 {
+                eprintln!(
+                    "zerotrust-drive: preserved {} unidentified v2 objects ({} bytes) untouched in place",
+                    report.preserved_unidentified_objects, report.preserved_unidentified_bytes
+                );
+            }
             return;
         }
         if let Some(plan_id) = cli.gc_v2_restore.as_deref() {

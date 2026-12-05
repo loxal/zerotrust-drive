@@ -30,11 +30,9 @@
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use blake2::{Blake2s256, Digest};
-#[cfg(test)]
-use chacha20poly1305::aead::Payload;
 use chacha20poly1305::{
     ChaCha20Poly1305, Nonce, XChaCha20Poly1305, XNonce,
-    aead::{Aead, AeadInOut, KeyInit},
+    aead::{Aead, AeadInOut, KeyInit, Payload},
 };
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Seek, SeekFrom};
@@ -770,9 +768,8 @@ pub fn encrypt_bytes(key: &[u8; 32], plaintext: &[u8], aad: &[u8]) -> Result<Vec
 /// Low-level: decrypt v1 XChaCha20-Poly1305 with the given AAD — first 24
 /// bytes are the nonce. Fails if the AAD does not match the one used to
 /// encrypt.
-#[cfg(test)]
 pub fn decrypt_bytes(key: &[u8; 32], data: &[u8], aad: &[u8]) -> Result<Vec<u8>, String> {
-    if data.len() < XNONCE_LEN {
+    if data.len() < XNONCE_LEN + TAG_LEN {
         return Err("ciphertext too short".to_string());
     }
     let cipher = XChaCha20Poly1305::new(key.into());
