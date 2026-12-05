@@ -12,20 +12,17 @@
 encrypted_dir := ""
 store_flag := if encrypted_dir != "" { "--encrypted-dir " + encrypted_dir } else { "" }
 decrypted_dir := "~/z.drive"
-legacy_secret_argument := "recipes no longer take passphrases as arguments; set ZEROTRUST_PASSPHRASE / ZEROTRUST_NEW_PASSPHRASE or let zerotrust-drive prompt for them"
 
 default: build
 
 build:
     cargo build
 
-mount *legacy_passphrase: build
-    {{ if legacy_passphrase != "" { error(legacy_secret_argument) } else { "" } }}
+mount: build
     mkdir -p {{decrypted_dir}}
     cargo run -- {{store_flag}} --decrypted-dir {{decrypted_dir}}
 
-mount-release *legacy_passphrase:
-    {{ if legacy_passphrase != "" { error(legacy_secret_argument) } else { "" } }}
+mount-release:
     mkdir -p {{decrypted_dir}}
     zdrive {{store_flag}} --decrypted-dir {{decrypted_dir}}
 
@@ -33,20 +30,16 @@ mount-release *legacy_passphrase:
 umount:
     umount {{decrypted_dir}} 2>/dev/null || fusermount3 -u {{decrypted_dir}} 2>/dev/null || fusermount -u {{decrypted_dir}} 2>/dev/null || true
 
-run *legacy_passphrase: build
-    {{ if legacy_passphrase != "" { error(legacy_secret_argument) } else { "" } }}
+run: build
     cargo run -- {{store_flag}} --decrypted-dir {{decrypted_dir}}
 
-rekey *legacy_passphrases: build
-    {{ if legacy_passphrases != "" { error(legacy_secret_argument) } else { "" } }}
+rekey: build
     cargo run -- {{store_flag}} --decrypted-dir {{decrypted_dir}} --rekey
 
-rekey-resume *legacy_passphrases: build
-    {{ if legacy_passphrases != "" { error(legacy_secret_argument) } else { "" } }}
+rekey-resume: build
     cargo run -- {{store_flag}} --decrypted-dir {{decrypted_dir}} --rekey --continue-rekey
 
-migrate-v2 *legacy_passphrase: build
-    {{ if legacy_passphrase != "" { error(legacy_secret_argument) } else { "" } }}
+migrate-v2: build
     cargo run -- {{store_flag}} --migrate-v2
 
 populate:

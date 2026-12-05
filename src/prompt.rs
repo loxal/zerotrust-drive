@@ -158,6 +158,15 @@ fn read_line(reader: &mut impl Read) -> io::Result<Vec<u8>> {
     Ok(line)
 }
 
+/// Refusal shown when `--passphrase` is passed on the command line.
+pub(crate) const REFUSED_PASSPHRASE_FLAG: &str = "--passphrase is no longer accepted because command-line arguments are visible to other local users in the process list; provide the passphrase via ZEROTRUST_PASSPHRASE, $CREDENTIALS_DIRECTORY/zdrive-passphrase, --passphrase-file, or the interactive terminal prompt";
+
+/// Refusal shown when `--new-passphrase` is passed on the command line.
+pub(crate) const REFUSED_NEW_PASSPHRASE_FLAG: &str = "--new-passphrase is no longer accepted because command-line arguments are visible to other local users in the process list; use --rekey with ZEROTRUST_NEW_PASSPHRASE or the interactive terminal prompt";
+
+/// Refusal shown when both `--passphrase` and `--new-passphrase` are passed.
+pub(crate) const REFUSED_BOTH_PASSPHRASE_FLAGS: &str = "--passphrase and --new-passphrase are no longer accepted because command-line arguments are visible to other local users in the process list; provide the current passphrase via ZEROTRUST_PASSPHRASE, $CREDENTIALS_DIRECTORY/zdrive-passphrase, --passphrase-file, or the interactive terminal prompt, and use --rekey with ZEROTRUST_NEW_PASSPHRASE or the interactive terminal prompt for the new passphrase";
+
 /// Where a resolved passphrase came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PassphraseSource {
@@ -166,7 +175,6 @@ pub(crate) enum PassphraseSource {
     Credential,
     /// `--passphrase-file`.
     File,
-    Argument,
     Prompt,
     /// The built-in demo passphrase: no source and no terminal, or an
     /// explicit `--allow-default-passphrase`.
@@ -261,12 +269,11 @@ pub(crate) fn secret_from_bytes(mut bytes: Vec<u8>, path: &Path) -> Result<Strin
 }
 
 /// Resolve the current passphrase. Precedence: a stored source (see
-/// [`stored_passphrase`]), argument, then a terminal prompt, unless
-/// `allow_default` asks for the demo passphrase. A brand-new store asks
-/// twice so a typo cannot lock the data away.
+/// [`stored_passphrase`]), then a terminal prompt, unless `allow_default`
+/// asks for the demo passphrase. A brand-new store asks twice so a typo
+/// cannot lock the data away.
 pub(crate) fn resolve_current(
     stored: Option<(String, PassphraseSource)>,
-    from_argument: Option<String>,
     reader: Option<&mut dyn SecretReader>,
     allow_default: bool,
     creating_store: bool,
@@ -274,9 +281,6 @@ pub(crate) fn resolve_current(
 ) -> Result<(String, PassphraseSource), String> {
     if let Some(stored) = stored {
         return Ok(stored);
-    }
-    if let Some(passphrase) = from_argument {
-        return Ok((passphrase, PassphraseSource::Argument));
     }
     match reader {
         Some(reader) if !allow_default => {
@@ -299,10 +303,9 @@ pub(crate) fn resolve_current(
 /// prompted, and there is no fallback: rotation needs an explicit secret.
 pub(crate) fn resolve_new(
     from_env: Option<String>,
-    from_argument: Option<String>,
     reader: Option<&mut dyn SecretReader>,
 ) -> Result<String, String> {
-    if let Some(passphrase) = from_env.or(from_argument) {
+    if let Some(passphrase) = from_env {
         return Ok(passphrase);
     }
     match reader {
@@ -366,15 +369,13 @@ mod tests {
     }
 
     fn current(
-        env: Option<&str>,
-        argument: Option<&str>,
+        stored: Option<(&str, PassphraseSource)>,
         reader: Option<&mut Scripted>,
         allow_default: bool,
         creating: bool,
     ) -> Result<(String, PassphraseSource), String> {
         resolve_current(
-            env.map(|env| (env.to_string(), PassphraseSource::Environment)),
-            argument.map(str::to_string),
+            stored.map(|(value, source)| (value.to_string(), source)),
             reader.map(|reader| reader as &mut dyn SecretReader),
             allow_default,
             creating,
@@ -383,31 +384,23 @@ mod tests {
     }
 
     #[test]
-    fn environment_wins_over_argument_and_never_prompts() {
-        let mut reader = Scripted::new(&[]);
-        let resolved = current(Some("env"), Some("arg"), Some(&mut reader), false, true);
-        assert_eq!(
-            resolved,
-            Ok(("env".to_string(), PassphraseSource::Environment))
-        );
-        assert!(reader.prompts.is_empty());
-    }
-
-    #[test]
-    fn argument_is_used_without_prompting() {
-        let mut reader = Scripted::new(&[]);
-        let resolved = current(None, Some("arg"), Some(&mut reader), false, false);
-        assert_eq!(
-            resolved,
-            Ok(("arg".to_string(), PassphraseSource::Argument))
-        );
-        assert!(reader.prompts.is_empty());
+    fn stored_source_wins_over_prompt() {
+        for source in [
+            PassphraseSource::Environment,
+            PassphraseSource::Credential,
+            PassphraseSource::File,
+        ] {
+            let mut reader = Scripted::new(&[]);
+            let resolved = current(Some(("stored", source)), Some(&mut reader), false, true);
+            assert_eq!(resolved, Ok(("stored".to_string(), source)));
+            assert!(reader.prompts.is_empty());
+        }
     }
 
     #[test]
     fn existing_store_prompts_once() {
         let mut reader = Scripted::new(&["typed"]);
-        let resolved = current(None, None, Some(&mut reader), false, false);
+        let resolved = current(None, Some(&mut reader), false, false);
         assert_eq!(
             resolved,
             Ok(("typed".to_string(), PassphraseSource::Prompt))
@@ -418,7 +411,7 @@ mod tests {
     #[test]
     fn new_store_requires_a_matching_confirmation() {
         let mut reader = Scripted::new(&["first", "first"]);
-        let resolved = current(None, None, Some(&mut reader), false, true);
+        let resolved = current(None, Some(&mut reader), false, true);
         assert_eq!(
             resolved,
             Ok(("first".to_string(), PassphraseSource::Prompt))
@@ -426,19 +419,19 @@ mod tests {
         assert_eq!(reader.prompts.len(), 2);
 
         let mut reader = Scripted::new(&["first", "typo"]);
-        let error = current(None, None, Some(&mut reader), false, true).unwrap_err();
+        let error = current(None, Some(&mut reader), false, true).unwrap_err();
         assert!(error.contains("do not match"), "{error}");
     }
 
     #[test]
     fn no_terminal_or_explicit_opt_in_falls_back_to_the_default() {
         assert_eq!(
-            current(None, None, None, false, true),
+            current(None, None, false, true),
             Ok(("demo".to_string(), PassphraseSource::Default))
         );
         let mut reader = Scripted::new(&[]);
         assert_eq!(
-            current(None, None, Some(&mut reader), true, true),
+            current(None, Some(&mut reader), true, true),
             Ok(("demo".to_string(), PassphraseSource::Default))
         );
         assert!(reader.prompts.is_empty());
@@ -447,41 +440,30 @@ mod tests {
     #[test]
     fn prompt_failure_is_reported_instead_of_falling_back() {
         let mut reader = Scripted::new(&[]);
-        let error = current(None, None, Some(&mut reader), false, false).unwrap_err();
+        let error = current(None, Some(&mut reader), false, false).unwrap_err();
         assert!(error.contains("cannot read the passphrase"), "{error}");
     }
 
     #[test]
-    fn new_passphrase_prefers_environment_then_argument_then_prompt() {
+    fn new_passphrase_prefers_environment_then_prompt() {
         let mut reader = Scripted::new(&[]);
         assert_eq!(
-            resolve_new(
-                Some("env".to_string()),
-                Some("arg".to_string()),
-                Some(&mut reader)
-            ),
+            resolve_new(Some("env".to_string()), Some(&mut reader)),
             Ok("env".to_string())
-        );
-        assert_eq!(
-            resolve_new(None, Some("arg".to_string()), Some(&mut reader)),
-            Ok("arg".to_string())
         );
         assert!(reader.prompts.is_empty());
 
         let mut reader = Scripted::new(&["next", "next"]);
-        assert_eq!(
-            resolve_new(None, None, Some(&mut reader)),
-            Ok("next".to_string())
-        );
+        assert_eq!(resolve_new(None, Some(&mut reader)), Ok("next".to_string()));
         assert_eq!(reader.prompts.len(), 2);
 
         let mut reader = Scripted::new(&["next", "nxet"]);
-        assert!(resolve_new(None, None, Some(&mut reader)).is_err());
+        assert!(resolve_new(None, Some(&mut reader)).is_err());
     }
 
     #[test]
     fn new_passphrase_without_any_source_is_refused() {
-        let error = resolve_new(None, None, None).unwrap_err();
+        let error = resolve_new(None, None).unwrap_err();
         assert!(error.contains("ZEROTRUST_NEW_PASSPHRASE"), "{error}");
     }
 
@@ -541,14 +523,7 @@ mod tests {
         let mut reader = Scripted::new(&[]);
         let stored = resolve_stored(None, None, Some(&file)).unwrap();
         assert_eq!(
-            resolve_current(
-                stored,
-                Some("arg".to_string()),
-                Some(&mut reader),
-                false,
-                true,
-                "demo"
-            ),
+            resolve_current(stored, Some(&mut reader), false, true, "demo"),
             Ok(("from file".to_string(), PassphraseSource::File))
         );
         assert!(reader.prompts.is_empty());

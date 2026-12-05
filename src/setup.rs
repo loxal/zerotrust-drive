@@ -204,21 +204,23 @@ fn setup(args: SetupArgs) -> Result<Vec<String>, String> {
         ));
     }
 
-    let authorized = remote_cli::authorize(AuthArgs {
-        remote: plan.name.as_str().to_string(),
-        account: plan.account.clone(),
-        plain: plan.mode == RemoteMode::Plain,
-        mirror: plan.mirror,
-        folder_name: args.folder_name.clone(),
-        client_file: args.client_file.clone(),
-        device_code: args.device_code,
-        no_browser: args.no_browser,
-        yes: args.yes,
-        passphrase: passphrase
+    let authorized = remote_cli::authorize(
+        AuthArgs {
+            remote: plan.name.as_str().to_string(),
+            account: plan.account.clone(),
+            plain: plan.mode == RemoteMode::Plain,
+            mirror: plan.mirror,
+            folder_name: args.folder_name.clone(),
+            client_file: args.client_file.clone(),
+            device_code: args.device_code,
+            no_browser: args.no_browser,
+            yes: args.yes,
+            ..AuthArgs::default()
+        },
+        passphrase
             .as_ref()
             .map(|(passphrase, _)| passphrase.clone()),
-        ..AuthArgs::default()
-    })?;
+    )?;
     let mut lines = authorized.lines;
 
     if let (Some(store), Some((passphrase, _))) = (&plan.store, &passphrase) {
@@ -250,10 +252,11 @@ fn setup(args: SetupArgs) -> Result<Vec<String>, String> {
                 StoreArgs {
                     remote: plan.name.as_str().to_string(),
                     encrypted_dir: store.clone(),
-                    passphrase: Some(passphrase.clone()),
+                    passphrase: None,
                     passphrase_file: None,
                 },
                 action,
+                Some(passphrase.clone()),
             )?;
             lines.extend(summary.lines);
         }
@@ -562,9 +565,7 @@ fn source_label(source: PassphraseSource) -> &'static str {
         PassphraseSource::Environment => "ZEROTRUST_PASSPHRASE",
         PassphraseSource::Credential => "the systemd credential",
         PassphraseSource::File => "the passphrase file",
-        PassphraseSource::Argument | PassphraseSource::Prompt | PassphraseSource::Default => {
-            "the setup prompt"
-        }
+        PassphraseSource::Prompt | PassphraseSource::Default => "the setup prompt",
     }
 }
 

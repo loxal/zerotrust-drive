@@ -928,18 +928,25 @@ scan or plan before creating GC state.
 The passphrase comes from the first available source:
 
 1. the `ZEROTRUST_PASSPHRASE` environment variable;
-2. the `--passphrase` flag, which is visible to other local users in the process list and is
-   kept for compatibility;
-3. a prompt on the controlling terminal with echo off. A new store asks twice so a typo cannot
-   lock the data away; mismatched entries change nothing.
+2. the systemd credential `$CREDENTIALS_DIRECTORY/zdrive-passphrase` (when `CREDENTIALS_DIRECTORY`
+   is an absolute path);
+3. `--passphrase-file FILE`, an owner-only regular file (`0600` or stricter) containing a single
+   UTF-8 line;
+4. a prompt on the controlling terminal with echo off. A new store asks twice so a typo cannot
+   lock the data away; mismatched entries change nothing;
+5. without any of the above and without a terminal (or with `--allow-default-passphrase`), the
+   built-in demo passphrase fallback applies. A new store refuses both the demo passphrase and an
+   empty passphrase unless `--allow-default-passphrase` is passed, and `--service` and `zdrive
+   remote` never fall back to it.
 
-Without any of them and without a terminal, as under a service manager, the built-in demo
-passphrase applies, and a new store refuses it, as it refuses an empty passphrase. The explicit
-`--allow-default-passphrase` override skips the prompt and exists only for throwaway tests. An
-existing store created with either insecure value remains accessible but prints a warning.
+The legacy `--passphrase` flag is refused with exit code 2 because command-line arguments are
+visible to other local users in the process list. The explicit `--allow-default-passphrase`
+override skips the prompt and exists only for throwaway tests. An existing store created with
+either insecure value remains accessible but prints a warning.
 
     just mount                                          # prompt (recommended interactively)
     ZEROTRUST_PASSPHRASE="my-secret" zdrive             # environment, e.g. from a secret manager
+    zdrive --passphrase-file ~/.config/zdrive.pass      # owner-only 0600 file, e.g. unattended
     cargo run -- --allow-default-passphrase              # throwaway new store only
 
 The justfile never passes passphrases itself; it leaves the environment and the prompt to the
@@ -960,11 +967,11 @@ Or directly:
 
     zdrive --rekey
 
-The new passphrase comes from `ZEROTRUST_NEW_PASSPHRASE`, then `--new-passphrase` (kept for
-compatibility, visible in the process list, and implying `--rekey`), then a confirmed terminal
-prompt. Only `--rekey`, `--new-passphrase` or `--continue-rekey` starts a rotation; an exported
-`ZEROTRUST_NEW_PASSPHRASE` alone is ignored with a note. Rotating to an empty or demo passphrase
-is refused.
+The new passphrase comes from `ZEROTRUST_NEW_PASSPHRASE`, or a confirmed terminal prompt. Only
+`--rekey` or `--continue-rekey` starts a rotation; an exported `ZEROTRUST_NEW_PASSPHRASE` alone is
+ignored with a note. The legacy `--new-passphrase` flag is refused with exit code 2 because
+command-line arguments are visible to other local users in the process list. Rotating to an empty
+or demo passphrase is refused.
 
 During rotation the filesystem mounts read-only - existing files are readable but writes
 return EROFS. Once re-encryption finishes the filesystem becomes read-write again. Ctrl+C
@@ -1020,8 +1027,9 @@ Before resuming, the passphrase is cryptographically probed against the staged i
 blob. Each staged item is then reused only if it decrypts to the current plaintext; otherwise that
 item is regenerated. ZeroTrust Drive does not persist the passphrase in the encrypted backing
 store. The terminal prompts keep both passphrases out of shell history and the process list;
-`--passphrase` and `--new-passphrase` arguments do not. When injecting `ZEROTRUST_PASSPHRASE` or
-`ZEROTRUST_NEW_PASSPHRASE` instead, use a protected method and clear the variables after use.
+`--passphrase` and `--new-passphrase` are refused for that reason. When injecting
+`ZEROTRUST_PASSPHRASE` or `ZEROTRUST_NEW_PASSPHRASE` instead, use a protected method and clear the
+variables after use.
 
 ### Limits
 

@@ -67,7 +67,7 @@ pub(crate) struct AuthArgs {
     /// delete every file in your Drive. Implies --plain
     #[arg(
         long,
-        conflicts_with_all = ["folder_name", "folder_id", "folder_path", "device_code", "passphrase", "passphrase_file"]
+        conflicts_with_all = ["folder_name", "folder_id", "folder_path", "device_code", "passphrase_file"]
     )]
     pub(crate) mirror: bool,
 
@@ -103,10 +103,9 @@ pub(crate) struct AuthArgs {
     #[arg(long)]
     pub(crate) no_browser: bool,
 
-    /// Store passphrase that seals the Google credential. Prefer the
-    /// ZEROTRUST_PASSPHRASE env var, --passphrase-file or the prompt:
-    /// arguments are visible in the process list
-    #[arg(long)]
+    /// Retired legacy flag; refused at startup because arguments are visible
+    /// in the process list
+    #[arg(long, hide = true, allow_hyphen_values = true)]
     pub(crate) passphrase: Option<String>,
 
     /// Private file (mode 0600) holding the store passphrase
@@ -130,10 +129,9 @@ pub(crate) struct StoreArgs {
     #[arg(long)]
     pub(crate) encrypted_dir: PathBuf,
 
-    /// Store passphrase. Prefer the ZEROTRUST_PASSPHRASE env var,
-    /// --passphrase-file or the prompt: arguments are visible in the
-    /// process list
-    #[arg(long)]
+    /// Retired legacy flag; refused at startup because arguments are visible
+    /// in the process list
+    #[arg(long, hide = true, allow_hyphen_values = true)]
     pub(crate) passphrase: Option<String>,
 
     /// Private file (mode 0600) holding the store passphrase
@@ -179,18 +177,36 @@ pub(crate) struct Summary {
     pub(crate) healthy: bool,
 }
 
+/// Refusal message if a `zdrive remote` subcommand was given the retired
+/// `--passphrase` flag.
+pub(crate) fn refused_passphrase_flag(command: &RemoteCommand) -> Option<&'static str> {
+    let has_passphrase = match command {
+        RemoteCommand::Auth(args) => args.passphrase.is_some(),
+        RemoteCommand::Push(args) | RemoteCommand::Pull(args) | RemoteCommand::Status(args) => {
+            args.passphrase.is_some()
+        }
+        RemoteCommand::Verify(args) => args.store.passphrase.is_some(),
+        RemoteCommand::Remove(_) => false,
+    };
+    has_passphrase.then_some(prompt::REFUSED_PASSPHRASE_FLAG)
+}
+
 /// Runs one `zdrive remote` command and returns the process exit status.
 pub(crate) fn run(command: RemoteCommand) -> i32 {
+    if let Some(message) = refused_passphrase_flag(&command) {
+        eprintln!("zerotrust-drive: error: {message}");
+        return 2;
+    }
     let outcome = match command {
         RemoteCommand::Auth(args) => auth(args).map(|lines| Summary {
             lines,
             healthy: true,
         }),
-        RemoteCommand::Push(args) => store_command(args, Action::Push),
-        RemoteCommand::Pull(args) => store_command(args, Action::Pull),
-        RemoteCommand::Status(args) => store_command(args, Action::Status),
+        RemoteCommand::Push(args) => store_command(args, Action::Push, None),
+        RemoteCommand::Pull(args) => store_command(args, Action::Pull, None),
+        RemoteCommand::Status(args) => store_command(args, Action::Status, None),
         RemoteCommand::Verify(args) => {
-            store_command(args.store, Action::Verify { full: args.full })
+            store_command(args.store, Action::Verify { full: args.full }, None)
         }
         RemoteCommand::Remove(args) => super::remove::remove(args).map(|lines| Summary {
             lines,
@@ -218,7 +234,6 @@ pub(crate) fn note(message: &str) {
 /// Reads the store passphrase. Remote commands never fall back to the demo
 /// passphrase: a credential sealed under it would be readable by anyone.
 pub(crate) fn read_passphrase(
-    argument: Option<String>,
     passphrase_file: Option<&Path>,
     terminal: Option<&mut TerminalReader>,
     confirm: bool,
@@ -228,7 +243,6 @@ pub(crate) fn read_passphrase(
         .transpose()?;
     let (passphrase, source) = prompt::resolve_current(
         prompt::stored_passphrase(passphrase_file.as_deref())?,
-        argument,
         terminal.map(|terminal| terminal as &mut dyn SecretReader),
         false,
         confirm,
@@ -376,7 +390,7 @@ pub(crate) struct Authorized {
 fn auth(args: AuthArgs) -> Result<Vec<String>, String> {
     let name = args.remote.clone();
     let mirror = args.mirror;
-    let mut authorized = authorize(args)?;
+    let mut authorized = authorize(args, None)?;
     match authorized.store {
         None if mirror => authorized.lines.push(format!(
             "mirror My Drive into an empty local folder with `zdrive sync --remote {name} --dir DIR`, or let `zdrive setup --mirror` do it"
@@ -398,7 +412,13 @@ fn auth(args: AuthArgs) -> Result<Vec<String>, String> {
 }
 
 /// Signs in, chooses the Drive folder and saves the remote configuration.
-pub(crate) fn authorize(args: AuthArgs) -> Result<Authorized, String> {
+pub(crate) fn authorize(
+    args: AuthArgs,
+    preset_passphrase: Option<String>,
+) -> Result<Authorized, String> {
+    if args.passphrase.is_some() {
+        return Err(prompt::REFUSED_PASSPHRASE_FLAG.to_string());
+    }
     let paths = Paths::from_env().map_err(|error| error.to_string())?;
     let name = RemoteName::parse(&args.remote).map_err(|error| error.to_string())?;
     let existing = match RemoteConfig::load(&paths, &name) {
@@ -487,12 +507,10 @@ pub(crate) fn authorize(args: AuthArgs) -> Result<Authorized, String> {
 
     let mut terminal = TerminalReader::open();
     let passphrase = match mode {
-        RemoteMode::Encrypted => Some(read_passphrase(
-            args.passphrase,
-            args.passphrase_file.as_deref(),
-            terminal.as_mut(),
-            true,
-        )?),
+        RemoteMode::Encrypted => Some(match preset_passphrase {
+            Some(passphrase) => passphrase,
+            None => read_passphrase(args.passphrase_file.as_deref(), terminal.as_mut(), true)?,
+        }),
         RemoteMode::Plain if mirror => {
             note(
                 "mirror mode: zdrive asks Google for access to all of your Drive and keeps every file of My Drive as an ordinary file on this computer",
@@ -810,7 +828,14 @@ fn folder_hint(parent: &str, path: &str) -> String {
     }
 }
 
-pub(crate) fn store_command(args: StoreArgs, action: Action) -> Result<Summary, String> {
+pub(crate) fn store_command(
+    args: StoreArgs,
+    action: Action,
+    preset_passphrase: Option<String>,
+) -> Result<Summary, String> {
+    if args.passphrase.is_some() {
+        return Err(prompt::REFUSED_PASSPHRASE_FLAG.to_string());
+    }
     let paths = Paths::from_env().map_err(|error| error.to_string())?;
     let name = RemoteName::parse(&args.remote).map_err(|error| error.to_string())?;
     let expanded = crate::expand_home_from_env(&args.encrypted_dir)?;
@@ -841,12 +866,10 @@ pub(crate) fn store_command(args: StoreArgs, action: Action) -> Result<Summary, 
     }
     let client = oauth::client_for(&config.issuer()).map_err(|error| error.to_string())?;
     let mut terminal = TerminalReader::open();
-    let passphrase = read_passphrase(
-        args.passphrase,
-        args.passphrase_file.as_deref(),
-        terminal.as_mut(),
-        false,
-    )?;
+    let passphrase = match preset_passphrase {
+        Some(passphrase) => passphrase,
+        None => read_passphrase(args.passphrase_file.as_deref(), terminal.as_mut(), false)?,
+    };
     let drive = open_drive(client, &paths, &config, &name, Some(&passphrase))
         .map_err(|error| error.to_string())?;
     let remote = Remote {

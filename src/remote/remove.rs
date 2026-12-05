@@ -93,7 +93,6 @@ impl Operator for TerminalOperator {
 
     fn passphrase(&mut self) -> Result<String, String> {
         super::cli::read_passphrase(
-            None,
             self.passphrase_file.as_deref(),
             self.terminal.as_mut(),
             false,

@@ -66,10 +66,9 @@ struct Cli {
     #[arg(long, default_value = "~/z.drive")]
     decrypted_dir: PathBuf,
 
-    /// Encryption passphrase. Prefer the ZEROTRUST_PASSPHRASE env var,
-    /// --passphrase-file or the terminal prompt: arguments are visible to
-    /// other local users in the process list
-    #[arg(long)]
+    /// Retired legacy flag; refused at startup because arguments are visible
+    /// to other local users in the process list
+    #[arg(long, hide = true, allow_hyphen_values = true)]
     passphrase: Option<String>,
 
     /// Read the passphrase from this private file (owned by you, mode 0600
@@ -83,9 +82,9 @@ struct Cli {
     #[arg(long)]
     rekey: bool,
 
-    /// New passphrase for --rekey (implies it). Prefer ZEROTRUST_NEW_PASSPHRASE
-    /// or the prompt: arguments are visible in the process list
-    #[arg(long)]
+    /// Retired legacy flag; refused at startup because arguments are visible
+    /// to other local users in the process list
+    #[arg(long, hide = true, allow_hyphen_values = true)]
     new_passphrase: Option<String>,
 
     /// Resume an interrupted rekey instead of starting over (implies --rekey)
@@ -158,7 +157,7 @@ struct Cli {
         long,
         value_name = "NAME",
         conflicts_with_all = [
-            "rekey", "new_passphrase", "continue_rekey", "migrate_format", "migrate_v2",
+            "rekey", "continue_rekey", "migrate_format", "migrate_v2",
             "gc_v2", "gc_v2_quarantine", "gc_v2_restore", "gc_v2_purge",
             "confirm_sync_paused", "allow_default_passphrase",
         ]
@@ -797,8 +796,27 @@ fn service_status(message: &str) -> Option<String> {
     Some(format!("error: {line}"))
 }
 
+/// Returns the refusal message if any retired passphrase CLI flag was passed.
+/// Checked immediately after argument parsing, before telemetry or any store
+/// access, and never echoes the supplied secret value.
+fn refused_passphrase_flag(cli: &Cli) -> Option<&'static str> {
+    if let Some(Command::Remote(command)) = &cli.command {
+        return remote::cli::refused_passphrase_flag(command);
+    }
+    match (cli.passphrase.is_some(), cli.new_passphrase.is_some()) {
+        (true, true) => Some(prompt::REFUSED_BOTH_PASSPHRASE_FLAGS),
+        (true, false) => Some(prompt::REFUSED_PASSPHRASE_FLAG),
+        (false, true) => Some(prompt::REFUSED_NEW_PASSPHRASE_FLAG),
+        (false, false) => None,
+    }
+}
+
 fn main() {
     let mut cli = Cli::parse();
+    if let Some(message) = refused_passphrase_flag(&cli) {
+        eprintln!("zerotrust-drive: error: {message}");
+        std::process::exit(2);
+    }
     // Before any other thread exists, so every thread inherits the mask.
     shutdown::install().unwrap_or_else(|e| exit_with_error(e));
     match cli.command.take() {
@@ -829,7 +847,6 @@ fn main() {
         || cli.migrate_v2
         || gc_requested_early
         || cli.rekey
-        || cli.new_passphrase.is_some()
         || cli.continue_rekey;
     // Before telemetry starts, so its start record names the backend that
     // actually serves. Migration and GC never mount.
@@ -859,7 +876,7 @@ fn main() {
     let gc_mutation_requested =
         cli.gc_v2_quarantine.is_some() || cli.gc_v2_restore.is_some() || cli.gc_v2_purge.is_some();
     let gc_requested = cli.gc_v2 || gc_mutation_requested;
-    let rekey_requested = cli.rekey || cli.new_passphrase.is_some() || cli.continue_rekey;
+    let rekey_requested = cli.rekey || cli.continue_rekey;
     if cli.confirm_sync_paused && !gc_mutation_requested {
         exit_with_error("--confirm-sync-paused is accepted only with a mutating v2 GC operation");
     }
@@ -933,7 +950,6 @@ fn main() {
         prompt::TerminalReader::open()
     };
     if cli.run.service
-        && cli.passphrase.is_none()
         && prompt::stored_passphrase(cli.passphrase_file.as_deref())
             .unwrap_or_else(|e| refusal::exit(Failure::refused(refusal::Class::Custody, e)))
             .is_none()
@@ -952,7 +968,6 @@ fn main() {
             &display_base_path,
             &base_path,
             &drive_operation_lock,
-            cli.passphrase.take(),
             cli.passphrase_file.as_deref(),
             terminal.as_mut(),
         )
@@ -998,7 +1013,6 @@ fn main() {
             prompt::resolve_current(
                 prompt::stored_passphrase(cli.passphrase_file.as_deref())
                     .unwrap_or_else(|e| exit_with_error(e)),
-                cli.passphrase.take(),
                 terminal
                     .as_mut()
                     .map(|terminal| terminal as &mut dyn prompt::SecretReader),
@@ -1273,8 +1287,8 @@ fn main() {
     }
 
     // Refuse to operate on a pre-0.7 drive until it is migrated. This
-    // guards both the normal mount and the --new-passphrase rekey path
-    // (rekey assumes the v1 KDF + cipher).
+    // guards both the normal mount and the --rekey path (rekey assumes the
+    // v1 KDF + cipher).
     if migrate::needs_migration(&base_path).unwrap_or_else(|e| exit_with_error(e)) {
         eprintln!(
             "zerotrust-drive: error: {} uses the pre-0.7 on-disk format (no _kdf.json)",
@@ -1307,7 +1321,6 @@ fn main() {
         }
         let new_passphrase = prompt::resolve_new(
             std::env::var("ZEROTRUST_NEW_PASSPHRASE").ok(),
-            cli.new_passphrase.take(),
             terminal
                 .as_mut()
                 .map(|terminal| terminal as &mut dyn prompt::SecretReader),
@@ -2067,5 +2080,112 @@ mod main_tests {
         .unwrap();
         assert_eq!(cli.gc_v2_purge.as_deref(), Some(plan_id.as_str()));
         assert!(cli.confirm_sync_paused);
+    }
+
+    #[test]
+    fn retired_passphrase_flags_parse_and_refuse_without_echoing_secret() {
+        let secret = "top-secret-sentinel-987654";
+        let hyphen_secret = "-hyphen-secret-sentinel-4321";
+
+        let normal = Cli::try_parse_from(["zdrive", "--passphrase-file", "/tmp/p"]).unwrap();
+        assert_eq!(refused_passphrase_flag(&normal), None);
+
+        let cli = Cli::try_parse_from(["zdrive", "--passphrase", secret]).unwrap();
+        let message = refused_passphrase_flag(&cli).unwrap();
+        assert!(message.contains("ZEROTRUST_PASSPHRASE"), "{message}");
+        assert!(
+            message.contains("$CREDENTIALS_DIRECTORY/zdrive-passphrase"),
+            "{message}"
+        );
+        assert!(message.contains("--passphrase-file"), "{message}");
+        assert!(message.contains("prompt"), "{message}");
+        assert!(!message.contains(secret), "{message}");
+
+        let cli = Cli::try_parse_from(["zdrive", "--passphrase", hyphen_secret]).unwrap();
+        let message = refused_passphrase_flag(&cli).unwrap();
+        assert!(!message.contains(hyphen_secret), "{message}");
+
+        let cli = Cli::try_parse_from(["zdrive", "--new-passphrase", secret]).unwrap();
+        let message = refused_passphrase_flag(&cli).unwrap();
+        assert!(message.contains("--rekey"), "{message}");
+        assert!(message.contains("ZEROTRUST_NEW_PASSPHRASE"), "{message}");
+        assert!(message.contains("prompt"), "{message}");
+        assert!(!message.contains(secret), "{message}");
+
+        let cli = Cli::try_parse_from([
+            "zdrive",
+            "--passphrase",
+            secret,
+            "--new-passphrase",
+            hyphen_secret,
+        ])
+        .unwrap();
+        let message = refused_passphrase_flag(&cli).unwrap();
+        assert!(message.contains("ZEROTRUST_PASSPHRASE"), "{message}");
+        assert!(message.contains("--rekey"), "{message}");
+        assert!(message.contains("ZEROTRUST_NEW_PASSPHRASE"), "{message}");
+        assert!(!message.contains(secret), "{message}");
+        assert!(!message.contains(hyphen_secret), "{message}");
+
+        for args in [
+            vec![
+                "zdrive",
+                "remote",
+                "auth",
+                "--remote",
+                "gd",
+                "--passphrase",
+                secret,
+            ],
+            vec![
+                "zdrive",
+                "remote",
+                "push",
+                "--remote",
+                "gd",
+                "--encrypted-dir",
+                "/tmp/s",
+                "--passphrase",
+                secret,
+            ],
+            vec![
+                "zdrive",
+                "remote",
+                "pull",
+                "--remote",
+                "gd",
+                "--encrypted-dir",
+                "/tmp/s",
+                "--passphrase",
+                secret,
+            ],
+            vec![
+                "zdrive",
+                "remote",
+                "status",
+                "--remote",
+                "gd",
+                "--encrypted-dir",
+                "/tmp/s",
+                "--passphrase",
+                secret,
+            ],
+            vec![
+                "zdrive",
+                "remote",
+                "verify",
+                "--remote",
+                "gd",
+                "--encrypted-dir",
+                "/tmp/s",
+                "--passphrase",
+                secret,
+            ],
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            let message = refused_passphrase_flag(&cli).unwrap();
+            assert!(message.contains("ZEROTRUST_PASSPHRASE"), "{message}");
+            assert!(!message.contains(secret), "{message}");
+        }
     }
 }

@@ -47,7 +47,7 @@ environment or prompts on `/dev/tty`.
 |------|---------|
 | `src/main.rs` | CLI entry point (clap); `--migrate-format` v0→v1 upgrade; mounts through `fuser::Session` |
 | `src/shutdown.rs` | SIGINT/SIGTERM/SIGHUP via a `sigwait` thread: non-lazy unmount while mounted so `destroy` flushes; default action otherwise |
-| `src/prompt.rs` | No-echo `/dev/tty` passphrase prompt and source precedence (env, `$CREDENTIALS_DIRECTORY`, `--passphrase-file`, flag, prompt, demo fallback) |
+| `src/prompt.rs` | No-echo `/dev/tty` passphrase prompt and source precedence (env, `$CREDENTIALS_DIRECTORY`, `--passphrase-file`, prompt, demo fallback) |
 | `src/setup.rs` | `zdrive setup`: guided sign-in, Drive folder create/join, first sync, auto-start; every prompt has a flag |
 | `src/doctor.rs` | `zdrive doctor`: FUSE, bundled client presence, systemd/creds, remotes, services, telemetry; prints no secrets |
 | `src/service/` | `zdrive service install\|uninstall\|status\|list\|run`: LaunchAgent plist / systemd user unit, passphrase custody (systemd-creds or 0600 file), sd_notify, stale-mount recovery |
@@ -87,8 +87,8 @@ environment or prompts on `/dev/tty`.
 - Rust edition 2024
 - License: AGPL-3.0-only
 - CI: GitHub Actions
-- Passphrase precedence: `ZEROTRUST_PASSPHRASE`, `$CREDENTIALS_DIRECTORY/zdrive-passphrase`, `--passphrase-file` (owner-only), `--passphrase`, then a no-echo terminal prompt (confirmed for a new store); without a terminal the demo fallback applies and a new store refuses it
-- Rotation needs `--rekey` (or `--new-passphrase` / `--continue-rekey`); the new passphrase comes from `ZEROTRUST_NEW_PASSPHRASE`, `--new-passphrase`, or a confirmed prompt
+- Passphrase precedence: `ZEROTRUST_PASSPHRASE`, `$CREDENTIALS_DIRECTORY/zdrive-passphrase`, `--passphrase-file` (owner-only), then a no-echo terminal prompt (confirmed for a new store); without a terminal the demo fallback applies and a new store refuses it (`--passphrase` is refused with exit 2)
+- Rotation needs `--rekey` (or `--continue-rekey`); the new passphrase comes from `ZEROTRUST_NEW_PASSPHRASE` or a confirmed prompt (`--new-passphrase` is refused with exit 2)
 
 ## Finish with reconciled Git state
 

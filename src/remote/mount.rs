@@ -114,7 +114,6 @@ pub(crate) fn prepare(
     canonical: &Path,
     base: &Path,
     lock: &crate::DriveOperationLock,
-    passphrase: Option<String>,
     passphrase_file: Option<&Path>,
     terminal: Option<&mut TerminalReader>,
 ) -> Result<Prepared, Failure> {
@@ -143,13 +142,8 @@ pub(crate) fn prepare(
         ));
     }
     // A new store may be created below, so its passphrase is confirmed.
-    let passphrase = cli::read_passphrase(
-        passphrase,
-        passphrase_file,
-        terminal,
-        kind == StoreKind::Absent,
-    )
-    .map_err(|error| Failure::refused(Class::Custody, error))?;
+    let passphrase = cli::read_passphrase(passphrase_file, terminal, kind == StoreKind::Absent)
+        .map_err(|error| Failure::refused(Class::Custody, error))?;
     // Every way a credential fails to open is a configuration problem.
     let mut drive =
         cli::open_drive(client, &paths, &config, &name, Some(&passphrase)).map_err(|error| {
