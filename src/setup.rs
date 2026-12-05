@@ -711,8 +711,13 @@ fn empty_dir(dir: &Path) -> Result<bool, String> {
 /// Refuses a folder, mount point or store that overlaps one of another
 /// auto-start instance: two drives would sync one place.
 fn check_other_instances(paths: &Paths, plan: &Plan) -> Result<(), String> {
-    let mine: Vec<&Path> = std::iter::once(plan.dir.as_path())
-        .chain(plan.store.as_deref())
+    use crate::service::definition::OverlapPath;
+    let dir = match plan.mode {
+        RemoteMode::Encrypted => OverlapPath::Mount(plan.dir.as_path()),
+        RemoteMode::Plain => OverlapPath::Folder(plan.dir.as_path()),
+    };
+    let mine: Vec<OverlapPath<'_>> = std::iter::once(dir)
+        .chain(plan.store.as_deref().map(OverlapPath::Folder))
         .collect();
     if let Some((path, other, name)) =
         service::definition::overlapping_instance(paths, Some(plan.name.as_str()), &mine, |_| false)

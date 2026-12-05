@@ -186,14 +186,19 @@ fn open(
 /// `name` itself).
 fn sync_folder(paths: &Paths, name: &RemoteName, dir: &Path) -> Result<PathBuf, Failure> {
     let local_dir = local_folder(dir, paths)?;
-    if let Some((mine, theirs, instance)) =
-        service::definition::overlapping_instance(paths, None, &[local_dir.as_path()], |def| {
+    if let Some((mine, theirs, instance)) = service::definition::overlapping_instance(
+        paths,
+        None,
+        &[service::definition::OverlapPath::Folder(
+            local_dir.as_path(),
+        )],
+        |def| {
             matches!(
                 &def.instance,
                 service::definition::Instance::Plain { remote, .. } if remote == name.as_str()
             )
-        })
-    {
+        },
+    ) {
         return Err(Failure::refused(
             Class::Remote,
             format!(

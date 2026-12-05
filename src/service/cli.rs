@@ -9,8 +9,8 @@ use clap::{Args, Subcommand, ValueEnum};
 
 use super::custody;
 use super::definition::{
-    Custody, DEFAULT_FINAL_PUSH_WAIT_SECS, Definition, Instance, managed_passphrase_path,
-    overlapping_instance, validate_name,
+    Custody, DEFAULT_FINAL_PUSH_WAIT_SECS, Definition, Instance, OverlapPath,
+    managed_passphrase_path, overlapping_instance, validate_name,
 };
 use super::{Host, Platform, Runner, SystemRunner, current_binary, systemd};
 use crate::fskit::BackendArg;
@@ -343,25 +343,7 @@ pub(crate) fn prepare_install(
     validate_name(&args.name)?;
     let mut lines = Vec::new();
     let def = if args.defines_instance() {
-        let def = definition_from_flags(host, args, &inputs.probe_dir, runner, &mut lines)?;
-        let mine: Vec<&Path> = match &def.instance {
-            Instance::Encrypted {
-                encrypted_dir,
-                mount_dir,
-                ..
-            } => vec![encrypted_dir.as_path(), mount_dir.as_path()],
-            Instance::Plain { local_dir, .. } => vec![local_dir.as_path()],
-        };
-        if let Some((mine, theirs, name)) =
-            overlapping_instance(&host.paths, Some(&args.name), &mine, |_| false)
-        {
-            return Err(format!(
-                "{} overlaps {} of the auto-start instance {name}; choose another folder",
-                mine.display(),
-                theirs.display()
-            ));
-        }
-        def
+        definition_from_flags(host, args, &inputs.probe_dir, runner, &mut lines)?
     } else {
         let mut def = Definition::load(&host.paths, &args.name)?;
         match &mut def.instance {
@@ -378,6 +360,26 @@ pub(crate) fn prepare_install(
         }
         def
     };
+    let mine: Vec<OverlapPath<'_>> = match &def.instance {
+        Instance::Encrypted {
+            encrypted_dir,
+            mount_dir,
+            ..
+        } => vec![
+            OverlapPath::Folder(encrypted_dir.as_path()),
+            OverlapPath::Mount(mount_dir.as_path()),
+        ],
+        Instance::Plain { local_dir, .. } => vec![OverlapPath::Folder(local_dir.as_path())],
+    };
+    if let Some((mine, theirs, name)) =
+        overlapping_instance(&host.paths, Some(&args.name), &mine, |_| false)
+    {
+        return Err(format!(
+            "{} overlaps {} of the auto-start instance {name}; choose another folder",
+            mine.display(),
+            theirs.display()
+        ));
+    }
     if args.defines_instance() || args.defines_custody() {
         let path = def.save(&host.paths)?;
         lines.push(format!("saved {}", path.display()));
@@ -1027,6 +1029,26 @@ mod tests {
             &runner,
         )
         .unwrap();
+
+        // Re-installing from a saved definition that overlaps another instance is also refused.
+        let stale = Definition {
+            name: "stale".to_string(),
+            instance: Instance::Plain {
+                remote: "stale".to_string(),
+                local_dir: mount.join("sub"),
+            },
+            final_push_wait_secs: DEFAULT_FINAL_PUSH_WAIT_SECS,
+        };
+        stale.save(&host.paths).unwrap();
+        let reuse = InstallArgs {
+            name: "stale".to_string(),
+            ..InstallArgs::default()
+        };
+        let error = prepare_install(&host, &reuse, inputs(&dir, None, None), &runner).unwrap_err();
+        assert!(
+            error.contains("overlaps") && error.contains("of the auto-start instance enc"),
+            "{error}"
+        );
     }
 
     #[test]

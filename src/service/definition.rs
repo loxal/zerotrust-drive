@@ -161,6 +161,23 @@ fn resolve_mount_prefix(path: &Path) -> PathBuf {
     }
 }
 
+/// A path checked for overlap against existing auto-start instances.
+/// `Mount` resolves only its parent prefix so a dead FUSE mount is never entered.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum OverlapPath<'a> {
+    Folder(&'a Path),
+    Mount(&'a Path),
+}
+
+impl OverlapPath<'_> {
+    fn resolve(self) -> PathBuf {
+        match self {
+            Self::Folder(path) => resolve_existing_prefix(path),
+            Self::Mount(path) => resolve_mount_prefix(path),
+        }
+    }
+}
+
 /// Returns `(mine, theirs, name)` if any path in `mine` overlaps a folder,
 /// mount point or store of another auto-start instance.
 ///
@@ -169,13 +186,10 @@ fn resolve_mount_prefix(path: &Path) -> PathBuf {
 pub(crate) fn overlapping_instance(
     paths: &Paths,
     own_name: Option<&str>,
-    mine: &[&Path],
+    mine: &[OverlapPath<'_>],
     skip: impl Fn(&Definition) -> bool,
 ) -> Option<(PathBuf, PathBuf, String)> {
-    let resolved_mine: Vec<PathBuf> = mine
-        .iter()
-        .map(|path| resolve_existing_prefix(path))
-        .collect();
+    let resolved_mine: Vec<PathBuf> = mine.iter().map(|path| path.resolve()).collect();
     for name in names(paths) {
         if own_name == Some(name.as_str()) {
             continue;
