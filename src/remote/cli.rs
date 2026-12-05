@@ -1182,6 +1182,12 @@ pub(crate) fn status_summary(report: &StatusReport) -> Summary {
             report.damaged
         ));
     }
+    if report.damaged_roots > 0 {
+        lines.push(format!(
+            "damaged root records: {} (ignored; run `zdrive remote verify` to list them)",
+            report.damaged_roots
+        ));
+    }
     if report.queued > 0 {
         lines.push(format!(
             "packs waiting to upload: {} (the next push resumes them)",

@@ -536,20 +536,82 @@ fn parse_generation(text: &str) -> Option<ObjectRef> {
     Some(ObjectRef::from_parts(unhex(id)?, unhex(digest)?))
 }
 
+/// Why a root record in `roots/` was excluded from head selection.
+#[derive(Debug)]
+enum RootDamage {
+    /// Listed metadata contradicted the record name or size limit, or the
+    /// downloaded bytes did not match Drive's md5.
+    Metadata(Option<String>),
+    /// Record bytes did not authenticate under the store key.
+    Unauthenticatable(String),
+}
+
+/// A root record in `roots/` that was excluded from head selection.
+#[derive(Debug)]
+struct DamagedRoot {
+    name: String,
+    reason: RootDamage,
+}
+
+impl DamagedRoot {
+    fn warning(&self) -> String {
+        match &self.reason {
+            RootDamage::Metadata(None) => {
+                format!("warning: ignoring damaged root record {}", self.name)
+            }
+            RootDamage::Metadata(Some(detail)) => {
+                format!(
+                    "warning: ignoring damaged root record {}: {detail}",
+                    self.name
+                )
+            }
+            RootDamage::Unauthenticatable(detail) => format!(
+                "warning: ignoring unauthenticatable root record {}: {detail}",
+                self.name
+            ),
+        }
+    }
+
+    fn problem(&self) -> String {
+        match &self.reason {
+            RootDamage::Metadata(None) => format!("root record {} is damaged", self.name),
+            RootDamage::Metadata(Some(detail)) => {
+                format!("root record {} is damaged: {detail}", self.name)
+            }
+            RootDamage::Unauthenticatable(detail) => {
+                format!("root record {} does not authenticate: {detail}", self.name)
+            }
+        }
+    }
+}
+
+/// Result of inspecting the remote `roots/` folder.
+#[derive(Debug)]
+struct RemoteRoots {
+    /// The newest authenticated root record, if any.
+    head: Option<RemoteHead>,
+    /// Root records ignored because their metadata contradicted their name or
+    /// because their bytes did not authenticate under the store key.
+    damaged: Vec<DamagedRoot>,
+}
+
 /// Finds the highest-numbered root records in the `roots/` listing `files`
-/// and authenticates each of them. `known` record ids missing from a
-/// lagging listing are read by id, so this replica never mistakes its own
-/// last record for an absent or rival one. `unreadable` classifies a record
-/// the key cannot open: corruption for an unlocked replica, most likely a
-/// wrong passphrase for a bootstrap.
+/// that authenticate under `key`. `known` record ids missing from a lagging
+/// listing are read by id, so this replica never mistakes its own last record
+/// for an absent or rival one. Records whose metadata contradicts their name
+/// or whose bytes fail authentication are excluded and returned in `damaged`
+/// so one stray or corrupt record cannot block replication. When no record
+/// authenticates at all and `on_none_authenticated` is set (bootstrap, where
+/// the passphrase has not been verified locally), that classifier turns the
+/// failure into an error instead of treating the remote as empty.
 fn remote_head(
     remote: &Remote<'_>,
     layout: &Layout,
     mut files: Vec<DriveFile>,
     key: &[u8; 32],
     known: &[KnownRecord],
-    unreadable: fn(String) -> RemoteError,
-) -> Result<Option<RemoteHead>, RemoteError> {
+    on_none_authenticated: Option<fn(String) -> RemoteError>,
+) -> Result<RemoteRoots, RemoteError> {
     for record in known {
         if files.iter().any(|file| file.id == record.id) {
             continue;
@@ -562,7 +624,9 @@ fn remote_head(
             Err(error) => return Err(error),
         }
     }
-    let mut candidates = Vec::new();
+    files.sort_by(|left, right| (&left.name, &left.id).cmp(&(&right.name, &right.id)));
+    let mut damaged = Vec::new();
+    let mut groups: BTreeMap<u64, Vec<DriveFile>> = BTreeMap::new();
     for file in files {
         if file.is_folder() {
             continue;
@@ -572,59 +636,85 @@ fn remote_head(
         };
         let size = file.size().unwrap_or(0);
         if file.md5() != Some(md5) || size == 0 || size > MAX_ROOT_RECORD {
-            remote.note(&format!(
-                "warning: ignoring damaged root record {}",
-                file.name
-            ));
+            let record = DamagedRoot {
+                name: file.name,
+                reason: RootDamage::Metadata(None),
+            };
+            remote.note(&record.warning());
+            damaged.push(record);
             continue;
         }
-        candidates.push((number, file));
+        groups.entry(number).or_default().push(file);
     }
-    let Some(top) = candidates.iter().map(|(number, _)| *number).max() else {
-        return Ok(None);
-    };
-    let mut newest: Vec<DriveFile> = candidates
-        .into_iter()
-        .filter(|(number, _)| *number == top)
-        .map(|(_, file)| file)
-        .collect();
-    newest.sort_by(|left, right| (&left.name, &left.id).cmp(&(&right.name, &right.id)));
+
     let mut head: Option<RemoteHead> = None;
-    let mut generations = HashSet::new();
-    for file in newest {
-        let authenticated = known
-            .iter()
-            .find(|record| record.id == file.id)
-            .and_then(|record| record.authenticated)
-            .filter(|known| known.number == top && file.md5() == Some(known.md5));
-        let (generation, bytes) = match authenticated {
-            Some(known) => (known.generation, None),
-            None => {
-                let bytes = remote.drive.read_small(&file, MAX_ROOT_RECORD)?;
-                let generation = replica::decode_root(key, &bytes).map_err(|error| {
-                    unreadable(format!(
-                        "root record {} does not authenticate: {error}",
-                        file.name
-                    ))
-                })?;
-                (generation, Some(bytes))
+    let mut unauthenticated = Vec::new();
+    for (number, group) in groups.into_iter().rev() {
+        let mut generations = HashSet::new();
+        for file in group {
+            let authenticated = known
+                .iter()
+                .find(|record| record.id == file.id)
+                .and_then(|record| record.authenticated)
+                .filter(|known| known.number == number && file.md5() == Some(known.md5));
+            let (generation, bytes) = match authenticated {
+                Some(known) => (known.generation, None),
+                None => {
+                    let bytes = match remote.drive.read_small(&file, MAX_ROOT_RECORD) {
+                        Ok(bytes) => bytes,
+                        Err(RemoteError::Integrity(detail)) => {
+                            let record = DamagedRoot {
+                                name: file.name,
+                                reason: RootDamage::Metadata(Some(detail)),
+                            };
+                            remote.note(&record.warning());
+                            damaged.push(record);
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    match replica::decode_root(key, &bytes) {
+                        Ok(generation) => (generation, Some(bytes)),
+                        Err(error) => {
+                            unauthenticated.push(DamagedRoot {
+                                name: file.name,
+                                reason: RootDamage::Unauthenticatable(error.to_string()),
+                            });
+                            continue;
+                        }
+                    }
+                }
+            };
+            generations.insert(generation);
+            if head.is_none() {
+                head = Some(RemoteHead {
+                    number,
+                    generation,
+                    record: file,
+                    bytes,
+                    rivals: 0,
+                });
             }
-        };
-        generations.insert(generation);
-        if head.is_none() {
-            head = Some(RemoteHead {
-                number: top,
-                generation,
-                record: file,
-                bytes,
-                rivals: 0,
-            });
+        }
+        if let Some(found) = &mut head {
+            found.rivals = generations.len() - 1;
+            break;
         }
     }
-    Ok(head.map(|head| RemoteHead {
-        rivals: generations.len() - 1,
-        ..head
-    }))
+
+    if head.is_none()
+        && let Some(classify) = on_none_authenticated
+        && let Some(first) = unauthenticated.first()
+    {
+        return Err(classify(first.problem()));
+    }
+
+    for record in unauthenticated {
+        remote.note(&record.warning());
+        damaged.push(record);
+    }
+
+    Ok(RemoteRoots { head, damaged })
 }
 
 fn refuse_forks(head: &RemoteHead) -> Result<(), RemoteError> {
@@ -1013,8 +1103,9 @@ fn push_unrecorded(
         roots,
         local.key,
         &known_records(state),
-        RemoteError::Integrity,
-    )?;
+        None,
+    )?
+    .head;
     let mut walker = ClosureWalker::new(local.base, local.key, local.pin);
     let base = match &before {
         None => ChainBase::Origin,
@@ -1163,14 +1254,7 @@ fn push_unrecorded(
     let mut known = known_records(state);
     known.extend(before.as_ref().map(KnownRecord::of));
     let pre_roots = remote.drive.list(&layout.roots, false)?;
-    let current = remote_head(
-        remote,
-        &layout,
-        pre_roots.clone(),
-        local.key,
-        &known,
-        RemoteError::Integrity,
-    )?;
+    let current = remote_head(remote, &layout, pre_roots.clone(), local.key, &known, None)?.head;
     if let Some(found) = &current {
         refuse_forks(found)?;
     }
@@ -1589,13 +1673,27 @@ fn check_intermediate_roots(
         let generation = match authenticated {
             Some(known) => known.generation,
             None => {
-                let bytes = remote.drive.read_small(file, MAX_ROOT_RECORD)?;
-                replica::decode_root(key, &bytes).map_err(|error| {
-                    RemoteError::Integrity(format!(
-                        "root record {} does not authenticate: {error}",
-                        file.name
-                    ))
-                })?
+                let bytes = match remote.drive.read_small(file, MAX_ROOT_RECORD) {
+                    Ok(bytes) => bytes,
+                    Err(RemoteError::Integrity(detail)) => {
+                        remote.note(&format!(
+                            "warning: ignoring damaged root record {}: {detail}",
+                            file.name
+                        ));
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                match replica::decode_root(key, &bytes) {
+                    Ok(generation) => generation,
+                    Err(error) => {
+                        remote.note(&format!(
+                            "warning: ignoring unauthenticatable root record {}: {error}",
+                            file.name
+                        ));
+                        continue;
+                    }
+                }
             }
         };
         if chain.get(&number) != Some(&generation) {
@@ -1634,8 +1732,10 @@ fn confirm_root(
         listing.clone(),
         key,
         std::slice::from_ref(&ours),
-        RemoteError::Integrity,
-    )? {
+        None,
+    )?
+    .head
+    {
         Some(found)
             if found.number == head.number
                 && found.generation == head.generation
@@ -1719,8 +1819,9 @@ fn pull_unrecorded(
         roots,
         local.key,
         &known_records(state),
-        RemoteError::Integrity,
+        None,
     )?
+    .head
     else {
         report.outcome = PullOutcome::RemoteEmpty;
         return Ok(report);
@@ -2225,9 +2326,15 @@ fn bootstrap_unrecorded(
         });
     }
     let roots = remote.drive.list(&layout.roots, false)?;
-    let found = remote_head(remote, layout, roots, key, &[], |message| {
-        RemoteError::Auth(format!("{message}; check the passphrase"))
-    })?
+    let found = remote_head(
+        remote,
+        layout,
+        roots,
+        key,
+        &[],
+        Some(|message| RemoteError::Auth(format!("{message}; check the passphrase"))),
+    )?
+    .head
     .ok_or_else(|| RemoteError::NotFound("the remote holds no generation yet".to_string()))?;
     refuse_forks(&found)?;
     if !resuming {
@@ -2335,6 +2442,7 @@ pub(crate) struct StatusReport {
     pub(crate) packs: usize,
     pub(crate) pack_bytes: u64,
     pub(crate) damaged: usize,
+    pub(crate) damaged_roots: usize,
     pub(crate) queued: usize,
     pub(crate) synced: Option<SyncedHead>,
 }
@@ -2352,6 +2460,7 @@ pub(crate) fn status(
         packs: 0,
         pack_bytes: 0,
         damaged: 0,
+        damaged_roots: 0,
         queued: state.outgoing_packs()?.len(),
         synced: state.record.synced.clone(),
     };
@@ -2371,15 +2480,16 @@ pub(crate) fn status(
     report.packs = index.packs.len();
     report.pack_bytes = index.bytes;
     report.damaged = index.damaged.len();
-    let Some(found) = remote_head(
+    let roots = remote_head(
         remote,
         &layout,
         roots,
         local.key,
         &known_records(state),
-        RemoteError::Integrity,
-    )?
-    else {
+        None,
+    )?;
+    report.damaged_roots = roots.damaged.len();
+    let Some(found) = roots.head else {
         report.relation = Relation::RemoteEmpty;
         return Ok(report);
     };
@@ -2452,8 +2562,9 @@ pub(crate) fn watch(
         roots,
         local.key,
         &known_records(state),
-        RemoteError::Integrity,
+        None,
     )?
+    .head
     else {
         watch.relation = Relation::RemoteEmpty;
         return Ok(watch);
@@ -2526,14 +2637,18 @@ pub(crate) fn verify(
             ..record
         })
         .collect();
-    let found = remote_head(
+    let roots = remote_head(
         remote,
         &layout,
         remote.drive.list(&layout.roots, false)?,
         local.key,
         &known,
-        RemoteError::Integrity,
+        None,
     )?;
+    for damaged in &roots.damaged {
+        report.problems.push(damaged.problem());
+    }
+    let found = roots.head;
     let index = remote_index(
         remote,
         remote.drive.list(&layout.packs, false)?,

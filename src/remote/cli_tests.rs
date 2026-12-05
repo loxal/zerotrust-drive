@@ -261,6 +261,7 @@ fn summaries_flag_states_that_need_the_operator() {
         packs: 2,
         pack_bytes: 3 << 20,
         damaged: 1,
+        damaged_roots: 1,
         queued: 0,
         synced: None,
     };
@@ -284,6 +285,13 @@ fn summaries_flag_states_that_need_the_operator() {
             .lines
             .iter()
             .any(|line| line.starts_with("damaged packs: 1"))
+    );
+    assert!(
+        ahead
+            .lines
+            .iter()
+            .any(|line| line.starts_with("damaged root records: 1")),
+        "{ahead:?}"
     );
 
     let clean = VerifyReport::default();

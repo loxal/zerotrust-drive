@@ -1243,7 +1243,8 @@ fn an_intermediate_record_on_the_same_lineage_does_not_diverge() {
     assert_eq!(env.named(".zr").len(), 3);
 
     // Direct helper checks: a matching KnownRecord skips the download, a
-    // damaged record is ignored, and an unreadable record yields Integrity.
+    // damaged record is ignored, and an unauthenticatable record is ignored
+    // with a warning rather than blocking replication.
     let listing = env.drive.list(&roots, false).unwrap();
     let origin_record = listing
         .iter()
@@ -1309,27 +1310,35 @@ fn an_intermediate_record_on_the_same_lineage_does_not_diverge() {
     .unwrap();
     env.fake.remove(&damaged_id);
 
-    // A consistently named record that fails authentication yields Integrity.
+    // A consistently named record that fails authentication is warned and
+    // ignored (safe against forgery since it cannot name a generation).
     let bogus = b"not-an-authenticated-root-record";
-    env.fake.insert(
-        &roots,
-        &root_record_name(mid_number, &md5_bytes(bogus)),
-        None,
-        bogus,
-    );
+    let bogus_name = root_record_name(mid_number, &md5_bytes(bogus));
+    env.fake.insert(&roots, &bogus_name, None, bogus);
     let listing_with_bogus = env.drive.list(&roots, false).unwrap();
-    let integrity = check_intermediate_roots(
-        &env.remote(),
+    let notes: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let log = |message: &str| lock(&notes).push(message.to_string());
+    let remote = Remote {
+        drive: &env.drive,
+        folder_id: &env.folder,
+        log: &log,
+    };
+    check_intermediate_roots(
+        &remote,
         &listing_with_bogus,
         &b.key,
         origin.head.number,
         b.head.number,
         &chain,
         &known,
-    );
+    )
+    .unwrap();
+    let notes = notes.into_inner().unwrap();
     assert!(
-        matches!(integrity, Err(RemoteError::Integrity(_))),
-        "expected Integrity, got {integrity:?}"
+        notes
+            .iter()
+            .any(|note| note.contains(&bogus_name) && note.contains("unauthenticatable")),
+        "expected warning naming {bogus_name}, got {notes:?}"
     );
 }
 
@@ -1552,4 +1561,275 @@ fn bootstrap_succeeds_with_more_packs_than_rlimit_nofile() {
     );
     let replica = Store::open(replica_dir, origin.key);
     assert_eq!(replica.contents(), origin.contents());
+}
+
+#[test]
+fn unauthenticatable_top_root_record_is_skipped_and_reported() {
+    let env = Env::new();
+    let mut origin = Store::origin("r8-origin");
+    env.push(&origin).unwrap();
+    let mut replica = env.clone_store("r8-replica");
+
+    // Drop a self-consistent junk record at u64::MAX above the valid head.
+    let roots_folder = env.named(".zr")[0].parents[0].clone();
+    let junk = b"stray-unauthenticatable-root-record";
+    let junk_name = root_record_name(u64::MAX, &md5_bytes(junk));
+    env.fake.insert(&roots_folder, &junk_name, None, junk);
+
+    let capture = |action: &mut dyn FnMut(&Remote<'_>)| -> Vec<String> {
+        let notes: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let log = |message: &str| lock(&notes).push(message.to_string());
+        let remote = Remote {
+            drive: &env.drive,
+            folder_id: &env.folder,
+            log: &log,
+        };
+        action(&remote);
+        notes.into_inner().unwrap()
+    };
+
+    // Status continues to identify the valid head and counts the damaged root.
+    let notes = capture(&mut |remote| {
+        let report = status(remote, &origin.local(), &mut origin.state(&env.folder)).unwrap();
+        assert_eq!(report.relation, Relation::Equal);
+        assert_eq!(report.remote, Some(origin.head.number));
+        assert_eq!(report.damaged_roots, 1);
+    });
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains(&junk_name) && note.contains("unauthenticatable")),
+        "{notes:?}"
+    );
+
+    // Verify still audits the valid head's closure and lists the junk record.
+    let report = env.verify(&origin, false);
+    assert_eq!(report.number, Some(origin.head.number));
+    assert_eq!(report.generations, 1);
+    assert!(
+        report.problems.iter().any(
+            |problem| problem.contains(&junk_name) && problem.contains("does not authenticate")
+        ),
+        "{report:?}"
+    );
+    assert_eq!(report.problems.len(), 1, "{report:?}");
+
+    // Watch (used by mounted replicators) also sees the valid head.
+    let watched = watch(
+        &env.remote(),
+        &origin.local(),
+        &mut origin.state(&env.folder),
+    )
+    .unwrap();
+    assert_eq!(watched.relation, Relation::Equal);
+    assert_eq!(watched.remote, Some(origin.head.number));
+
+    // Push succeeds with a warning despite the u64::MAX junk record.
+    origin.write("b.txt", content(51, 20));
+    let notes = capture(&mut |remote| {
+        let pushed = push(remote, &origin.local(), &mut origin.state(&env.folder)).unwrap();
+        assert!(!pushed.up_to_date);
+        assert_eq!(pushed.number, origin.head.number);
+    });
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains(&junk_name) && note.contains("unauthenticatable")),
+        "{notes:?}"
+    );
+
+    // Pull on the second replica succeeds with a warning and advances to gen 2.
+    let notes = capture(&mut |remote| {
+        let pulled = pull(remote, &replica.local(), &mut replica.state(&env.folder)).unwrap();
+        assert_eq!(pulled.outcome, PullOutcome::Advanced);
+        assert_eq!(pulled.number, origin.head.number);
+    });
+    replica.reload();
+    assert_eq!(replica.contents(), origin.contents());
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains(&junk_name) && note.contains("unauthenticatable")),
+        "{notes:?}"
+    );
+
+    // Bootstrap with the right passphrase also skips the junk top record.
+    let fresh_dir = TestDir::new("r8-bootstrap-ok");
+    let fresh_base = fresh_dir.path().join("store");
+    std::fs::create_dir_all(&fresh_base).unwrap();
+    let kdf_remote = remote_kdf(&env.remote()).unwrap();
+    let kdf: KdfParams = serde_json::from_slice(&kdf_remote.bytes).unwrap();
+    let key = try_derive_key(PASSPHRASE, &kdf).unwrap();
+    let mut fresh_state = RemoteState::open(&fresh_dir.path().join("state"), &env.folder).unwrap();
+    let notes = capture(&mut |remote| {
+        let report = bootstrap(
+            remote,
+            &fresh_base,
+            "fresh",
+            &key,
+            &kdf_remote,
+            &mut fresh_state,
+        )
+        .unwrap();
+        assert_eq!(report.outcome, PullOutcome::Bootstrapped);
+        assert_eq!(report.number, origin.head.number);
+    });
+    drop(fresh_state);
+    assert_eq!(Store::open(fresh_dir, key).contents(), origin.contents());
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains(&junk_name) && note.contains("unauthenticatable")),
+        "{notes:?}"
+    );
+
+    // Fork detection for valid rival records below the junk record still holds.
+    origin.write("c.txt", content(52, 10));
+    replica.write("c.txt", content(53, 10));
+    env.push(&origin).unwrap();
+    let rival_bytes = replica::read_root_bytes(&replica.base).unwrap().unwrap();
+    env.fake.insert(
+        &roots_folder,
+        &root_record_name(replica.head.number, &md5_bytes(&rival_bytes)),
+        None,
+        &rival_bytes,
+    );
+    assert_eq!(origin.head.number, replica.head.number);
+    let forked_status = env.status(&origin);
+    assert_eq!(forked_status.relation, Relation::Forked);
+    assert_eq!(forked_status.remote, Some(origin.head.number));
+    assert_eq!(forked_status.damaged_roots, 1);
+    assert!(matches!(env.push(&origin), Err(RemoteError::Diverged(_))));
+    assert!(matches!(
+        env.pull(&mut origin),
+        Err(RemoteError::Diverged(_))
+    ));
+    let forked_verify = env.verify(&origin, false);
+    assert!(
+        forked_verify
+            .problems
+            .iter()
+            .any(|problem| problem.contains("different generations")),
+        "{forked_verify:?}"
+    );
+    assert!(
+        forked_verify
+            .problems
+            .iter()
+            .any(|problem| problem.contains(&junk_name)),
+        "{forked_verify:?}"
+    );
+
+    // An md5-mismatched root record is also counted by status and listed by verify.
+    let bad_md5_name = root_record_name(origin.head.number + 1, &[0xbb; 16]);
+    env.fake
+        .insert(&roots_folder, &bad_md5_name, None, b"wrong-md5-bytes");
+    assert_eq!(env.status(&origin).damaged_roots, 2);
+    let verified = env.verify(&origin, false);
+    assert!(
+        verified
+            .problems
+            .iter()
+            .any(|problem| problem.contains(&bad_md5_name) && problem.contains("damaged")),
+        "{verified:?}"
+    );
+}
+
+#[test]
+fn bootstrap_with_wrong_passphrase_still_fails_with_auth_when_no_root_authenticates() {
+    let env = Env::new();
+    let mut origin = Store::origin("r8-wrong-pass-origin");
+    env.push(&origin).unwrap();
+    origin.write("b.txt", content(60, 10));
+    env.push(&origin).unwrap();
+
+    // Add a junk top record too: with a wrong passphrase, zero records
+    // authenticate, so bootstrap must still classify it as RemoteError::Auth.
+    let roots_folder = env.named(".zr")[0].parents[0].clone();
+    let junk = b"junk-top-root-record";
+    let junk_name = root_record_name(u64::MAX, &md5_bytes(junk));
+    env.fake.insert(&roots_folder, &junk_name, None, junk);
+
+    let dir = TestDir::new("r8-wrong-pass-replica");
+    let base = dir.path().join("store");
+    std::fs::create_dir_all(&base).unwrap();
+    let kdf_remote = remote_kdf(&env.remote()).unwrap();
+    let kdf: KdfParams = serde_json::from_slice(&kdf_remote.bytes).unwrap();
+    let wrong_key = try_derive_key("not the passphrase", &kdf).unwrap();
+    let mut state = RemoteState::open(&dir.path().join("state"), &env.folder).unwrap();
+    let notes: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let log = |message: &str| lock(&notes).push(message.to_string());
+    let remote = Remote {
+        drive: &env.drive,
+        folder_id: &env.folder,
+        log: &log,
+    };
+    let error = bootstrap(
+        &remote,
+        &base,
+        "replica",
+        &wrong_key,
+        &kdf_remote,
+        &mut state,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&error, RemoteError::Auth(message) if message.contains("check the passphrase")),
+        "expected Auth with passphrase hint, got {error}"
+    );
+    assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0);
+    let notes = notes.into_inner().unwrap();
+    assert!(
+        notes
+            .iter()
+            .all(|note| !note.contains("ignoring unauthenticatable")),
+        "wrong-passphrase bootstrap should not warn as if skipping records: {notes:?}"
+    );
+
+    // When the remote holds ONLY an unauthenticatable root record (no valid
+    // generations at all), bootstrap still returns Auth while an unlocked
+    // replica sees RemoteEmpty with damaged_roots == 1 and can push to heal it.
+    for file in env.named(".zr") {
+        if file.name != junk_name {
+            env.fake.remove(&file.id);
+        }
+    }
+    let only_junk_dir = TestDir::new("r8-only-junk-bootstrap");
+    let (only_junk_dir, only_junk_err) = env
+        .bootstrap_into(only_junk_dir, PASSPHRASE)
+        .map(|_| panic!("remote with only unauthenticatable root must not bootstrap"))
+        .unwrap_err();
+    assert!(
+        matches!(only_junk_err, RemoteError::Auth(_)),
+        "{only_junk_err}"
+    );
+    assert_eq!(
+        std::fs::read_dir(only_junk_dir.path().join("store"))
+            .unwrap()
+            .count(),
+        0
+    );
+
+    // Clear origin's cached synced head so status/verify/push rely on roots/.
+    {
+        let mut state = origin.state(&env.folder);
+        state.record.synced = None;
+        state.save().unwrap();
+    }
+    let empty_status = env.status(&origin);
+    assert_eq!(empty_status.relation, Relation::RemoteEmpty);
+    assert_eq!(empty_status.remote, None);
+    assert_eq!(empty_status.damaged_roots, 1);
+    let empty_verify = env.verify(&origin, false);
+    assert_eq!(empty_verify.number, None);
+    assert!(
+        empty_verify.problems.iter().any(
+            |problem| problem.contains(&junk_name) && problem.contains("does not authenticate")
+        ),
+        "{empty_verify:?}"
+    );
+    let healed = env.push(&origin).unwrap();
+    assert_eq!(healed.number, origin.head.number);
+    assert_eq!(env.status(&origin).relation, Relation::Equal);
+    assert_eq!(env.status(&origin).damaged_roots, 1);
 }
