@@ -1168,6 +1168,154 @@ fn a_known_record_never_hides_a_rival_generation() {
 }
 
 #[test]
+fn a_concurrent_lower_numbered_record_makes_the_later_push_diverge() {
+    let env = Env::resumable();
+    let origin = Store::origin("concurrent-lower-origin");
+    env.push(&origin).unwrap();
+    let mut a = env.clone_store("concurrent-lower-a");
+    let mut b = env.clone_store("concurrent-lower-b");
+
+    a.write("a.txt", content(30, 10));
+    // A file above the resumable threshold keeps the pack off Op::Multipart so
+    // the scripted 400 below lands on B's root creation, leaving B's pack in
+    // place while its root is still unpublished.
+    b.write("b1.bin", content(31, 300_000));
+    b.write("b2.txt", content(32, 10));
+    env.fake
+        .fault(Op::Multipart, Fault::Status(400, "badRequest"));
+    assert!(matches!(env.push(&b), Err(RemoteError::Protocol(_))));
+
+    env.push(&a).unwrap();
+
+    // Hide A's newly created root record from B's snapshot (folder, roots,
+    // packs) and pre-publish roots listing. B's pack is already on the remote,
+    // so B uploads nothing before publishing its higher-numbered root; B's
+    // confirmation listing then sees both A's lower-numbered record and B's.
+    for _ in 0..4 {
+        env.fake.fault(Op::List, Fault::ListLag);
+    }
+    let result = env.push(&b);
+    assert_eq!(env.fake.pending_faults(), 0);
+    assert!(
+        matches!(result, Err(RemoteError::Diverged(_))),
+        "expected Diverged, got {result:?}"
+    );
+    assert_eq!(env.named(".zr").len(), 3);
+    assert_eq!(root_records(&env, a.head.number), 1);
+    assert_eq!(root_records(&env, b.head.number), 1);
+}
+
+#[test]
+fn an_intermediate_record_on_the_same_lineage_does_not_diverge() {
+    let env = Env::resumable();
+    let origin = Store::origin("same-lineage-mid-origin");
+    env.push(&origin).unwrap();
+    let mut b = env.clone_store("same-lineage-mid-b");
+
+    b.write("b1.bin", content(33, 300_000));
+    let mid_number = b.head.number;
+    let mid_generation = b.head.generation;
+    let mid_bytes = replica::read_root_bytes(&b.base).unwrap().unwrap();
+    let mid_md5 = md5_bytes(&mid_bytes);
+
+    b.write("b2.txt", content(34, 10));
+    env.fake
+        .fault(Op::Multipart, Fault::Status(400, "badRequest"));
+    assert!(matches!(env.push(&b), Err(RemoteError::Protocol(_))));
+
+    // Publish B's own intermediate generation directly into roots/, then hide
+    // it until B's confirmation listing so confirm_root must inspect it.
+    let roots = env.named(".zr")[0].parents[0].clone();
+    let mid_id = env.fake.insert(
+        &roots,
+        &root_record_name(mid_number, &mid_md5),
+        None,
+        &mid_bytes,
+    );
+
+    for _ in 0..4 {
+        env.fake.fault(Op::List, Fault::ListLag);
+    }
+    let report = env.push(&b).unwrap();
+    assert_eq!(env.fake.pending_faults(), 0);
+    assert_eq!(report.number, b.head.number);
+    assert!(!report.up_to_date);
+    assert_eq!(env.named(".zr").len(), 3);
+
+    // Direct helper checks: a matching KnownRecord skips the download, a
+    // damaged record is ignored, and an unreadable record yields Integrity.
+    let listing = env.drive.list(&roots, false).unwrap();
+    let chain = HashMap::from([
+        (mid_number, mid_generation),
+        (b.head.number, b.head.generation),
+    ]);
+    let known = [KnownRecord {
+        id: mid_id,
+        authenticated: Some(Authenticated {
+            number: mid_number,
+            generation: mid_generation,
+            md5: mid_md5,
+        }),
+    }];
+    let (checked, sent) = requests(&env, || {
+        check_intermediate_roots(
+            &env.remote(),
+            &listing,
+            &b.key,
+            origin.head.number,
+            b.head.number,
+            &chain,
+            &known,
+        )
+    });
+    checked.unwrap();
+    assert!(!sent.contains_key(&Op::Media), "{sent:?}");
+
+    // A damaged record (whose md5 contradicts its name) is ignored.
+    let damaged_id = env.fake.insert(
+        &roots,
+        &root_record_name(mid_number, &[0xaa; 16]),
+        None,
+        b"truncated-or-mismatched",
+    );
+    let listing_with_damaged = env.drive.list(&roots, false).unwrap();
+    check_intermediate_roots(
+        &env.remote(),
+        &listing_with_damaged,
+        &b.key,
+        origin.head.number,
+        b.head.number,
+        &chain,
+        &known,
+    )
+    .unwrap();
+    env.fake.remove(&damaged_id);
+
+    // A consistently named record that fails authentication yields Integrity.
+    let bogus = b"not-an-authenticated-root-record";
+    env.fake.insert(
+        &roots,
+        &root_record_name(mid_number, &md5_bytes(bogus)),
+        None,
+        bogus,
+    );
+    let listing_with_bogus = env.drive.list(&roots, false).unwrap();
+    let integrity = check_intermediate_roots(
+        &env.remote(),
+        &listing_with_bogus,
+        &b.key,
+        origin.head.number,
+        b.head.number,
+        &chain,
+        &known,
+    );
+    assert!(
+        matches!(integrity, Err(RemoteError::Integrity(_))),
+        "expected Integrity, got {integrity:?}"
+    );
+}
+
+#[test]
 fn pull_and_bootstrap_keep_a_bounded_number_of_pack_handles() {
     let env = Env::new();
     let mut origin = Store::origin("bounded-handles-origin");

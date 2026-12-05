@@ -1150,12 +1150,20 @@ fn push_unrecorded(
     }
     let (packs, bytes) = upload_packs(remote, &layout, state, &index, local, resumed, &plans, ids)?;
 
+    let before_number = before.as_ref().map_or(0, |found| found.number);
+    let chain: HashMap<u64, ObjectRef> = generations
+        .iter()
+        .filter(|info| info.number > before_number && info.number <= head.state.number)
+        .map(|info| (info.number, info.reference))
+        .collect();
+
     let mut known = known_records(state);
     known.extend(before.as_ref().map(KnownRecord::of));
+    let pre_roots = remote.drive.list(&layout.roots, false)?;
     let current = remote_head(
         remote,
         &layout,
-        remote.drive.list(&layout.roots, false)?,
+        pre_roots.clone(),
         local.key,
         &known,
         RemoteError::Integrity,
@@ -1168,8 +1176,26 @@ fn push_unrecorded(
             "another replica published a root during this push; pull, then push again".to_string(),
         ));
     }
+    check_intermediate_roots(
+        remote,
+        &pre_roots,
+        local.key,
+        before_number,
+        head.state.number,
+        &chain,
+        &known,
+    )?;
     let record = publish_root(remote, &layout, state, &head, record_id)?;
-    confirm_root(remote, &layout, local.key, &head.state, &record)?;
+    confirm_root(
+        remote,
+        &layout,
+        local.key,
+        before_number,
+        &head.state,
+        &chain,
+        &known,
+        &record,
+    )?;
     record_synced(
         state,
         local.display,
@@ -1505,15 +1531,89 @@ fn publish_root(
     Ok(record)
 }
 
+fn concurrent_publication(number: u64) -> RemoteError {
+    RemoteError::Diverged(format!(
+        "another replica published generation {number} concurrently; both histories are preserved, \
+         but push and pull refuse until one is chosen"
+    ))
+}
+
+/// Checks every intact root record in `files` numbered strictly between
+/// `before` and `head_number` against this push's lineage `chain`. A record
+/// naming a different generation at that number means another replica
+/// published concurrently on a diverging history.
+fn check_intermediate_roots(
+    remote: &Remote<'_>,
+    files: &[DriveFile],
+    key: &[u8; 32],
+    before: u64,
+    head_number: u64,
+    chain: &HashMap<u64, ObjectRef>,
+    known: &[KnownRecord],
+) -> Result<(), RemoteError> {
+    let mut candidates: Vec<(u64, &DriveFile)> = Vec::new();
+    for file in files {
+        if file.is_folder() {
+            continue;
+        }
+        let Some((number, md5)) = parse_root_record_name(&file.name) else {
+            continue;
+        };
+        if number <= before || number >= head_number {
+            continue;
+        }
+        let size = file.size().unwrap_or(0);
+        if file.md5() != Some(md5) || size == 0 || size > MAX_ROOT_RECORD {
+            continue;
+        }
+        candidates.push((number, file));
+    }
+    candidates.sort_by(|left, right| {
+        (left.0, &left.1.name, &left.1.id).cmp(&(right.0, &right.1.name, &right.1.id))
+    });
+    for (number, file) in candidates {
+        let authenticated = known.iter().find_map(|record| {
+            if record.id != file.id {
+                return None;
+            }
+            record
+                .authenticated
+                .filter(|known| known.number == number && file.md5() == Some(known.md5))
+        });
+        let generation = match authenticated {
+            Some(known) => known.generation,
+            None => {
+                let bytes = remote.drive.read_small(file, MAX_ROOT_RECORD)?;
+                replica::decode_root(key, &bytes).map_err(|error| {
+                    RemoteError::Integrity(format!(
+                        "root record {} does not authenticate: {error}",
+                        file.name
+                    ))
+                })?
+            }
+        };
+        if chain.get(&number) != Some(&generation) {
+            return Err(concurrent_publication(number));
+        }
+    }
+    Ok(())
+}
+
 /// Re-reads the remote head after publishing: a rival record at the same or
-/// a higher number is a fork; an absent one is listing lag, confirmed by id.
+/// a higher number, or between `before` and `head.number` on a different
+/// lineage, is a fork; an absent one is listing lag, confirmed by id.
+#[allow(clippy::too_many_arguments)]
 fn confirm_root(
     remote: &Remote<'_>,
     layout: &Layout,
     key: &[u8; 32],
+    before: u64,
     head: &CommitState,
+    chain: &HashMap<u64, ObjectRef>,
+    known: &[KnownRecord],
     record: &DriveFile,
 ) -> Result<(), RemoteError> {
+    let listing = remote.drive.list(&layout.roots, false)?;
     let ours = KnownRecord {
         id: record.id.clone(),
         authenticated: record.md5().map(|md5| Authenticated {
@@ -1525,7 +1625,7 @@ fn confirm_root(
     match remote_head(
         remote,
         layout,
-        remote.drive.list(&layout.roots, false)?,
+        listing.clone(),
         key,
         std::slice::from_ref(&ours),
         RemoteError::Integrity,
@@ -1533,15 +1633,10 @@ fn confirm_root(
         Some(found)
             if found.number == head.number
                 && found.generation == head.generation
-                && found.rivals == 0 =>
-        {
-            Ok(())
+                && found.rivals == 0 => {}
+        Some(found) if found.number >= head.number => {
+            return Err(concurrent_publication(found.number));
         }
-        Some(found) if found.number >= head.number => Err(RemoteError::Diverged(format!(
-            "another replica published generation {} concurrently; both histories are preserved, \
-             but push and pull refuse until one is chosen",
-            found.number
-        ))),
         _ => {
             let fetched = remote.drive.get(&record.id)?;
             if fetched.trashed || fetched.md5() != record.md5() {
@@ -1550,9 +1645,9 @@ fn confirm_root(
                 ));
             }
             remote.note("Drive does not list the new root record yet; it is confirmed by id");
-            Ok(())
         }
     }
+    check_intermediate_roots(remote, &listing, key, before, head.number, chain, known)
 }
 
 /// Outcome of one pull.
