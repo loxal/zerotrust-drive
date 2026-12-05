@@ -449,13 +449,6 @@ fn drive_identity_lock_file_name(
 }
 
 #[cfg(unix)]
-fn legacy_drive_lock_file_name(encrypted_dir: &Path) -> String {
-    // Preserve the exact pre-filesystem-identity name so a new process still
-    // contends with an older zerotrust-drive process using the same path.
-    format!("{:016x}.lock", stable_path_hash(encrypted_dir))
-}
-
-#[cfg(unix)]
 fn open_backing_directory(path: &Path) -> Result<File, String> {
     OpenOptions::new()
         .read(true)
@@ -590,15 +583,21 @@ fn drive_lock_directory(
 }
 
 #[cfg(unix)]
-fn drive_lock_paths(
+fn drive_lock_path_in(
+    lock_dir: &Path,
     encrypted_dir: &Path,
     identity: BackingDirectoryIdentity,
-) -> Result<(PathBuf, PathBuf), String> {
+) -> PathBuf {
+    lock_dir.join(drive_identity_lock_file_name(encrypted_dir, Some(identity)))
+}
+
+#[cfg(all(unix, test))]
+fn drive_lock_path(
+    encrypted_dir: &Path,
+    identity: BackingDirectoryIdentity,
+) -> Result<PathBuf, String> {
     let lock_dir = drive_lock_directory(encrypted_dir, identity)?;
-    Ok((
-        lock_dir.join(drive_identity_lock_file_name(encrypted_dir, Some(identity))),
-        lock_dir.join(legacy_drive_lock_file_name(encrypted_dir)),
-    ))
+    Ok(drive_lock_path_in(&lock_dir, encrypted_dir, identity))
 }
 
 #[cfg(unix)]
@@ -637,7 +636,6 @@ fn acquire_lock_file(lock_path: &Path, encrypted_dir: &Path) -> Result<File, Str
 #[derive(Debug)]
 struct DriveOperationLock {
     _identity_lock: File,
-    _legacy_path_lock: File,
     backing_directory: File,
     backing_path: PathBuf,
     identity: BackingDirectoryIdentity,
@@ -646,6 +644,13 @@ struct DriveOperationLock {
 #[cfg(unix)]
 impl DriveOperationLock {
     fn acquire(encrypted_dir: &Path) -> Result<Self, String> {
+        Self::acquire_in_lock_dir(encrypted_dir, drive_lock_directory)
+    }
+
+    fn acquire_in_lock_dir(
+        encrypted_dir: &Path,
+        resolve_lock_dir: impl FnOnce(&Path, BackingDirectoryIdentity) -> Result<PathBuf, String>,
+    ) -> Result<Self, String> {
         let backing_directory = open_backing_directory(encrypted_dir)?;
         let identity = BackingDirectoryIdentity::from_metadata(
             &backing_directory.metadata().map_err(|error| {
@@ -661,16 +666,11 @@ impl DriveOperationLock {
                 encrypted_dir.display()
             )
         })?;
-        let (identity_lock_path, legacy_path_lock_path) =
-            drive_lock_paths(encrypted_dir, identity)?;
-
-        // Acquire the alias-independent lock first. The legacy path lock then
-        // preserves contention with an older binary using this exact path.
+        let lock_dir = resolve_lock_dir(encrypted_dir, identity)?;
+        let identity_lock_path = drive_lock_path_in(&lock_dir, encrypted_dir, identity);
         let identity_lock = acquire_lock_file(&identity_lock_path, encrypted_dir)?;
-        let legacy_path_lock = acquire_lock_file(&legacy_path_lock_path, encrypted_dir)?;
         let operation_lock = Self {
             _identity_lock: identity_lock,
-            _legacy_path_lock: legacy_path_lock,
             backing_directory,
             backing_path: encrypted_dir.to_path_buf(),
             identity,
@@ -1652,10 +1652,6 @@ mod main_tests {
             drive_identity_lock_file_name(&encrypted, Some(identity)),
             drive_identity_lock_file_name(&alias, Some(alias_identity))
         );
-        assert_ne!(
-            legacy_drive_lock_file_name(&encrypted),
-            legacy_drive_lock_file_name(&alias)
-        );
         assert!(
             path_is_within_directory_identity(&alias.join("not-created-yet"), identity).unwrap()
         );
@@ -1704,10 +1700,8 @@ mod main_tests {
                 .unwrap(),
         )
         .unwrap();
-        let (identity_lock_path, legacy_lock_path) =
-            drive_lock_paths(&encrypted, identity).unwrap();
+        let identity_lock_path = drive_lock_path(&encrypted, identity).unwrap();
         assert!(!identity_lock_path.starts_with(&encrypted));
-        assert!(!legacy_lock_path.starts_with(&encrypted));
 
         let first = DriveOperationLock::acquire(&encrypted).unwrap();
         let contention = DriveOperationLock::acquire(&alias).unwrap_err();
@@ -1719,15 +1713,16 @@ mod main_tests {
         drop(reacquired);
 
         std::fs::remove_file(identity_lock_path).unwrap();
-        std::fs::remove_file(legacy_lock_path).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
-    fn drive_lock_contends_with_legacy_path_lock() {
-        let root = unique_test_directory("legacy-lock");
-        let encrypted = create_and_canonicalize(&root, "test encrypted").unwrap();
+    fn drive_lock_acquire_creates_only_identity_lock_file() {
+        let root = unique_test_directory("identity-lock-only");
+        let encrypted = create_and_canonicalize(&root.join("encrypted"), "test encrypted").unwrap();
+        let isolated_lock_dir =
+            create_and_canonicalize(&root.join("locks"), "test lock dir").unwrap();
         let identity = BackingDirectoryIdentity::from_metadata(
             &open_backing_directory(&encrypted)
                 .unwrap()
@@ -1735,16 +1730,53 @@ mod main_tests {
                 .unwrap(),
         )
         .unwrap();
-        let (identity_lock_path, legacy_lock_path) =
-            drive_lock_paths(&encrypted, identity).unwrap();
-        let legacy_owner = acquire_lock_file(&legacy_lock_path, &encrypted).unwrap();
+        let expected_name = format!("fs-{:016x}-{:016x}.lock", identity.device, identity.inode);
 
-        let contention = DriveOperationLock::acquire(&encrypted).unwrap_err();
-        assert!(contention.contains("already using"), "{contention}");
+        let isolated_lock = DriveOperationLock::acquire_in_lock_dir(&encrypted, |_, _| {
+            Ok(isolated_lock_dir.clone())
+        })
+        .unwrap();
+        let entries: Vec<String> = std::fs::read_dir(&isolated_lock_dir)
+            .unwrap()
+            .map(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .into_string()
+                    .expect("lock file name is UTF-8")
+            })
+            .collect();
+        assert_eq!(entries, vec![expected_name.clone()]);
+        drop(isolated_lock);
 
-        drop(legacy_owner);
+        let identity_lock_path = drive_lock_path(&encrypted, identity).unwrap();
+        assert_eq!(
+            identity_lock_path.file_name().and_then(|n| n.to_str()),
+            Some(expected_name.as_str())
+        );
+        let lock_dir = identity_lock_path.parent().unwrap();
+        let retired_legacy_lock_path =
+            lock_dir.join(format!("{:016x}.lock", stable_path_hash(&encrypted)));
+        let portable_fallback_lock_path =
+            lock_dir.join(drive_identity_lock_file_name(&encrypted, None));
+        assert!(!retired_legacy_lock_path.exists());
+        assert!(!portable_fallback_lock_path.exists());
+
+        let lock = DriveOperationLock::acquire(&encrypted).unwrap();
+        assert!(identity_lock_path.is_file());
+        assert!(!retired_legacy_lock_path.exists());
+        assert!(!portable_fallback_lock_path.exists());
+        drop(lock);
+
+        // A held pre-0.11 path-hash lock file no longer blocks acquisition.
+        let retired_legacy_owner =
+            acquire_lock_file(&retired_legacy_lock_path, &encrypted).unwrap();
+        let acquired = DriveOperationLock::acquire(&encrypted).unwrap();
+        drop(acquired);
+        drop(retired_legacy_owner);
+
         std::fs::remove_file(identity_lock_path).unwrap();
-        std::fs::remove_file(legacy_lock_path).unwrap();
+        std::fs::remove_file(retired_legacy_lock_path).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1761,8 +1793,7 @@ mod main_tests {
                 .unwrap(),
         )
         .unwrap();
-        let (identity_lock_path, legacy_lock_path) =
-            drive_lock_paths(&encrypted, identity).unwrap();
+        let identity_lock_path = drive_lock_path(&encrypted, identity).unwrap();
         let operation_lock = DriveOperationLock::acquire(&encrypted).unwrap();
 
         std::fs::rename(&encrypted, &displaced).unwrap();
@@ -1772,7 +1803,6 @@ mod main_tests {
 
         drop(operation_lock);
         std::fs::remove_file(identity_lock_path).unwrap();
-        std::fs::remove_file(legacy_lock_path).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1818,7 +1848,7 @@ mod main_tests {
                 .unwrap(),
         )
         .unwrap();
-        let (identity_lock_path, legacy_lock_path) = drive_lock_paths(&original, identity).unwrap();
+        let identity_lock_path = drive_lock_path(&original, identity).unwrap();
 
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .arg("--exact")
@@ -1844,7 +1874,6 @@ mod main_tests {
         );
 
         std::fs::remove_file(identity_lock_path).unwrap();
-        std::fs::remove_file(legacy_lock_path).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
     }
 
