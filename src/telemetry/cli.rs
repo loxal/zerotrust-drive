@@ -118,6 +118,7 @@ pub(crate) fn execute(
             }
             let label = since.unwrap_or_else(|| "24h".to_string());
             let window = report::parse_since(&label).map_err(Failure::usage)?;
+            let _ = writer::sweep_expired(&paths.state, system::utc_day(now_ms));
             let summary = report::build(&root, instance.as_deref(), window, &label, now_ms)?;
             Ok(if json {
                 format!("{}\n", summary.to_json())
@@ -126,6 +127,7 @@ pub(crate) fn execute(
             })
         }
         TelemetryCommand::Export { output } => {
+            let _ = writer::sweep_expired(&paths.state, system::utc_day(now_ms));
             let exported = tar::export(&root, &output)?;
             Ok(format!(
                 "exported {} telemetry files ({}) to {}\nnothing was uploaded; review the archive before sharing it\n",

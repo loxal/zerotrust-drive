@@ -426,6 +426,66 @@ fn telemetry_status_and_off_sweep_expired_files_across_instances() {
 }
 
 #[test]
+fn telemetry_report_and_export_sweep_expired_files_first() {
+    let dir = TestDir::new("telemetry-report-export-sweep");
+    let paths = crate::remote::config::Paths {
+        config: dir.path().join("config").join("zerotrust-drive"),
+        state: dir.path().join("state").join("zerotrust-drive"),
+        data: dir.path().join("data").join("zerotrust-drive"),
+    };
+    let root = paths.state.join(DIR_NAME);
+    let today = system::days_from_civil(2026, 12, 5);
+    let now_ms = (today as u64) * DAY_MS + 1_000;
+
+    let instance = root.join("zdrive");
+    std::fs::create_dir_all(&instance).unwrap();
+    let recent = instance.join(system::day_file_name(today - 1));
+    let recent_record = format!(
+        "{{\"v\":1,\"ts\":{},\"kind\":\"event\",\"name\":\"remote.online\"}}\n",
+        ((today - 1) as u64) * DAY_MS + 1_000
+    );
+    std::fs::write(&recent, recent_record.as_bytes()).unwrap();
+
+    // Expired file present before `report --json` is swept and JSON stays valid.
+    let expired_for_report = instance.join(system::day_file_name(today - 40));
+    std::fs::write(&expired_for_report, b"{}\n").unwrap();
+    let report_json = cli::execute(
+        TelemetryCommand::Report {
+            since: Some("7d".to_string()),
+            json: true,
+            instance: None,
+        },
+        &paths,
+        None,
+        now_ms,
+    )
+    .unwrap();
+    assert!(!expired_for_report.exists());
+    let parsed: serde_json::Value = serde_json::from_str(&report_json).unwrap();
+    assert!(parsed.is_object(), "{report_json}");
+
+    // Expired file present before `export` is swept and never archived.
+    let expired_for_export = instance.join(system::day_file_name(today - 45));
+    std::fs::write(&expired_for_export, b"{}\n").unwrap();
+    let archive = dir.path().join("telemetry.tar");
+    let export_out = cli::execute(
+        TelemetryCommand::Export {
+            output: archive.clone(),
+        },
+        &paths,
+        None,
+        now_ms,
+    )
+    .unwrap();
+    assert!(!expired_for_export.exists());
+    assert!(recent.exists());
+    assert!(
+        export_out.contains("exported 1 telemetry files"),
+        "{export_out}"
+    );
+}
+
+#[test]
 fn the_size_cap_deletes_the_oldest_files_first_and_then_drops() {
     const CAP: u64 = 8 << 10;
     let telemetry = TestTelemetry::start_with(Level::Standard, options(CAP));
