@@ -44,7 +44,9 @@ use super::format::{
     root_record_name,
 };
 use super::gdrive::{DriveFile, GoogleDrive, UploadCheckpoint};
-use super::state::{KnownLayout, PendingLayout, PendingRoot, RemoteState, SyncedHead};
+use super::state::{
+    CompensatedDamaged, KnownLayout, PackCache, PendingLayout, PendingRoot, RemoteState, SyncedHead,
+};
 use super::{RemoteError, ensure_private_dir, hex, md5_bytes, md5_file, unhex, write_private_file};
 use crate::telemetry::{self, Field, Level};
 
@@ -306,6 +308,7 @@ fn remember_layout(state: &mut RemoteState, layout: Option<&Layout>) -> Result<(
     let known = layout.map(Layout::known);
     if state.record.layout != known {
         state.record.layout = known;
+        state.clear_pack_cache()?;
         state.save()?;
     }
     Ok(())
@@ -1089,6 +1092,31 @@ pub(crate) fn push(
     result
 }
 
+/// Whether every currently damaged remote pack was already compensated by a
+/// confirmed `ChainBase::Origin` push at or before `before_number`.
+fn damaged_already_compensated(
+    compensated: Option<&CompensatedDamaged>,
+    damaged: &[String],
+    before_number: u64,
+    before_generation: &ObjectRef,
+) -> bool {
+    if damaged.is_empty() {
+        return true;
+    }
+    let Some(compensated) = compensated else {
+        return false;
+    };
+    if before_number < compensated.generation_number {
+        return false;
+    }
+    if before_number == compensated.generation_number
+        && compensated.generation != object_hex(before_generation)
+    {
+        return false;
+    }
+    damaged.iter().all(|name| compensated.packs.contains(name))
+}
+
 fn push_unrecorded(
     remote: &Remote<'_>,
     local: &LocalStore<'_>,
@@ -1154,20 +1182,38 @@ fn push_unrecorded(
     };
 
     let index = remote_index(remote, packs_listing(remote, &layout, packs)?, state, false)?;
+    let mut pack_cache = state.load_pack_cache()?;
     let queued = queued_packs(remote, state)?;
     let pending: HashSet<ObjectRef> = queued
         .iter()
         .flat_map(|pack| pack.entries.iter().map(|entry| entry.reference))
         .collect();
-    let mut needed = Vec::new();
-    let mut seen = HashSet::new();
-    let mut visit = |reference: ObjectRef, _bound: u64| -> std::io::Result<()> {
-        if !index.contains(&reference) && !pending.contains(&reference) && seen.insert(reference) {
-            needed.push(reference);
+    struct Needed<'a> {
+        index: &'a RemoteIndex,
+        pending: &'a HashSet<ObjectRef>,
+        seen: HashSet<ObjectRef>,
+        list: Vec<ObjectRef>,
+    }
+    impl Needed<'_> {
+        fn visit(&mut self) -> impl FnMut(ObjectRef, u64) -> std::io::Result<()> + '_ {
+            |reference, _| {
+                if !self.index.contains(&reference)
+                    && !self.pending.contains(&reference)
+                    && self.seen.insert(reference)
+                {
+                    self.list.push(reference);
+                }
+                Ok(())
+            }
         }
-        Ok(())
+    }
+    let mut needed = Needed {
+        index: &index,
+        pending: &pending,
+        seen: HashSet::new(),
+        list: Vec::new(),
     };
-    let generations = match walker.chain(head.state.generation, base, &mut visit) {
+    let generations = match walker.chain(head.state.generation, base, &mut needed.visit()) {
         Ok(ChainOutcome::Extends(generations)) => generations,
         Ok(ChainOutcome::Diverged) => {
             return Err(diverged(
@@ -1183,30 +1229,57 @@ fn push_unrecorded(
         }
         Err(error) => return Err(error.into()),
     };
+    let before_number = before.as_ref().map_or(0, |found| found.number);
+    let mut took_origin_repair = false;
+    let mut reuploaded = 0usize;
     let walk: Vec<GenerationInfo> = match base {
-        ChainBase::Ancestor { reference, .. } if index.damaged.is_empty() => {
+        ChainBase::Ancestor { number, reference }
+            if damaged_already_compensated(
+                pack_cache.compensated_damaged.as_ref(),
+                &index.damaged,
+                number,
+                &reference,
+            ) =>
+        {
             if replica::object_exists(local.base, local.pin, &reference)? {
                 walker.mark_complete(reference)?;
             }
             generations.clone()
         }
         ChainBase::Ancestor { .. } => {
-            remote.note("re-uploading the objects of damaged remote packs");
-            match walker.chain(head.state.generation, ChainBase::Origin, &mut visit)? {
+            took_origin_repair = true;
+            let needed_before_origin_chain = needed.list.len();
+            let all = match walker.chain(
+                head.state.generation,
+                ChainBase::Origin,
+                &mut needed.visit(),
+            )? {
                 ChainOutcome::Extends(all) => all,
                 ChainOutcome::Diverged => {
                     return Err(RemoteError::Local(
                         "the local lineage does not reach its origin".to_string(),
                     ));
                 }
-            }
+            };
+            reuploaded += needed.list.len() - needed_before_origin_chain;
+            all
         }
         ChainBase::Origin => generations.clone(),
     };
+    #[cfg(test)]
+    record_push_walk(took_origin_repair, &walk);
     for info in &walk {
-        walker.generation(info, &mut visit)?;
+        let needed_before = needed.list.len();
+        walker.generation(info, &mut needed.visit())?;
+        if took_origin_repair && info.number <= before_number {
+            reuploaded += needed.list.len() - needed_before;
+        }
+    }
+    if reuploaded > 0 {
+        remote.note("re-uploading the objects of damaged remote packs");
     }
     drop(walker);
+    let needed = needed.list;
 
     let plans = plan_packs(local, &needed)?;
     let record_name = root_record_name(head.state.number, &md5_bytes(&head.root_bytes));
@@ -1254,7 +1327,6 @@ fn push_unrecorded(
     }
     let (packs, bytes) = upload_packs(remote, &layout, state, &index, local, resumed, &plans, ids)?;
 
-    let before_number = before.as_ref().map_or(0, |found| found.number);
     let mut chain: HashMap<u64, ObjectRef> = generations
         .iter()
         .filter(|info| info.number > before_number && info.number <= head.state.number)
@@ -1306,6 +1378,26 @@ fn push_unrecorded(
         &head.state.generation,
         &record,
     )?;
+    let walked_from_origin = matches!(base, ChainBase::Origin) || took_origin_repair;
+    let updated_compensated = if walked_from_origin {
+        if index.damaged.is_empty() {
+            None
+        } else {
+            Some(CompensatedDamaged {
+                generation_number: head.state.number,
+                generation: object_hex(&head.state.generation),
+                packs: index.damaged.iter().cloned().collect(),
+            })
+        }
+    } else if index.damaged.is_empty() {
+        None
+    } else {
+        pack_cache.compensated_damaged.clone()
+    };
+    if pack_cache.compensated_damaged != updated_compensated {
+        pack_cache.compensated_damaged = updated_compensated;
+        state.save_pack_cache(&pack_cache)?;
+    }
     Ok(PushReport {
         number: head.state.number,
         previous: before.map(|found| found.number),
@@ -1881,6 +1973,7 @@ fn pull_unrecorded(
         state,
         false,
     )?;
+    let pack_cache = state.load_pack_cache()?;
     let mut fetcher = Fetcher::new(
         remote,
         &index,
@@ -1889,7 +1982,7 @@ fn pull_unrecorded(
         local.base,
         local.pin,
     );
-    let wanted = fetcher.plan_wanted(true)?;
+    let wanted = fetcher.plan_wanted(true, &pack_cache)?;
     fetcher.prefetch(&wanted)?;
     let mut ensure =
         |reference: ObjectRef, _bound: u64| fetcher.ensure(reference).map_err(std::io::Error::from);
@@ -1959,6 +2052,10 @@ fn pull_unrecorded(
         &current.generation,
         &found.record,
     )?;
+    let next_cache = fetcher.updated_pack_cache(&pack_cache);
+    if next_cache != pack_cache {
+        state.save_pack_cache(&next_cache)?;
+    }
     report.outcome = PullOutcome::Advanced;
     report.number = current.number;
     report.generations = generations.len();
@@ -2000,12 +2097,80 @@ struct IncomingProbe {
 }
 
 #[cfg(test)]
+#[derive(Clone, Debug, Default)]
+struct PushWalkProbe {
+    took_origin_repair: bool,
+    walked_generations: Vec<u64>,
+}
+
+#[cfg(test)]
 std::thread_local! {
     static TEST_PACK_HANDLE_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static TEST_PEAK_PACK_HANDLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TEST_PACK_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TEST_FREE_BYTES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static TEST_INCOMING_PROBE: std::cell::RefCell<Option<IncomingProbe>> = const { std::cell::RefCell::new(None) };
+    static TEST_PUSH_WALK_PROBE: std::cell::RefCell<Option<PushWalkProbe>> = const { std::cell::RefCell::new(None) };
+    static TEST_PLAN_OBJECT_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+struct PushWalkProbeGuard {
+    previous: Option<PushWalkProbe>,
+}
+
+#[cfg(test)]
+impl PushWalkProbeGuard {
+    fn new() -> Self {
+        let previous =
+            TEST_PUSH_WALK_PROBE.with(|cell| cell.replace(Some(PushWalkProbe::default())));
+        Self { previous }
+    }
+
+    fn snapshot(&self) -> PushWalkProbe {
+        TEST_PUSH_WALK_PROBE.with(|cell| cell.borrow().clone().unwrap_or_default())
+    }
+}
+
+#[cfg(test)]
+impl Drop for PushWalkProbeGuard {
+    fn drop(&mut self) {
+        TEST_PUSH_WALK_PROBE.with(|cell| cell.replace(self.previous.take()));
+    }
+}
+
+#[cfg(test)]
+fn record_push_walk(took_origin_repair: bool, walk: &[GenerationInfo]) {
+    TEST_PUSH_WALK_PROBE.with(|cell| {
+        if let Some(probe) = cell.borrow_mut().as_mut() {
+            probe.took_origin_repair = took_origin_repair;
+            probe.walked_generations = walk.iter().map(|info| info.number).collect();
+        }
+    });
+}
+
+#[cfg(test)]
+struct PlanObjectChecksGuard {
+    previous: usize,
+}
+
+#[cfg(test)]
+impl PlanObjectChecksGuard {
+    fn new() -> Self {
+        let previous = TEST_PLAN_OBJECT_CHECKS.with(|cell| cell.replace(0));
+        Self { previous }
+    }
+
+    fn count(&self) -> usize {
+        TEST_PLAN_OBJECT_CHECKS.with(std::cell::Cell::get)
+    }
+}
+
+#[cfg(test)]
+impl Drop for PlanObjectChecksGuard {
+    fn drop(&mut self) {
+        TEST_PLAN_OBJECT_CHECKS.with(|cell| cell.set(self.previous));
+    }
 }
 
 #[cfg(test)]
@@ -2154,6 +2319,19 @@ struct Fetcher<'a> {
     /// Remaining missing objects per pack; when a pack reaches zero, its handle
     /// is closed and its `incoming/` file is deleted.
     remaining: Vec<usize>,
+    /// Missing objects per pack immediately after `plan_wanted`.
+    initial_remaining: Vec<usize>,
+    /// Packs skipped during `plan_wanted` because the side cache marked them
+    /// already present or orphan.
+    skipped: Vec<bool>,
+    /// Packs that were prefetched and verified intact.
+    prefetched: Vec<bool>,
+    /// Packs whose download failed integrity verification.
+    damaged_on_download: Vec<bool>,
+    /// Packs downloaded lazily in `ensure()` rather than prefetched.
+    lazily_downloaded: HashSet<usize>,
+    /// Number of objects installed from each pack during this pull/bootstrap.
+    installed_from_pack: Vec<usize>,
     #[cfg(test)]
     peak_handles: usize,
     #[cfg(test)]
@@ -2205,6 +2383,12 @@ impl<'a> Fetcher<'a> {
             max_handles,
             missing: HashSet::new(),
             remaining: vec![0; index.packs.len()],
+            initial_remaining: vec![0; index.packs.len()],
+            skipped: vec![false; index.packs.len()],
+            prefetched: vec![false; index.packs.len()],
+            damaged_on_download: vec![false; index.packs.len()],
+            lazily_downloaded: HashSet::new(),
+            installed_from_pack: vec![0; index.packs.len()],
             #[cfg(test)]
             peak_handles: 0,
             #[cfg(test)]
@@ -2215,19 +2399,53 @@ impl<'a> Fetcher<'a> {
         }
     }
 
-    /// Counts each pack's not-yet-present entries and returns the indices of
-    /// packs that hold at least one missing object.
-    fn plan_wanted(&mut self, check_existing: bool) -> Result<Vec<usize>, RemoteError> {
+    /// Counts each non-skipped pack's not-yet-present entries and returns the
+    /// indices of packs that hold at least one missing object.
+    fn plan_wanted(
+        &mut self,
+        check_existing: bool,
+        skip_packs: &PackCache,
+    ) -> Result<Vec<usize>, RemoteError> {
         self.missing.clear();
         self.remaining.fill(0);
-        for (&reference, locations) in &self.index.locations {
-            if !check_existing || !replica::object_exists(self.base, self.pin, &reference)? {
-                self.missing.insert(reference);
-                for &(pack, _) in locations {
+        self.initial_remaining.fill(0);
+        self.skipped.fill(false);
+        let mut checked_present = HashSet::new();
+        for (pack, remote_pack) in self.index.packs.iter().enumerate() {
+            let name = &remote_pack.file.name;
+            if check_existing
+                && (skip_packs.present_packs.contains(name)
+                    || skip_packs.orphan_packs.contains(name))
+            {
+                self.skipped[pack] = true;
+                continue;
+            }
+            for entry in &remote_pack.entries {
+                let reference = entry.reference;
+                let is_missing = if self.missing.contains(&reference) {
+                    true
+                } else if !check_existing {
+                    self.missing.insert(reference);
+                    true
+                } else if checked_present.contains(&reference) {
+                    false
+                } else {
+                    #[cfg(test)]
+                    TEST_PLAN_OBJECT_CHECKS.with(|count| count.set(count.get() + 1));
+                    if replica::object_exists(self.base, self.pin, &reference)? {
+                        checked_present.insert(reference);
+                        false
+                    } else {
+                        self.missing.insert(reference);
+                        true
+                    }
+                };
+                if is_missing {
                     self.remaining[pack] += 1;
                 }
             }
         }
+        self.initial_remaining.copy_from_slice(&self.remaining);
         Ok((0..self.index.packs.len())
             .filter(|&pack| self.remaining[pack] > 0)
             .collect())
@@ -2321,11 +2539,11 @@ impl<'a> Fetcher<'a> {
         {
             for &(pack, _) in locations {
                 self.remaining[pack] = self.remaining[pack].saturating_sub(1);
-                if self.remaining[pack] == 0 {
+                if self.remaining[pack] == 0 && !self.lazily_downloaded.contains(&pack) {
                     self.evict_pack(pack)?;
                 }
             }
-        } else if self.remaining[used_pack] == 0 {
+        } else if self.remaining[used_pack] == 0 && !self.lazily_downloaded.contains(&used_pack) {
             self.evict_pack(used_pack)?;
         }
         Ok(())
@@ -2348,15 +2566,24 @@ impl<'a> Fetcher<'a> {
         });
     }
 
-    fn opened(&mut self, pack: usize, result: Result<(), RemoteError>) -> Result<(), RemoteError> {
+    fn opened(
+        &mut self,
+        pack: usize,
+        result: Result<(), RemoteError>,
+        from_prefetch: bool,
+    ) -> Result<(), RemoteError> {
         let status = match result {
             Ok(()) => {
                 self.downloaded += 1;
                 self.downloaded_bytes += self.index.packs[pack].file.size().unwrap_or(0);
+                if from_prefetch {
+                    self.prefetched[pack] = true;
+                }
                 PackStatus::Ready
             }
             Err(RemoteError::Integrity(message)) => {
                 self.remote.note(&format!("warning: {message}"));
+                self.damaged_on_download[pack] = true;
                 PackStatus::Damaged
             }
             Err(error) => return Err(error),
@@ -2402,7 +2629,7 @@ impl<'a> Fetcher<'a> {
         first_fatal(&results)?;
         for (&pack, result) in packs.iter().zip(results) {
             if let Some(result) = result {
-                self.opened(pack, result)?;
+                self.opened(pack, result, true)?;
             }
         }
         Ok(())
@@ -2414,48 +2641,111 @@ impl<'a> Fetcher<'a> {
         {
             return Ok(());
         }
-        let index = self.index;
-        let locations = index.locations.get(&reference).ok_or_else(|| {
+        let locations = self.index.locations.get(&reference).ok_or_else(|| {
             RemoteError::NotFound(format!(
                 "the remote closure is incomplete: object {} is in no intact pack",
                 hex(reference.id())
             ))
         })?;
+        // Prefer packs already downloaded in incoming/ so a duplicated object
+        // never triggers a lazy download of a skipped pack unnecessarily.
+        let mut already_ready_packs = Vec::new();
         for &(pack, slot) in locations {
+            if self.packs.get(&pack) != Some(&PackStatus::Ready) {
+                continue;
+            }
+            if !already_ready_packs.contains(&pack) {
+                already_ready_packs.push(pack);
+            }
+            if self.try_install_from_pack(reference, pack, slot)? {
+                return Ok(());
+            }
+        }
+        for &(pack, slot) in locations {
+            if already_ready_packs.contains(&pack) {
+                continue;
+            }
             if !self.packs.contains_key(&pack) {
                 self.check_free_space(&[pack])?;
                 let result = self.download(pack);
-                self.opened(pack, result)?;
+                self.opened(pack, result, false)?;
+                self.lazily_downloaded.insert(pack);
             }
             if self.packs.get(&pack) != Some(&PackStatus::Ready) {
                 continue;
             }
-            let entry = &index.packs[pack].entries[slot];
-            let mut bytes = vec![0u8; entry.len as usize];
-            self.handle(pack)?.read_exact_at(&mut bytes, entry.offset)?;
-            if replica::ciphertext_digest(&bytes) != *reference.digest() {
-                self.remote.note(&format!(
-                    "warning: pack {} holds a damaged copy of object {}",
-                    index.packs[pack].file.name,
-                    hex(reference.id())
-                ));
-                continue;
+            if self.try_install_from_pack(reference, pack, slot)? {
+                return Ok(());
             }
-            if replica::install_ciphertext(self.base, self.pin, &reference, &bytes)? {
-                self.installed += 1;
-                #[cfg(test)]
-                {
-                    self.installed_bytes += bytes.len() as u64;
-                    self.record_peak_combined();
-                }
-            }
-            self.note_installed(&reference, pack)?;
-            return Ok(());
         }
         Err(RemoteError::Integrity(format!(
             "no intact remote copy of object {} exists",
             hex(reference.id())
         )))
+    }
+
+    fn try_install_from_pack(
+        &mut self,
+        reference: ObjectRef,
+        pack: usize,
+        slot: usize,
+    ) -> Result<bool, RemoteError> {
+        let entry = &self.index.packs[pack].entries[slot];
+        let mut bytes = vec![0u8; entry.len as usize];
+        self.handle(pack)?.read_exact_at(&mut bytes, entry.offset)?;
+        if replica::ciphertext_digest(&bytes) != *reference.digest() {
+            self.remote.note(&format!(
+                "warning: pack {} holds a damaged copy of object {}",
+                self.index.packs[pack].file.name,
+                hex(reference.id())
+            ));
+            return Ok(false);
+        }
+        if replica::install_ciphertext(self.base, self.pin, &reference, &bytes)? {
+            self.installed += 1;
+            self.installed_from_pack[pack] += 1;
+            #[cfg(test)]
+            {
+                self.installed_bytes += bytes.len() as u64;
+                self.record_peak_combined();
+            }
+        }
+        self.note_installed(&reference, pack)?;
+        Ok(true)
+    }
+
+    /// Computes the updated `PackCache` after a successful pull or bootstrap,
+    /// pruning any pack name that is no longer listed intact in `self.index`.
+    fn updated_pack_cache(&self, previous: &PackCache) -> PackCache {
+        let mut next = PackCache::default();
+        next.compensated_damaged = previous.compensated_damaged.clone();
+        for (pack, remote_pack) in self.index.packs.iter().enumerate() {
+            let name = &remote_pack.file.name;
+            if self.damaged_on_download[pack] || self.lazily_downloaded.contains(&pack) {
+                continue;
+            }
+            if self.skipped[pack] {
+                if previous.present_packs.contains(name) {
+                    next.orphan_packs.remove(name);
+                    next.present_packs.insert(name.clone());
+                } else if previous.orphan_packs.contains(name) && !next.present_packs.contains(name)
+                {
+                    next.orphan_packs.insert(name.clone());
+                }
+                continue;
+            }
+            if self.remaining[pack] == 0 {
+                next.orphan_packs.remove(name);
+                next.present_packs.insert(name.clone());
+            } else if self.prefetched[pack]
+                && self.installed_from_pack[pack] == 0
+                && self.remaining[pack] == self.initial_remaining[pack]
+                && !next.present_packs.contains(name)
+            {
+                next.orphan_packs.insert(name.clone());
+            }
+        }
+        next
     }
 
     /// Removes a local copy of `reference` whose bytes miss its authenticated
@@ -2570,6 +2860,7 @@ fn bootstrap_unrecorded(
         let head = replica::finish_bootstrap(base, key, &root, &pin)?;
         finish_pending(base, &pending)?;
         state.clear_incoming()?;
+        state.clear_pack_cache()?;
         return Ok(PullReport {
             outcome: PullOutcome::Bootstrapped,
             number: head.number,
@@ -2594,6 +2885,7 @@ fn bootstrap_unrecorded(
                 "{display} is not empty; a first pull needs an empty directory"
             )));
         }
+        state.clear_pack_cache()?;
         let mut marker = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -2621,7 +2913,8 @@ fn bootstrap_unrecorded(
         base,
         &pin,
     );
-    let wanted = fetcher.plan_wanted(resuming)?;
+    let empty_cache = PackCache::default();
+    let wanted = fetcher.plan_wanted(resuming, &empty_cache)?;
     fetcher.prefetch(&wanted)?;
     let mut walker = ClosureWalker::new(base, key, &pin);
     let mut ensure =
@@ -2662,6 +2955,8 @@ fn bootstrap_unrecorded(
     record_incoming_before_clear(&state.incoming_dir());
     state.clear_incoming()?;
     record_synced(state, display, head.number, &head.generation, &found.record)?;
+    let next_cache = fetcher.updated_pack_cache(&empty_cache);
+    state.save_pack_cache(&next_cache)?;
     Ok(report)
 }
 

@@ -606,16 +606,129 @@ fn a_damaged_pack_is_reported_and_its_objects_are_uploaded_again() {
         "{report:?}"
     );
 
+    let push_with_notes = |store: &Store| -> (PushReport, PushWalkProbe, Vec<String>) {
+        let notes: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let log = |message: &str| lock(&notes).push(message.to_string());
+        let remote = Remote {
+            drive: &env.drive,
+            folder_id: &env.folder,
+            log: &log,
+        };
+        let probe = PushWalkProbeGuard::new();
+        let pushed = push(&remote, &store.local(), &mut store.state(&env.folder)).unwrap();
+        let snap = probe.snapshot();
+        (pushed, snap, notes.into_inner().unwrap())
+    };
+
+    // Push 2: the damaged pack forces an Origin walk and re-uploads its objects.
     origin.write("b.txt", content(14, 10));
-    let repaired = env.push(&origin).unwrap();
+    let (repaired, walk2, notes2) = push_with_notes(&origin);
     assert!(
         repaired.objects > first.objects,
         "{repaired:?} vs {first:?}"
     );
+    assert!(walk2.took_origin_repair, "{walk2:?}");
+    assert_eq!(walk2.walked_generations, vec![1, 2]);
+    assert!(
+        notes2
+            .iter()
+            .any(|note| note.contains("re-uploading the objects of damaged remote packs")),
+        "{notes2:?}"
+    );
+    let cache2 = origin.state(&env.folder).load_pack_cache().unwrap();
+    let comp2 = cache2.compensated_damaged.as_ref().unwrap();
+    assert_eq!(comp2.generation_number, origin.head.number);
+    assert!(comp2.packs.contains(&pack.name));
+
     let replica = env.clone_store("damaged-replica");
     assert_eq!(replica.contents(), origin.contents());
     let report = env.verify(&origin, true);
     assert_eq!(report.problems.len(), 1, "{report:?}");
+
+    // Push 3: the already-compensated damaged pack takes the Ancestor fast path
+    // without walking any generation below the synced head or printing the note.
+    let packs_before_push3: HashSet<String> =
+        env.named(".zpk").into_iter().map(|file| file.id).collect();
+    origin.write("c.txt", content(15, 10));
+    let (push3, walk3, notes3) = push_with_notes(&origin);
+    assert!(!push3.up_to_date);
+    assert!(!walk3.took_origin_repair, "{walk3:?}");
+    assert_eq!(walk3.walked_generations, vec![3]);
+    assert!(
+        notes3
+            .iter()
+            .all(|note| !note.contains("re-uploading the objects of damaged remote packs")),
+        "fast-path push should not print re-upload note: {notes3:?}"
+    );
+    let report = env.verify(&origin, true);
+    assert_eq!(report.problems.len(), 1, "{report:?}");
+
+    // Corrupting a second pack triggers Origin compensation again.
+    let pack3 = env
+        .named(".zpk")
+        .into_iter()
+        .find(|file| !packs_before_push3.contains(&file.id))
+        .expect("push 3 pack");
+    let mut damaged3 = pack3.content.clone();
+    damaged3[64] ^= 0xff;
+    env.fake.overwrite(&pack3.id, &damaged3);
+
+    origin.write("d.txt", content(16, 10));
+    let (push4, walk4, notes4) = push_with_notes(&origin);
+    assert!(push4.objects > push3.objects, "{push4:?} vs {push3:?}");
+    assert!(walk4.took_origin_repair, "{walk4:?}");
+    assert_eq!(walk4.walked_generations, vec![1, 2, 3, 4]);
+    assert!(
+        notes4
+            .iter()
+            .any(|note| note.contains("re-uploading the objects of damaged remote packs")),
+        "{notes4:?}"
+    );
+    let cache4 = origin.state(&env.folder).load_pack_cache().unwrap();
+    let comp4 = cache4.compensated_damaged.as_ref().unwrap();
+    assert_eq!(comp4.generation_number, origin.head.number);
+    assert!(comp4.packs.contains(&pack.name));
+    assert!(comp4.packs.contains(&pack3.name));
+
+    // Push 5: both damaged packs are now compensated -> back to Ancestor fast path.
+    origin.write("e.txt", content(17, 10));
+    let (_, walk5, notes5) = push_with_notes(&origin);
+    assert!(!walk5.took_origin_repair, "{walk5:?}");
+    assert_eq!(walk5.walked_generations, vec![5]);
+    assert!(
+        notes5
+            .iter()
+            .all(|note| !note.contains("re-uploading the objects of damaged remote packs")),
+        "{notes5:?}"
+    );
+    let report = env.verify(&origin, true);
+    assert_eq!(report.problems.len(), 2, "{report:?}");
+
+    // A second replica without a compensated cache walks Origin once to verify
+    // everything is already intact, prints no re-upload note (0 objects re-uploaded),
+    // and then takes the Ancestor fast path on its next push.
+    let mut peer = env.clone_store("damaged-peer");
+    peer.write("f.txt", content(18, 10));
+    let (_, walk6, notes6) = push_with_notes(&peer);
+    assert!(walk6.took_origin_repair, "{walk6:?}");
+    assert_eq!(walk6.walked_generations, vec![1, 2, 3, 4, 5, 6]);
+    assert!(
+        notes6
+            .iter()
+            .all(|note| !note.contains("re-uploading the objects of damaged remote packs")),
+        "Origin verification with 0 re-uploaded objects must not print note: {notes6:?}"
+    );
+
+    peer.write("g.txt", content(19, 10));
+    let (_, walk7, notes7) = push_with_notes(&peer);
+    assert!(!walk7.took_origin_repair, "{walk7:?}");
+    assert_eq!(walk7.walked_generations, vec![7]);
+    assert!(
+        notes7
+            .iter()
+            .all(|note| !note.contains("re-uploading the objects of damaged remote packs")),
+        "{notes7:?}"
+    );
 }
 
 #[test]
@@ -2213,4 +2326,229 @@ fn compacted_lineage_push_pull_bootstrap_verify_and_behind_preflight() {
         "unexpected behind-remote error: {err}"
     );
     crate::v2::ledger::check_behind_remotes(9, 4, &matched).unwrap();
+}
+
+#[test]
+fn orphan_and_present_packs_are_skipped_on_subsequent_advancing_pulls() {
+    let env = Env::resumable();
+    let mut origin = Store::origin("r4-orphan-origin");
+    env.push(&origin).unwrap();
+    let pack1 = only_pack(&env);
+    let mut replica_a = env.clone_store("r4-orphan-a");
+    let mut replica_b = env.clone_store("r4-orphan-b");
+
+    // Bootstrap populates present_packs with pack1.
+    let cache_after_boot = replica_b.state(&env.folder).load_pack_cache().unwrap();
+    assert!(cache_after_boot.present_packs.contains(&pack1.name));
+    assert!(cache_after_boot.orphan_packs.is_empty());
+
+    // Replica A uploads a >256 KiB pack via resumable upload, then fails before
+    // publishing its root record (Op::Multipart), leaving an orphan pack behind.
+    replica_a.write("abandoned.bin", content(90, 300_000));
+    env.fake
+        .fault(Op::Multipart, Fault::Status(400, "badRequest"));
+    assert!(matches!(
+        env.push(&replica_a),
+        Err(RemoteError::Protocol(_))
+    ));
+    let orphan_pack = env
+        .named(".zpk")
+        .into_iter()
+        .find(|file| file.id != pack1.id)
+        .expect("orphan pack uploaded");
+    let orphan_bytes = orphan_pack.content.len() as u64;
+
+    // Origin publishes generation 2 (valid pack2).
+    origin.write("b.txt", content(91, 2_000));
+    env.push(&origin).unwrap();
+    let pack2 = env
+        .named(".zpk")
+        .into_iter()
+        .find(|file| file.id != pack1.id && file.id != orphan_pack.id)
+        .expect("pack2 uploaded");
+    let pack2_bytes = pack2.content.len() as u64;
+
+    // First advancing pull on Replica B fetches both pack2 and the unseen orphan pack,
+    // then classifies pack2 as present and orphan_pack as orphan.
+    let pull1 = env.pull(&mut replica_b).unwrap();
+    assert_eq!(pull1.outcome, PullOutcome::Advanced);
+    assert_eq!(pull1.packs, 2, "{pull1:?}");
+    assert_eq!(pull1.bytes, pack2_bytes + orphan_bytes, "{pull1:?}");
+    assert_eq!(replica_b.contents(), origin.contents());
+    let cache1 = replica_b.state(&env.folder).load_pack_cache().unwrap();
+    assert!(cache1.present_packs.contains(&pack1.name));
+    assert!(cache1.present_packs.contains(&pack2.name));
+    assert!(cache1.orphan_packs.contains(&orphan_pack.name));
+
+    // Origin publishes generation 3 (valid pack3).
+    origin.write("c.txt", content(92, 3_000));
+    let push3 = env.push(&origin).unwrap();
+    let pack3 = env
+        .named(".zpk")
+        .into_iter()
+        .find(|file| file.id != pack1.id && file.id != orphan_pack.id && file.id != pack2.id)
+        .expect("pack3 uploaded");
+    let pack3_bytes = pack3.content.len() as u64;
+
+    // Second advancing pull on Replica B skips both present packs (no object_exists
+    // stats on pack1/pack2) and the orphan pack (not re-downloaded).
+    let plan_checks = PlanObjectChecksGuard::new();
+    let pull2 = env.pull(&mut replica_b).unwrap();
+    let checked_objects = plan_checks.count();
+    drop(plan_checks);
+    assert_eq!(pull2.outcome, PullOutcome::Advanced);
+    assert_eq!(
+        pull2.packs, 1,
+        "orphan pack must not be re-downloaded: {pull2:?}"
+    );
+    assert_eq!(
+        pull2.bytes, pack3_bytes,
+        "pulled bytes must exclude the orphan pack: {pull2:?}"
+    );
+    assert_eq!(
+        checked_objects, push3.objects,
+        "plan_wanted should stat only the new pack's objects, not present/orphan packs"
+    );
+    assert_eq!(replica_b.contents(), origin.contents());
+
+    // Removing the orphan pack from the remote prunes it from the side cache on
+    // the next advancing pull.
+    env.fake.remove(&orphan_pack.id);
+    origin.write("d.txt", content(93, 1_000));
+    env.push(&origin).unwrap();
+    let pull3 = env.pull(&mut replica_b).unwrap();
+    assert_eq!(pull3.outcome, PullOutcome::Advanced);
+    assert_eq!(pull3.packs, 1);
+    assert_eq!(replica_b.contents(), origin.contents());
+    let cache3 = replica_b.state(&env.folder).load_pack_cache().unwrap();
+    assert!(
+        !cache3.orphan_packs.contains(&orphan_pack.name),
+        "disappeared orphan pack should be pruned: {cache3:?}"
+    );
+}
+
+#[test]
+fn skipped_orphan_pack_is_lazily_downloaded_if_a_later_root_references_it() {
+    let env = Env::resumable();
+    let mut origin = Store::origin("r4-lazy-origin");
+    env.push(&origin).unwrap();
+    let mut replica = env.clone_store("r4-lazy-replica");
+
+    // Advance origin to gen 2 and publish it.
+    origin.write("b.txt", content(94, 2_000));
+    env.push(&origin).unwrap();
+    let known_ids: HashSet<String> = env.named(".zpk").into_iter().map(|f| f.id).collect();
+
+    // Origin writes gen 3 (>256 KiB pack), uploads its pack, and fails on root publish.
+    origin.write("late.bin", content(95, 300_000));
+    env.fake
+        .fault(Op::Multipart, Fault::Status(400, "badRequest"));
+    assert!(matches!(env.push(&origin), Err(RemoteError::Protocol(_))));
+    let late_pack = env
+        .named(".zpk")
+        .into_iter()
+        .find(|file| !known_ids.contains(&file.id))
+        .expect("late pack uploaded");
+    let late_bytes = late_pack.content.len() as u64;
+
+    // Replica pulls gen 2 while late_pack has no root yet -> late_pack is cached as orphan.
+    let pull_gen2 = env.pull(&mut replica).unwrap();
+    assert_eq!(pull_gen2.outcome, PullOutcome::Advanced);
+    assert_eq!(pull_gen2.number, 2);
+    let cache = replica.state(&env.folder).load_pack_cache().unwrap();
+    assert!(
+        cache.orphan_packs.contains(&late_pack.name),
+        "expected {} in orphan_packs: {cache:?}",
+        late_pack.name
+    );
+
+    // Origin retries push and publishes root 3 referencing late_pack.
+    let retry = env.push(&origin).unwrap();
+    assert_eq!(retry.number, 3);
+    assert_eq!(retry.packs, 0, "late_pack is already remote");
+
+    // Replica pulls gen 3: late_pack was skipped in prefetch, so ensure() lazily
+    // downloads it once, installs its objects, and drops it from orphan_packs.
+    let pull_gen3 = env.pull(&mut replica).unwrap();
+    assert_eq!(pull_gen3.outcome, PullOutcome::Advanced);
+    assert_eq!(pull_gen3.number, 3);
+    assert_eq!(
+        pull_gen3.packs, 1,
+        "lazy fallback must download late_pack exactly once: {pull_gen3:?}"
+    );
+    assert_eq!(pull_gen3.bytes, late_bytes, "{pull_gen3:?}");
+    assert_eq!(replica.contents(), origin.contents());
+    let cache_after_lazy = replica.state(&env.folder).load_pack_cache().unwrap();
+    assert!(
+        !cache_after_lazy.orphan_packs.contains(&late_pack.name),
+        "used pack must leave orphan_packs: {cache_after_lazy:?}"
+    );
+
+    // On the next advancing pull, late_pack is verified fully present and promoted
+    // into present_packs without being downloaded again.
+    origin.write("c.txt", content(96, 1_500));
+    env.push(&origin).unwrap();
+    let pull_gen4 = env.pull(&mut replica).unwrap();
+    assert_eq!(pull_gen4.outcome, PullOutcome::Advanced);
+    assert_eq!(pull_gen4.packs, 1, "{pull_gen4:?}");
+    assert_eq!(replica.contents(), origin.contents());
+    let cache_after_gen4 = replica.state(&env.folder).load_pack_cache().unwrap();
+    assert!(cache_after_gen4.present_packs.contains(&late_pack.name));
+    assert!(!cache_after_gen4.orphan_packs.contains(&late_pack.name));
+}
+
+#[test]
+fn pack_cache_invalidates_on_bootstrap_and_layout_change() {
+    let env = Env::new();
+    let mut origin = Store::origin("r4-invalidate-origin");
+    env.push(&origin).unwrap();
+    let pack1 = only_pack(&env);
+
+    // Seed a stale side cache in a state dir before bootstrapping a fresh store.
+    let dir = TestDir::new("r4-invalidate-boot");
+    let state_path = dir.path().join("state");
+    let stale_pack = pack_name(&[0xee; 16], 123);
+    {
+        let state = RemoteState::open(&state_path, &env.folder).unwrap();
+        let mut stale = PackCache::default();
+        stale.present_packs.insert(stale_pack.clone());
+        stale.orphan_packs.insert(pack_name(&[0xdd; 16], 456));
+        stale.compensated_damaged = Some(CompensatedDamaged {
+            generation_number: 99,
+            generation: "ab".repeat(48),
+            packs: std::collections::BTreeSet::from([pack_name(&[0xcc; 16], 789)]),
+        });
+        state.save_pack_cache(&stale).unwrap();
+    }
+    let replica = env
+        .bootstrap_into(dir, PASSPHRASE)
+        .map_err(|(_, error)| error)
+        .unwrap();
+    assert_eq!(replica.contents(), origin.contents());
+    let after_boot = replica.state(&env.folder).load_pack_cache().unwrap();
+    assert!(after_boot.present_packs.contains(&pack1.name));
+    assert!(!after_boot.present_packs.contains(&stale_pack));
+    assert!(after_boot.orphan_packs.is_empty());
+    assert!(after_boot.compensated_damaged.is_none());
+
+    // Changing the winning remote marker replaces the cached layout and clears
+    // any stale pack cache entries.
+    {
+        let state = origin.state(&env.folder);
+        let mut stale = PackCache::default();
+        stale.orphan_packs.insert(stale_pack.clone());
+        state.save_pack_cache(&stale).unwrap();
+    }
+    let ours = env.named("zdrive-remote.json").remove(0);
+    let theirs = env
+        .fake
+        .insert(&env.folder, "zdrive-remote.json", None, &ours.content);
+    assert!(theirs < ours.id);
+    origin.write("b.txt", content(97, 20));
+    env.push(&origin).unwrap();
+    let after_layout = origin.state(&env.folder).load_pack_cache().unwrap();
+    assert!(
+        !after_layout.orphan_packs.contains(&stale_pack),
+        "layout change must clear stale pack cache: {after_layout:?}"
+    );
 }
