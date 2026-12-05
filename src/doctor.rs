@@ -5,7 +5,7 @@
 //! secret: OAuth clients and refresh tokens are reported only as present or
 //! missing, and no account address, file name or passphrase is shown.
 
-use std::ffi::OsString;
+use std::ffi::OsStr;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -234,7 +234,9 @@ pub(crate) fn fuse_readiness() -> (bool, String) {
 fn host_fuse(_runner: &dyn Runner) -> Fuse {
     linux_fuse(
         Path::new("/dev/fuse"),
-        std::env::var_os("PATH"),
+        std::env::var_os("FUSERMOUNT_PATH").as_deref(),
+        std::env::var_os("PATH").as_deref(),
+        &[Path::new("/sbin"), Path::new("/bin")],
         service::current_uid() == 0,
     )
 }
@@ -268,28 +270,88 @@ fn host_fuse(_runner: &dyn Runner) -> Fuse {
     }
 }
 
-/// Linux mounts as an ordinary user through the setuid `fusermount3`.
+/// Locate the Linux FUSE mount helper following fuser's search order:
+/// `FUSERMOUNT_PATH` if set, otherwise `fusermount3` then `fusermount` on
+/// `PATH`, then each fallback directory (`/sbin`, `/bin`).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn linux_fuse(device: &Path, path_var: Option<OsString>, root: bool) -> Fuse {
-    let helper = path_var.and_then(|path| {
-        std::env::split_paths(&path)
-            .map(|dir| dir.join("fusermount3"))
-            .find(|candidate| candidate.is_file())
-    });
-    let Some(helper) = helper else {
+fn find_linux_fusermount(
+    override_path: Option<&OsStr>,
+    path_var: Option<&OsStr>,
+    fallback_dirs: &[&Path],
+) -> Option<PathBuf> {
+    const NAMES: [&str; 2] = ["fusermount3", "fusermount"];
+
+    if let Some(value) = override_path {
+        if value.is_empty() {
+            return None;
+        }
+        let candidate = Path::new(value);
+        if value.as_encoded_bytes().contains(&b'/') {
+            return candidate.is_file().then(|| candidate.to_path_buf());
+        }
+        return path_var.and_then(|path| {
+            std::env::split_paths(path)
+                .map(|dir| dir.join(candidate))
+                .find(|resolved| resolved.is_file())
+        });
+    }
+    if let Some(path) = path_var {
+        for name in NAMES {
+            if let Some(found) = std::env::split_paths(path)
+                .map(|dir| dir.join(name))
+                .find(|candidate| candidate.is_file())
+            {
+                return Some(found);
+            }
+        }
+    }
+    for dir in fallback_dirs {
+        for name in NAMES {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Linux mounts as an ordinary user through the setuid `fusermount3` or
+/// `fusermount` helper (or `FUSERMOUNT_PATH`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn linux_fuse(
+    device: &Path,
+    override_path: Option<&OsStr>,
+    path_var: Option<&OsStr>,
+    fallback_dirs: &[&Path],
+    root: bool,
+) -> Fuse {
+    let Some(helper) = find_linux_fusermount(override_path, path_var, fallback_dirs) else {
+        let detail = match override_path {
+            Some(value) => format!(
+                "FUSERMOUNT_PATH ({}) was not found: unset it or sudo apt install fuse3 (plain sync mode needs no FUSE)",
+                Path::new(value).display()
+            ),
+            None => "neither fusermount3 nor fusermount is installed: sudo apt install fuse3 (plain sync mode needs no FUSE)"
+                .to_string(),
+        };
         return Fuse {
             flavour: "none",
             ready: false,
-            detail: "fusermount3 is not installed: sudo apt install fuse3 (plain sync mode needs no FUSE)"
-                .to_string(),
+            detail,
             backend: None,
             version: None,
         };
     };
+    let flavour = if helper.file_name() == Some(OsStr::new("fusermount3")) {
+        "fusermount3"
+    } else {
+        "fusermount"
+    };
     let device_ok = std::fs::metadata(device).is_ok_and(|meta| meta.file_type().is_char_device());
     if !device_ok {
         return Fuse {
-            flavour: "fusermount3",
+            flavour,
             ready: false,
             detail: format!(
                 "{} is missing: load the module with sudo modprobe fuse; a container needs --device /dev/fuse",
@@ -303,7 +365,7 @@ fn linux_fuse(device: &Path, path_var: Option<OsString>, root: bool) -> Fuse {
         std::fs::metadata(&helper).is_ok_and(|meta| meta.permissions().mode() & 0o4000 != 0);
     if !setuid && !root {
         return Fuse {
-            flavour: "fusermount3",
+            flavour,
             ready: false,
             detail: format!(
                 "{} is not setuid root, so only root can mount: reinstall fuse3",
@@ -314,7 +376,7 @@ fn linux_fuse(device: &Path, path_var: Option<OsString>, root: bool) -> Fuse {
         };
     }
     Fuse {
-        flavour: "fusermount3",
+        flavour,
         ready: true,
         detail: format!("{} and {}", helper.display(), device.display()),
         backend: None,
@@ -701,33 +763,187 @@ mod tests {
         assert!(problems[0].contains("cannot be read (refusal.json: EOF)"));
     }
 
+    fn write_helper(path: &Path, mode: u32) {
+        std::fs::write(path, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
     #[test]
     fn linux_fuse_names_each_missing_piece() {
         let dir = TestDir::new("doctor-linux-fuse");
         let bin = dir.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        let path = Some(bin.clone().into_os_string());
+        let path = bin.as_os_str();
 
-        let missing = linux_fuse(Path::new("/nonexistent/fuse"), path.clone(), false);
+        let missing = linux_fuse(Path::new("/nonexistent/fuse"), None, Some(path), &[], false);
         assert_eq!(missing.flavour, "none");
         assert!(missing.detail.contains("apt install fuse3"));
 
         let helper = bin.join("fusermount3");
-        std::fs::write(&helper, b"#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let no_device = linux_fuse(&dir.path().join("fuse"), path.clone(), false);
+        write_helper(&helper, 0o755);
+        let no_device = linux_fuse(&dir.path().join("fuse"), None, Some(path), &[], false);
+        assert_eq!(no_device.flavour, "fusermount3");
         assert!(!no_device.ready);
         assert!(no_device.detail.contains("modprobe fuse"));
 
         // A regular file is not the FUSE character device.
         std::fs::write(dir.path().join("fuse"), b"").unwrap();
-        assert!(!linux_fuse(&dir.path().join("fuse"), path.clone(), false).ready);
+        assert!(!linux_fuse(&dir.path().join("fuse"), None, Some(path), &[], false).ready);
 
         // /dev/null is a character device; the helper is not setuid.
-        let not_setuid = linux_fuse(Path::new("/dev/null"), path.clone(), false);
+        let not_setuid = linux_fuse(Path::new("/dev/null"), None, Some(path), &[], false);
         assert!(!not_setuid.ready);
         assert!(not_setuid.detail.contains("not setuid"));
-        assert!(linux_fuse(Path::new("/dev/null"), path, true).ready);
+        assert!(linux_fuse(Path::new("/dev/null"), None, Some(path), &[], true).ready);
+
+        // A host with only fuse2's setuid `fusermount` on PATH is ready.
+        let fuse2_dir = dir.path().join("fuse2-bin");
+        std::fs::create_dir_all(&fuse2_dir).unwrap();
+        let fuse2_helper = fuse2_dir.join("fusermount");
+        write_helper(&fuse2_helper, 0o4755);
+        let fuse2 = linux_fuse(
+            Path::new("/dev/null"),
+            None,
+            Some(fuse2_dir.as_os_str()),
+            &[],
+            false,
+        );
+        assert_eq!(fuse2.flavour, "fusermount");
+        assert!(fuse2.ready, "{fuse2:?}");
+        assert!(fuse2.detail.contains(&fuse2_helper.display().to_string()));
+
+        // FUSERMOUNT_PATH pointing at a setuid helper outside PATH is ready.
+        let custom_dir = dir.path().join("opt-fuse");
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        let custom_helper = custom_dir.join("fusermount3");
+        write_helper(&custom_helper, 0o4755);
+        let overridden = linux_fuse(
+            Path::new("/dev/null"),
+            Some(custom_helper.as_os_str()),
+            None,
+            &[],
+            false,
+        );
+        assert_eq!(overridden.flavour, "fusermount3");
+        assert!(overridden.ready, "{overridden:?}");
+        assert!(
+            overridden
+                .detail
+                .contains(&custom_helper.display().to_string())
+        );
+    }
+
+    #[test]
+    fn linux_fuse_search_order_matches_fuser_including_fallback_dirs() {
+        let dir = TestDir::new("doctor-linux-fuse-search");
+        let path1 = dir.path().join("path1");
+        let path2 = dir.path().join("path2");
+        let sbin = dir.path().join("sbin");
+        let bin = dir.path().join("bin");
+        for subdir in [&path1, &path2, &sbin, &bin] {
+            std::fs::create_dir_all(subdir).unwrap();
+        }
+        let fallbacks = [sbin.as_path(), bin.as_path()];
+
+        // Fallback /bin/fusermount works even when PATH is unset.
+        let bin_fm = bin.join("fusermount");
+        write_helper(&bin_fm, 0o4755);
+        let from_bin = linux_fuse(Path::new("/dev/null"), None, None, &fallbacks, false);
+        assert_eq!(from_bin.flavour, "fusermount");
+        assert!(from_bin.ready);
+        assert!(from_bin.detail.contains(&bin_fm.display().to_string()));
+
+        // /sbin/fusermount wins over /bin/fusermount3, matching fuser's /sbin-before-/bin order.
+        let bin_fm3 = bin.join("fusermount3");
+        write_helper(&bin_fm3, 0o4755);
+        let sbin_fm = sbin.join("fusermount");
+        write_helper(&sbin_fm, 0o4755);
+        let from_sbin = linux_fuse(Path::new("/dev/null"), None, None, &fallbacks, false);
+        assert_eq!(from_sbin.flavour, "fusermount");
+        assert!(from_sbin.detail.contains(&sbin_fm.display().to_string()));
+
+        // Within /sbin, fusermount3 wins over fusermount.
+        let sbin_fm3 = sbin.join("fusermount3");
+        write_helper(&sbin_fm3, 0o4755);
+        let from_sbin3 = linux_fuse(Path::new("/dev/null"), None, None, &fallbacks, false);
+        assert_eq!(from_sbin3.flavour, "fusermount3");
+        assert!(from_sbin3.detail.contains(&sbin_fm3.display().to_string()));
+
+        // PATH fusermount wins over /sbin/fusermount3.
+        let path1_fm = path1.join("fusermount");
+        write_helper(&path1_fm, 0o4755);
+        let joined_path = std::env::join_paths([&path1, &path2]).unwrap();
+        let from_path_fm = linux_fuse(
+            Path::new("/dev/null"),
+            None,
+            Some(joined_path.as_os_str()),
+            &fallbacks,
+            false,
+        );
+        assert_eq!(from_path_fm.flavour, "fusermount");
+        assert!(
+            from_path_fm
+                .detail
+                .contains(&path1_fm.display().to_string())
+        );
+
+        // fusermount3 later on PATH wins over fusermount earlier on PATH.
+        let path2_fm3 = path2.join("fusermount3");
+        write_helper(&path2_fm3, 0o4755);
+        let from_path_fm3 = linux_fuse(
+            Path::new("/dev/null"),
+            None,
+            Some(joined_path.as_os_str()),
+            &fallbacks,
+            false,
+        );
+        assert_eq!(from_path_fm3.flavour, "fusermount3");
+        assert!(
+            from_path_fm3
+                .detail
+                .contains(&path2_fm3.display().to_string())
+        );
+
+        // A bare FUSERMOUNT_PATH name resolves through PATH.
+        let bare_override = linux_fuse(
+            Path::new("/dev/null"),
+            Some(OsStr::new("fusermount")),
+            Some(joined_path.as_os_str()),
+            &fallbacks,
+            false,
+        );
+        assert_eq!(bare_override.flavour, "fusermount");
+        assert!(bare_override.ready);
+        assert!(
+            bare_override
+                .detail
+                .contains(&path1_fm.display().to_string())
+        );
+
+        // A missing FUSERMOUNT_PATH does not silently fall back to PATH or /sbin.
+        let missing_override = linux_fuse(
+            Path::new("/dev/null"),
+            Some(OsStr::new("/nonexistent/fusermount3")),
+            Some(joined_path.as_os_str()),
+            &fallbacks,
+            false,
+        );
+        assert_eq!(missing_override.flavour, "none");
+        assert!(!missing_override.ready);
+        assert!(missing_override.detail.contains("FUSERMOUNT_PATH"));
+        assert!(missing_override.detail.contains("apt install fuse3"));
+
+        // Non-setuid helper in a fallback dir fails for non-root and names that path.
+        write_helper(&sbin_fm3, 0o755);
+        let non_setuid_fallback = linux_fuse(Path::new("/dev/null"), None, None, &fallbacks, false);
+        assert_eq!(non_setuid_fallback.flavour, "fusermount3");
+        assert!(!non_setuid_fallback.ready);
+        assert!(non_setuid_fallback.detail.contains("not setuid"));
+        assert!(
+            non_setuid_fallback
+                .detail
+                .contains(&sbin_fm3.display().to_string())
+        );
     }
 
     #[test]

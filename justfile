@@ -64,10 +64,18 @@ populate:
 test:
     cargo test
 
+# Stage in ~/.cargo/bin and rename into place so an in-place overwrite cannot
+# invalidate the code signature of a running macOS arm64 zdrive binary.
 release:
+    #!/usr/bin/env bash
+    set -euo pipefail
     cargo build --release
-    @cp target/release/zerotrust-drive ~/.cargo/bin/zdrive
-    @echo "installed: ~/.cargo/bin/zdrive"
+    mkdir -p "$HOME/.cargo/bin"
+    tmp=$(mktemp "$HOME/.cargo/bin/.zdrive.XXXXXX")
+    trap 'rm -f "$tmp"' EXIT
+    install -m 0755 target/release/zerotrust-drive "$tmp"
+    mv -f "$tmp" "$HOME/.cargo/bin/zdrive"
+    echo "installed: ~/.cargo/bin/zdrive"
 
 release-macos:
     cargo build --release --target aarch64-apple-darwin
