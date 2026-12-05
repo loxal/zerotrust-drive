@@ -1245,18 +1245,36 @@ fn an_intermediate_record_on_the_same_lineage_does_not_diverge() {
     // Direct helper checks: a matching KnownRecord skips the download, a
     // damaged record is ignored, and an unreadable record yields Integrity.
     let listing = env.drive.list(&roots, false).unwrap();
+    let origin_record = listing
+        .iter()
+        .find(|file| {
+            parse_root_record_name(&file.name)
+                .is_some_and(|(number, _)| number == origin.head.number)
+        })
+        .unwrap();
     let chain = HashMap::from([
+        (origin.head.number, origin.head.generation),
         (mid_number, mid_generation),
         (b.head.number, b.head.generation),
     ]);
-    let known = [KnownRecord {
-        id: mid_id,
-        authenticated: Some(Authenticated {
-            number: mid_number,
-            generation: mid_generation,
-            md5: mid_md5,
-        }),
-    }];
+    let known = [
+        KnownRecord {
+            id: origin_record.id.clone(),
+            authenticated: origin_record.md5().map(|md5| Authenticated {
+                number: origin.head.number,
+                generation: origin.head.generation,
+                md5,
+            }),
+        },
+        KnownRecord {
+            id: mid_id,
+            authenticated: Some(Authenticated {
+                number: mid_number,
+                generation: mid_generation,
+                md5: mid_md5,
+            }),
+        },
+    ];
     let (checked, sent) = requests(&env, || {
         check_intermediate_roots(
             &env.remote(),
@@ -1313,6 +1331,75 @@ fn an_intermediate_record_on_the_same_lineage_does_not_diverge() {
         matches!(integrity, Err(RemoteError::Integrity(_))),
         "expected Integrity, got {integrity:?}"
     );
+}
+
+#[test]
+fn a_concurrent_rival_at_before_makes_the_later_push_diverge() {
+    let env = Env::resumable();
+    let origin = Store::origin("rival-before-origin");
+    env.push(&origin).unwrap();
+    let mut a = env.clone_store("rival-before-a");
+    let mut b = env.clone_store("rival-before-b");
+
+    // B advances and publishes generation 2 (`before` for B's next push),
+    // while A stays on generation 1 and commits a rival generation 2.
+    b.write("b1.txt", content(40, 10));
+    env.push(&b).unwrap();
+    let before_number = b.head.number;
+    a.write("a1.txt", content(41, 10));
+    assert_eq!(a.head.number, before_number);
+
+    // Prepare B's generation 3 with its pack already on the remote.
+    b.write("b2.bin", content(42, 300_000));
+    env.fake
+        .fault(Op::Multipart, Fault::Status(400, "badRequest"));
+    assert!(matches!(env.push(&b), Err(RemoteError::Protocol(_))));
+
+    // Inject A's rival root record at `before_number`.
+    let roots = env.named(".zr")[0].parents[0].clone();
+    let rival_bytes = replica::read_root_bytes(&a.base).unwrap().unwrap();
+    let rival_md5 = md5_bytes(&rival_bytes);
+    let rival_id = env.fake.insert(
+        &roots,
+        &root_record_name(before_number, &rival_md5),
+        None,
+        &rival_bytes,
+    );
+
+    // Case 1: rival at `before_number` is visible in the pre-publish listing
+    // (hidden only from the initial snapshot's 3 lists). `refuse_forks` on
+    // `current` must refuse before publishing B's generation 3.
+    for _ in 0..3 {
+        env.fake.fault(Op::List, Fault::ListLag);
+    }
+    let pre_result = env.push(&b);
+    assert_eq!(env.fake.pending_faults(), 0);
+    assert!(
+        matches!(pre_result, Err(RemoteError::Diverged(_))),
+        "expected Diverged on pre-publish fork at before_number, got {pre_result:?}"
+    );
+    assert_eq!(root_records(&env, b.head.number), 0);
+
+    // Case 2: rival at `before_number` is hidden until confirmation (snapshot
+    // 3 lists + pre-publish 1 list). `confirm_root` must still catch it.
+    env.fake.remove(&rival_id);
+    env.fake.insert(
+        &roots,
+        &root_record_name(before_number, &rival_md5),
+        None,
+        &rival_bytes,
+    );
+    for _ in 0..4 {
+        env.fake.fault(Op::List, Fault::ListLag);
+    }
+    let confirm_result = env.push(&b);
+    assert_eq!(env.fake.pending_faults(), 0);
+    assert!(
+        matches!(confirm_result, Err(RemoteError::Diverged(_))),
+        "expected Diverged on confirm fork at before_number, got {confirm_result:?}"
+    );
+    assert_eq!(root_records(&env, before_number), 2);
+    assert_eq!(root_records(&env, b.head.number), 1);
 }
 
 #[test]

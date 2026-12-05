@@ -1151,11 +1151,14 @@ fn push_unrecorded(
     let (packs, bytes) = upload_packs(remote, &layout, state, &index, local, resumed, &plans, ids)?;
 
     let before_number = before.as_ref().map_or(0, |found| found.number);
-    let chain: HashMap<u64, ObjectRef> = generations
+    let mut chain: HashMap<u64, ObjectRef> = generations
         .iter()
         .filter(|info| info.number > before_number && info.number <= head.state.number)
         .map(|info| (info.number, info.reference))
         .collect();
+    if let Some(found) = &before {
+        chain.insert(found.number, found.generation);
+    }
 
     let mut known = known_records(state);
     known.extend(before.as_ref().map(KnownRecord::of));
@@ -1168,6 +1171,9 @@ fn push_unrecorded(
         &known,
         RemoteError::Integrity,
     )?;
+    if let Some(found) = &current {
+        refuse_forks(found)?;
+    }
     let current_generation = current.as_ref().map(|found| found.generation);
     if current_generation != before.as_ref().map(|found| found.generation)
         && current_generation != Some(head.state.generation)
@@ -1538,10 +1544,10 @@ fn concurrent_publication(number: u64) -> RemoteError {
     ))
 }
 
-/// Checks every intact root record in `files` numbered strictly between
-/// `before` and `head_number` against this push's lineage `chain`. A record
-/// naming a different generation at that number means another replica
-/// published concurrently on a diverging history.
+/// Checks every intact root record in `files` numbered in `[before, head_number)`
+/// (or `(0, head_number)` when `before == 0`) against this push's lineage
+/// `chain`. A record naming a different generation at that number means another
+/// replica published concurrently on a diverging history.
 fn check_intermediate_roots(
     remote: &Remote<'_>,
     files: &[DriveFile],
@@ -1559,7 +1565,7 @@ fn check_intermediate_roots(
         let Some((number, md5)) = parse_root_record_name(&file.name) else {
             continue;
         };
-        if number <= before || number >= head_number {
+        if number == 0 || number < before || number >= head_number {
             continue;
         }
         let size = file.size().unwrap_or(0);
@@ -1600,8 +1606,8 @@ fn check_intermediate_roots(
 }
 
 /// Re-reads the remote head after publishing: a rival record at the same or
-/// a higher number, or between `before` and `head.number` on a different
-/// lineage, is a fork; an absent one is listing lag, confirmed by id.
+/// a higher number, or in `[before, head.number)` on a different lineage, is
+/// a fork; an absent one is listing lag, confirmed by id.
 #[allow(clippy::too_many_arguments)]
 fn confirm_root(
     remote: &Remote<'_>,
