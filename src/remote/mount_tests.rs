@@ -622,6 +622,53 @@ fn mount_replicates_commits_and_releases_lease_through_non_drive_provider() {
     );
 }
 
+#[test]
+fn mount_replicates_commits_and_releases_lease_against_yandex_disk_http() {
+    use crate::remote::yandex_fake::FakeYandexDisk;
+
+    let fake = FakeYandexDisk::start();
+    let folder = "disk:/MountYandex";
+    let setup = fake.client();
+    setup.resolve_folder_path(folder).unwrap();
+
+    let store = Store::origin("mount-yandex-http");
+    let state_root = TestDir::new("mount-yandex-state");
+    let state_dir = state_root.path().join("state");
+
+    let prepared = prepare_with(
+        Startup {
+            name: name(),
+            folder_id: folder.to_string(),
+            folder_hint: folder,
+            kind: StoreKind::V2,
+            base: &store.base,
+            display: "yandex-store".to_string(),
+            passphrase: PASSPHRASE.to_string(),
+            state_dir: &state_dir,
+            startup_deadline: Duration::from_secs(5),
+        },
+        fake.client(),
+        || Ok(()),
+    )
+    .expect("prepare_with must work against YandexDisk over HTTP");
+    assert_eq!(prepared.read_only, None);
+
+    let ztfs = mount(&store);
+    let mut replicator = prepared.start_with(ztfs.inner.clone(), FAST).unwrap();
+    edit(&ztfs, &content(41, 2048));
+    let expected_gen = local_number(&store);
+    let outcome = replicator.finish(LIMIT);
+    assert_eq!(outcome, Outcome::Synced(expected_gen));
+
+    assert!(fake.child_names(&format!("{folder}/leases")).is_empty());
+    let prefix = format!("{expected_gen:020}-");
+    assert!(
+        fake.child_names(&format!("{folder}/roots"))
+            .iter()
+            .any(|name| name.starts_with(&prefix) && name.ends_with(".zr"))
+    );
+}
+
 /// Real Google Drive pacing: a commit reaches the server within seconds,
 /// so these bounds only keep a slow run from hanging.
 const LIVE: Timing = Timing {

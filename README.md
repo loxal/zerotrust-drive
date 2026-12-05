@@ -149,12 +149,15 @@ phrase or file outside Proton, and maintain an independent backup. The official 
 transfer tool rather than a mounted or continuously synchronized filesystem; rclone's
 reverse-engineered Proton backend is not supported for a writable store.
 
-Yandex Disk is an experimental secondary target, strongest when its official Linux sync daemon is
-useful. Prefer a fully local synchronized folder, not WebDAV. Its documented upload cap is twice
-the current storage capacity for a 30-day accounting period that begins with the first upload and
-then resets every 30 days. This is a material constraint for immutable copy-on-write churn and
-migrations. Yandex also warns that simultaneous multi-device editing can create duplicate conflict
-copies or lose files. Keep the same one-writer and independent-backup discipline.
+Yandex Disk is an experimental secondary target. Since 0.25.0 `zdrive` supports native Yandex Disk
+REST API replication for encrypted v2 stores (`zdrive remote auth --provider yandex`, using
+`https://cloud-api.yandex.net/v1/disk` with `overwrite=false` uploads, size/MD5 confirmation, and
+listing-based fork detection; see [Yandex Disk REST API remote](#yandex-disk-rest-api-remote)). For
+folder-sync mode, prefer a fully local synchronized folder, not WebDAV. Yandex's documented upload
+cap is twice the current storage capacity for a 30-day accounting period that begins with the first
+upload and then resets every 30 days. This is a material constraint for immutable copy-on-write
+churn and migrations. Yandex also warns that simultaneous multi-device editing can create duplicate
+conflict copies or lose files. Keep the same one-writer and independent-backup discipline.
 
 None of these providers supplies a multi-file transaction, a cross-machine writer lock, or a backup.
 Use one active mount, wait for sync to finish before switching computers, and keep an independent
@@ -400,6 +403,32 @@ folders are created and duplicate names are refused. On a host without a browser
 prints the address and reads the redirected address back. A remote configured with your own
 client keeps it on later `remote auth` runs, and every token refresh uses the client that issued
 the token.
+
+#### Yandex Disk REST API remote
+
+Since 0.25.0 `zdrive` also replicates encrypted v2 stores directly to Yandex Disk through its REST
+API (`https://cloud-api.yandex.net/v1/disk`, never WebDAV), sharing the same `aws-lc-rs`
+hybrid-PQC TLS stack, append-only pack/root layout, and listing-based fork detection as Google
+Drive:
+
+    # Authorize with a Yandex OAuth token stored in a private 0600 file
+    # (ZDRIVE_YANDEX_TOKEN or a terminal prompt also works):
+    zdrive remote auth --remote yandex --provider yandex --token-file ~/.config/zerotrust-drive/yandex.token
+
+    # Or authorize with your own Yandex OAuth client JSON ({"client_id": "...", "client_secret": "..."}):
+    zdrive remote auth --remote yandex --provider yandex --client-file ~/.config/zerotrust-drive/yandex-oauth.json
+
+    # Store inside the Yandex Disk app folder (app:/) instead of full Disk (disk:/):
+    zdrive remote auth --remote yandex --provider yandex --app-folder --folder-path ZeroTrust-Drive
+
+The credential is sealed with XChaCha20-Poly1305 under an Argon2id key derived from the store
+passphrase in `~/.config/zerotrust-drive/remotes/<name>.json` (mode `0600`). Once authorized,
+`zdrive remote push|pull|status|verify|remove`, `zdrive --remote <name>`, and `zdrive doctor` work
+the same way as on Google Drive. Yandex Disk remotes are encrypted-store only (`--plain` and
+`--mirror` stay Google Drive only), upload packs and root records with `overwrite=false`, confirm
+every upload's size and MD5 (including after HTTP `202 Accepted`), and delete advisory lease files
+permanently on unmount. Keep Yandex's 30-day upload allowance (twice account capacity) in mind for
+write-heavy stores.
 
 #### Mounting with automatic sync
 

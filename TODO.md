@@ -17,11 +17,6 @@
 * Rerun the telemetry overhead benchmark (README "Telemetry > Overhead") on a quiet host: on a
   shared host at load 11-15 the 0.18.0 result was inconclusive against the declared 3% (`standard`)
   and 5% (`full`) margins. Same arms, workloads and pairing; more repeats if the spread stays wide.
-* Yandex Disk remote through its REST API (not WebDAV, paid-only since June 2026 and deleting
-  permanently): `overwrite=false` uploads fit the immutable packs and root records, but there are
-  no resumable sessions and no compare-and-swap of a head, so keep the listing-based fork detection.
-  `src/remote/sync.rs` calls `GoogleDrive` directly; first extract the operations it uses
-  (reserved ids, create, list, get, ranged and whole downloads, resumable upload) into a provider trait.
 * macOS volume icon for the mount: macFUSE's `volicon` is a high-level libfuse module that fuser's
   low-level mount never runs. Serving a virtual `/.VolumeIcon.icns` plus the root FinderInfo xattr
   from `ZeroTrustFs` would need xattr support and a live macOS kernel-mount check.

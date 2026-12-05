@@ -16,16 +16,22 @@ use crate::prompt::{self, PassphraseSource, SecretReader, TerminalReader};
 use crate::v2::{self, V2NamespacePin, replica};
 
 use super::config::{
-    self, ClientKind, Issuer, Paths, RemoteConfig, RemoteMode, RemoteName, SCOPE_DRIVE, SealedToken,
+    self, ClientKind, Issuer, Paths, RemoteConfig, RemoteMode, RemoteName, RemoteProviderKind,
+    SCOPE_DRIVE, SCOPE_YANDEX_APP_FOLDER, SCOPE_YANDEX_DISK, SealedToken,
 };
 use super::gdrive::{self, GoogleDrive, http_agent};
 use super::oauth::{self, Consent, Endpoints, OAuthClient, RefreshTokenSource};
+use super::provider::RemoteProvider;
 use super::state::RemoteState;
 use super::sync::{
     self, LocalStore, PullOutcome, PullReport, PushReport, Relation, Remote, StatusReport,
     VerifyReport,
 };
-use super::{RemoteError, ensure_private_dir};
+use super::yandex::{
+    self, StaticTokenSource, YANDEX_APP_ROOT, YANDEX_AUTH_URL, YANDEX_TOKEN_URL, YandexDisk,
+    YandexOAuthClient, YandexRefreshTokenSource,
+};
+use super::{RemoteError, ensure_private_dir, read_private_file};
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum RemoteCommand {
@@ -46,55 +52,89 @@ pub(crate) enum RemoteCommand {
     Remove(super::remove::RemoveArgs),
 }
 
+/// Cloud backend selected on the command line for `zdrive remote auth`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum ProviderArg {
+    #[value(alias = "google-drive")]
+    Google,
+    #[value(alias = "yandex-disk")]
+    Yandex,
+}
+
+impl ProviderArg {
+    pub(crate) fn into_kind(self) -> RemoteProviderKind {
+        match self {
+            Self::Google => RemoteProviderKind::GoogleDrive,
+            Self::Yandex => RemoteProviderKind::YandexDisk,
+        }
+    }
+}
+
 #[derive(Args, Debug, Default)]
 pub(crate) struct AuthArgs {
     /// Remote name: 1-63 lowercase letters, digits, '-' or '_'
     #[arg(long)]
     pub(crate) remote: String,
 
-    /// Google account to sign in with; zdrive suggests it to Google and
+    /// Cloud storage backend: google (default) or yandex
+    #[arg(long, value_enum)]
+    pub(crate) provider: Option<ProviderArg>,
+
+    /// Account to sign in with (Google email or Yandex login); zdrive
     /// refuses a sign-in with another account
-    #[arg(long, value_name = "EMAIL")]
+    #[arg(long, value_name = "ACCOUNT")]
     pub(crate) account: Option<String>,
 
     /// Store plain, unencrypted files that Google can read. The default
-    /// stores only ciphertext
+    /// stores only ciphertext (Google Drive only)
     #[arg(long)]
     pub(crate) plain: bool,
 
     /// Mirror all of My Drive as plain files, as Drive for desktop's
     /// "Mirror files" does: zdrive gets full access to read, change and
-    /// delete every file in your Drive. Implies --plain
+    /// delete every file in your Drive. Implies --plain (Google Drive only)
     #[arg(
         long,
-        conflicts_with_all = ["folder_name", "folder_id", "folder_path", "device_code", "passphrase_file"]
+        conflicts_with_all = ["folder_name", "folder_id", "folder_path", "device_code", "passphrase_file", "token_file", "app_folder"]
     )]
     pub(crate) mirror: bool,
 
-    /// Name of the Drive folder zdrive creates in My Drive when none of its
-    /// folders exists yet [default: "ZeroTrust Drive", or "ZeroTrust Drive
-    /// (plain)" with --plain]
+    /// Name of the folder zdrive creates when none exists yet
+    /// [default: "ZeroTrust Drive", or "ZeroTrust Drive (plain)" with --plain]
     #[arg(long, value_name = "NAME")]
     pub(crate) folder_name: Option<String>,
 
-    /// Drive folder that holds the remote, for example a Computers folder.
-    /// Defaults to the folder zdrive created, or to the folder of an
-    /// already configured remote
+    /// Drive folder that holds the remote, for example a Computers folder
+    /// (Google Drive only). Defaults to the folder zdrive created, or to the
+    /// folder of an already configured remote
     #[arg(long, value_name = "ID")]
     pub(crate) folder_id: Option<String>,
 
-    /// Slash-separated folder path below --folder-id (or My Drive); missing
-    /// folders are created and duplicate names are refused
+    /// Slash-separated folder path below --folder-id (Google Drive) or on
+    /// Yandex Disk (e.g. "ZeroTrust Drive", "disk:/Vault", or "app:/Vault");
+    /// missing folders are created
     #[arg(long, value_name = "PATH")]
     pub(crate) folder_path: Option<String>,
 
-    /// Your own OAuth Desktop client JSON from Google Cloud, which grants
-    /// full Drive access instead of only the files zdrive creates
+    /// Your own OAuth client JSON file (Google Cloud Desktop client JSON, or
+    /// Yandex OAuth JSON with client_id and client_secret)
     #[arg(long, value_name = "FILE")]
     pub(crate) client_file: Option<PathBuf>,
 
+    /// Private file (mode 0600) holding a Yandex Disk OAuth token to seal
+    /// under the store passphrase (Yandex Disk only; ZDRIVE_YANDEX_TOKEN or
+    /// a terminal prompt also works)
+    #[arg(long, value_name = "FILE")]
+    pub(crate) token_file: Option<PathBuf>,
+
+    /// Store the Yandex Disk remote inside the application folder (`app:/`)
+    /// instead of full Disk (`disk:/`)
+    #[arg(long)]
+    pub(crate) app_folder: bool,
+
     /// Sign in by entering a short code on Google's device page from any
-    /// phone or computer (the default over SSH and without a display)
+    /// phone or computer (the default over SSH and without a display;
+    /// Google Drive only)
     #[arg(long, conflicts_with = "no_browser")]
     pub(crate) device_code: bool,
 
@@ -256,7 +296,7 @@ pub(crate) fn read_passphrase(
     }
     if crate::insecure_new_store_passphrase(&passphrase) {
         return Err(
-            "refusing an empty or built-in demo passphrase: it would leave the store and its Google credential effectively unencrypted"
+            "refusing an empty or built-in demo passphrase: it would leave the store and its remote credential effectively unencrypted"
                 .to_string(),
         );
     }
@@ -426,6 +466,27 @@ pub(crate) fn authorize(
         Err(RemoteError::NotFound(_)) => None,
         Err(error) => return Err(error.to_string()),
     };
+    let provider = match (args.provider, &existing) {
+        (Some(requested), Some(config)) if requested.into_kind() != config.provider => {
+            return Err(format!(
+                "remote {name} uses {}; choose another remote name for {}",
+                config.provider.display_name(),
+                requested.into_kind().display_name()
+            ));
+        }
+        (Some(requested), _) => requested.into_kind(),
+        (None, Some(config)) => config.provider,
+        (None, None) => RemoteProviderKind::GoogleDrive,
+    };
+    if provider == RemoteProviderKind::YandexDisk {
+        return authorize_yandex(args, &paths, &name, existing.as_ref(), preset_passphrase);
+    }
+    if args.token_file.is_some() || args.app_folder {
+        return Err(
+            "--token-file and --app-folder are Yandex Disk options; pass --provider yandex"
+                .to_string(),
+        );
+    }
     // A mirror stays one when it is authorized again.
     let mirror = args.mirror || existing.as_ref().is_some_and(|config| config.mirror);
     let mode = if args.plain || mirror {
@@ -812,11 +873,263 @@ fn canonical_client_file(path: &Path) -> Result<PathBuf, String> {
 
 /// What the credential can reach, for status lines.
 pub(crate) fn access_label(issuer: &Issuer) -> &'static str {
-    if issuer.scope == SCOPE_DRIVE {
-        "full Drive access"
-    } else {
-        "access to files zdrive creates"
+    match issuer.scope.as_str() {
+        SCOPE_DRIVE => "full Drive access",
+        SCOPE_YANDEX_DISK => "full Yandex Disk access",
+        SCOPE_YANDEX_APP_FOLDER => "Yandex Disk app folder",
+        _ => "access to files zdrive creates",
     }
+}
+
+fn read_yandex_token(
+    token_file: Option<&Path>,
+    terminal: Option<&mut TerminalReader>,
+) -> Result<String, String> {
+    if let Some(path) = token_file {
+        let expanded = crate::expand_home_from_env(path)?;
+        let bytes = read_private_file(&expanded, 4096 + 2)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| {
+                format!(
+                    "Yandex OAuth token file {} does not exist",
+                    expanded.display()
+                )
+            })?;
+        let text = String::from_utf8(bytes)
+            .map_err(|_| format!("{} is not valid UTF-8 text", expanded.display()))?;
+        let token = text.trim_end_matches(['\n', '\r']).to_string();
+        StaticTokenSource::new(token.clone()).map_err(|error| error.to_string())?;
+        return Ok(token);
+    }
+    if let Ok(token) = std::env::var("ZDRIVE_YANDEX_TOKEN") {
+        let trimmed = token.trim().to_string();
+        StaticTokenSource::new(trimmed.clone()).map_err(|error| error.to_string())?;
+        return Ok(trimmed);
+    }
+    let Some(terminal) = terminal else {
+        return Err(
+            "Yandex Disk authorization needs an OAuth token: pass --token-file FILE (mode 0600), set ZDRIVE_YANDEX_TOKEN, pass --client-file FILE, or run from a terminal to be prompted"
+                .to_string(),
+        );
+    };
+    let token = terminal
+        .read_secret("zerotrust-drive: Yandex Disk OAuth token: ")
+        .map_err(|error| format!("cannot read Yandex Disk OAuth token: {error}"))?;
+    let trimmed = token.trim().to_string();
+    StaticTokenSource::new(trimmed.clone()).map_err(|error| error.to_string())?;
+    Ok(trimmed)
+}
+
+fn authorize_yandex(
+    args: AuthArgs,
+    paths: &Paths,
+    name: &RemoteName,
+    existing: Option<&RemoteConfig>,
+    preset_passphrase: Option<String>,
+) -> Result<Authorized, String> {
+    if args.plain || args.mirror {
+        return Err(
+            "Yandex Disk remotes support encrypted v2 stores only (--plain and --mirror are Google Drive only)"
+                .to_string(),
+        );
+    }
+    if args.device_code {
+        return Err(
+            "--device-code is Google Drive only; authorize Yandex Disk with --token-file, ZDRIVE_YANDEX_TOKEN, or --client-file"
+                .to_string(),
+        );
+    }
+    if args.folder_id.is_some() {
+        return Err(
+            "Yandex Disk uses paths instead of folder ids; pass --folder-path (e.g. disk:/ZeroTrust Drive or app:/ZeroTrust Drive)"
+                .to_string(),
+        );
+    }
+    if args.token_file.is_some() && args.client_file.is_some() {
+        return Err(
+            "pass either --token-file or --client-file for Yandex Disk, not both".to_string(),
+        );
+    }
+
+    let client_file = args
+        .client_file
+        .as_deref()
+        .map(canonical_client_file)
+        .transpose()?
+        .or_else(|| {
+            if args.token_file.is_some() {
+                None
+            } else {
+                existing
+                    .filter(|config| config.client == ClientKind::Byo)
+                    .and_then(|config| config.client_file.clone())
+            }
+        });
+
+    let app_folder = args.app_folder
+        || args
+            .folder_path
+            .as_deref()
+            .is_some_and(|path| path.trim().starts_with(YANDEX_APP_ROOT))
+        || (args.folder_path.is_none()
+            && args.folder_name.is_none()
+            && existing.is_some_and(|config| config.folder_id.starts_with(YANDEX_APP_ROOT)));
+
+    let folder_path = match (args.folder_path, args.folder_name, existing) {
+        (Some(path), _, _) => yandex::normalize_folder_path(&path, app_folder),
+        (None, Some(folder), _) => {
+            if folder.is_empty() || folder.len() > 255 || folder.contains(['/', '\\', '\n', '\r']) {
+                return Err(format!(
+                    "--folder-name {folder:?} must be 1-255 characters without '/', '\\', or line breaks"
+                ));
+            }
+            yandex::normalize_folder_path(&folder, app_folder)
+        }
+        (None, None, Some(config)) => yandex::canonicalize_path(&config.folder_id),
+        (None, None, None) => yandex::normalize_folder_path("ZeroTrust Drive", app_folder),
+    }
+    .map_err(|error| error.to_string())?;
+    let effective_app_folder = folder_path.starts_with(YANDEX_APP_ROOT);
+
+    let mut terminal = TerminalReader::open();
+    let passphrase = match preset_passphrase {
+        Some(passphrase) => passphrase,
+        None => read_passphrase(args.passphrase_file.as_deref(), terminal.as_mut(), true)?,
+    };
+
+    let wanted_account = args
+        .account
+        .as_deref()
+        .map(str::trim)
+        .filter(|account| !account.is_empty());
+
+    let (issuer, secret_token, yandex_client): (Issuer, String, YandexDisk) = if let Some(file) =
+        client_file
+    {
+        let oauth_client = YandexOAuthClient::load(&file).map_err(|error| error.to_string())?;
+        let scope = if effective_app_folder {
+            SCOPE_YANDEX_APP_FOLDER
+        } else {
+            SCOPE_YANDEX_DISK
+        };
+        let agent = http_agent();
+        let headless = oauth::prefers_device_flow(|var| std::env::var_os(var));
+        let consent = if args.no_browser || headless {
+            let reader = terminal.as_mut().ok_or(
+                    "pasting the Yandex OAuth redirected address needs a terminal; run from one, or authorize with --token-file",
+                )?;
+            Consent::Paste(reader)
+        } else {
+            Consent::Loopback {
+                open: &oauth::open_in_browser,
+                timeout: oauth::CONSENT_TIMEOUT,
+            }
+        };
+        let mut stderr = std::io::stderr();
+        let (token, is_refresh) = yandex::authorize_oauth(
+            &agent,
+            &oauth_client,
+            YANDEX_AUTH_URL,
+            YANDEX_TOKEN_URL,
+            scope,
+            consent,
+            &mut stderr,
+        )
+        .map_err(|error| error.to_string())?;
+        if is_refresh {
+            let source =
+                YandexRefreshTokenSource::new(oauth_client, token.clone(), YANDEX_TOKEN_URL);
+            (
+                Issuer::yandex_byo(&file, effective_app_folder),
+                token,
+                YandexDisk::new(Box::new(source)),
+            )
+        } else {
+            let source =
+                StaticTokenSource::new(token.clone()).map_err(|error| error.to_string())?;
+            (
+                Issuer::yandex_token(effective_app_folder),
+                token,
+                YandexDisk::new(Box::new(source)),
+            )
+        }
+    } else {
+        let token = read_yandex_token(args.token_file.as_deref(), terminal.as_mut())?;
+        let source = StaticTokenSource::new(token.clone()).map_err(|error| error.to_string())?;
+        (
+            Issuer::yandex_token(effective_app_folder),
+            token,
+            YandexDisk::new(Box::new(source)),
+        )
+    };
+
+    let account = yandex_client.about().map_err(|error| error.to_string())?;
+    if let Some(wanted) = wanted_account
+        && !wanted.eq_ignore_ascii_case(&account.email)
+    {
+        return Err(format!(
+            "you signed in as {}, not {wanted}; authorize again with {wanted}",
+            account.email
+        ));
+    }
+    if let Some(config) = existing
+        && config.account != account.email
+    {
+        note(&format!(
+            "remote {name} was authorized for {} and is now authorized for {}",
+            config.account, account.email
+        ));
+    }
+
+    let folder = yandex_client
+        .resolve_folder_path(&folder_path)
+        .map_err(|error| error.to_string())?;
+    if let Some(config) = existing
+        && config.folder_id != folder.id
+    {
+        note(&format!(
+            "remote {name} moves from folder {} to {}; its local sync state starts over",
+            config.folder_hint, folder.id
+        ));
+    }
+
+    let sealed = SealedToken::seal(name, &passphrase, &secret_token, KdfParams::new_random())
+        .map_err(|error| error.to_string())?;
+    let config = RemoteConfig::yandex_encrypted(
+        name,
+        &account.email,
+        &folder.id,
+        &folder.id,
+        &issuer,
+        sealed,
+    );
+    config.save(paths).map_err(|error| error.to_string())?;
+
+    let mut lines = vec![
+        format!(
+            "remote {name}: authorized on Yandex Disk for {} (encrypted, {})",
+            account.email,
+            access_label(&issuer)
+        ),
+        format!("folder: {}", folder.id),
+    ];
+    if let (Some(limit), Some(usage)) = (account.limit, account.usage) {
+        lines.push(format!("storage: {} used of {}", size(usage), size(limit)));
+    }
+    let remote = Remote {
+        provider: &yandex_client,
+        folder_id: &folder.id,
+        log: &note,
+    };
+    let store = match sync::remote_kdf(&remote) {
+        Ok(_) => RemoteStore::Present,
+        Err(RemoteError::NotFound(_)) => RemoteStore::Absent,
+        Err(error) => RemoteStore::Unknown(error.to_string()),
+    };
+    Ok(Authorized {
+        lines,
+        store: Some(store),
+    })
 }
 
 fn folder_hint(parent: &str, path: &str) -> String {
@@ -864,16 +1177,15 @@ pub(crate) fn store_command(
             "remote {name} stores plain files; sync it with `zdrive sync --remote {name} --dir DIR`"
         ));
     }
-    let client = oauth::client_for(&config.issuer()).map_err(|error| error.to_string())?;
     let mut terminal = TerminalReader::open();
     let passphrase = match preset_passphrase {
         Some(passphrase) => passphrase,
         None => read_passphrase(args.passphrase_file.as_deref(), terminal.as_mut(), false)?,
     };
-    let drive = open_drive(client, &paths, &config, &name, Some(&passphrase))
+    let provider = open_provider(&paths, &config, &name, Some(&passphrase))
         .map_err(|error| error.to_string())?;
     let remote = Remote {
-        provider: &drive,
+        provider: provider.as_ref(),
         folder_id: &config.folder_id,
         log: &note,
     };
@@ -896,8 +1208,9 @@ pub(crate) fn store_command(
     Ok(summary)
 }
 
-/// The Drive client of a configured remote, with its credential unsealed
-/// by the store passphrase (encrypted) or read from its token file (plain).
+/// The Drive client of a configured Google Drive remote, with its credential
+/// unsealed by the store passphrase (encrypted) or read from its token file
+/// (plain).
 pub(crate) fn open_drive(
     client: OAuthClient,
     paths: &Paths,
@@ -911,6 +1224,43 @@ pub(crate) fn open_drive(
         refresh_token,
         &Endpoints::google(),
     ))))
+}
+
+/// Opens the configured encrypted-remote provider (`GoogleDrive` or
+/// `YandexDisk`), unsealing its credential with `passphrase`.
+pub(crate) fn open_provider(
+    paths: &Paths,
+    config: &RemoteConfig,
+    name: &RemoteName,
+    passphrase: Option<&str>,
+) -> Result<Box<dyn RemoteProvider>, RemoteError> {
+    match config.provider {
+        RemoteProviderKind::GoogleDrive => {
+            let client = oauth::client_for(&config.issuer())?;
+            let drive = open_drive(client, paths, config, name, passphrase)?;
+            Ok(Box::new(drive))
+        }
+        RemoteProviderKind::YandexDisk => {
+            let token = config.refresh_token(paths, name, passphrase)?;
+            let source: Box<dyn gdrive::TokenSource> = match (config.client, &config.client_file) {
+                (ClientKind::OAuthToken, None) => Box::new(StaticTokenSource::new(token)?),
+                (ClientKind::Byo, Some(file)) => {
+                    let client = YandexOAuthClient::load(file)?;
+                    Box::new(YandexRefreshTokenSource::new(
+                        client,
+                        token,
+                        YANDEX_TOKEN_URL,
+                    ))
+                }
+                _ => {
+                    return Err(RemoteError::Local(format!(
+                        "remote {name} has an invalid Yandex Disk credential configuration"
+                    )));
+                }
+            };
+            Ok(Box::new(YandexDisk::new(source)))
+        }
+    }
 }
 
 /// The private sync-state directory of one local replica of `name`.

@@ -109,7 +109,7 @@ pub(crate) fn bundled_client(kind: ClientKind) -> Option<OAuthClient> {
     let (id, secret) = match kind {
         ClientKind::BundledDesktop => BUNDLED_DESKTOP,
         ClientKind::BundledDevice => BUNDLED_DEVICE,
-        ClientKind::Byo => return None,
+        ClientKind::Byo | ClientKind::OAuthToken => return None,
     };
     OAuthClient::from_parts(id?, secret?).ok()
 }
@@ -120,6 +120,9 @@ pub(crate) fn client_for(issuer: &Issuer) -> Result<OAuthClient, RemoteError> {
         (ClientKind::Byo, Some(file)) => OAuthClient::load(file),
         (ClientKind::Byo, None) => Err(RemoteError::Local(
             "the remote names no OAuth client file".to_string(),
+        )),
+        (ClientKind::OAuthToken, _) => Err(RemoteError::Local(
+            "a direct OAuth token remote does not use a Google OAuth client".to_string(),
         )),
         (kind, _) => bundled_client(kind).ok_or_else(|| missing_bundled_client(kind)),
     }
@@ -623,27 +626,17 @@ pub(crate) enum Consent<'a> {
     Paste(&'a mut dyn SecretReader),
 }
 
-/// Runs one installed-app authorization for `scope` and exchanges its code.
-pub(crate) fn authorize(
-    agent: &ureq::Agent,
-    client: &OAuthClient,
-    endpoints: &Endpoints,
-    scope: &str,
-    login_hint: Option<&str>,
+/// Acquires an OAuth authorization code via loopback redirect or paste-back,
+/// returning `(code, redirect_uri)`.
+pub(crate) fn acquire_authorization_code(
+    build_url: impl FnOnce(&str) -> String,
+    state: &str,
     consent: Consent<'_>,
     notice: &mut dyn Write,
-) -> Result<Authorization, RemoteError> {
-    let attempt = Attempt::new();
+) -> Result<(String, String), RemoteError> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let redirect_uri = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
-    let url = authorization_url(
-        endpoints,
-        client,
-        &redirect_uri,
-        &attempt,
-        scope,
-        login_hint,
-    );
+    let url = build_url(&redirect_uri);
     let code = match consent {
         Consent::Loopback { open, timeout } => {
             writeln!(
@@ -656,7 +649,7 @@ pub(crate) fn authorize(
                     "zerotrust-drive: could not open a browser ({error}); open the address above"
                 )?;
             }
-            await_redirect(listener, &attempt.state, timeout)?
+            await_redirect(listener, state, timeout)?
         }
         Consent::Paste(reader) => {
             drop(listener);
@@ -669,7 +662,7 @@ pub(crate) fn authorize(
             let pasted = reader
                 .read_secret("zerotrust-drive: paste the full address: ")
                 .map_err(|error| RemoteError::Local(format!("cannot read the address: {error}")))?;
-            code_from_redirect(&pasted, &attempt.state)?.ok_or_else(|| {
+            code_from_redirect(&pasted, state)?.ok_or_else(|| {
                 RemoteError::Auth(
                     "the pasted text is not the redirected address; it carries no authorization code"
                         .to_string(),
@@ -677,6 +670,28 @@ pub(crate) fn authorize(
             })?
         }
     };
+    Ok((code, redirect_uri))
+}
+
+/// Runs one installed-app authorization for `scope` and exchanges its code.
+pub(crate) fn authorize(
+    agent: &ureq::Agent,
+    client: &OAuthClient,
+    endpoints: &Endpoints,
+    scope: &str,
+    login_hint: Option<&str>,
+    consent: Consent<'_>,
+    notice: &mut dyn Write,
+) -> Result<Authorization, RemoteError> {
+    let attempt = Attempt::new();
+    let (code, redirect_uri) = acquire_authorization_code(
+        |redirect_uri| {
+            authorization_url(endpoints, client, redirect_uri, &attempt, scope, login_hint)
+        },
+        &attempt.state,
+        consent,
+        notice,
+    )?;
     let token = token_request(
         agent,
         &endpoints.token,

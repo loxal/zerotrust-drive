@@ -10,7 +10,7 @@ use super::{CycleReport, DEFAULT_STABLE_AGE, DEFAULT_UPLOAD_WORKERS, PlainOption
 use crate::RunOptions;
 use crate::refusal::{self, Class, Failure};
 use crate::remote::cli as remote_cli;
-use crate::remote::config::{Paths, RemoteConfig, RemoteMode, RemoteName};
+use crate::remote::config::{Paths, RemoteConfig, RemoteMode, RemoteName, RemoteProviderKind};
 use crate::remote::gdrive::GoogleDrive;
 use crate::remote::oauth;
 use crate::service;
@@ -169,6 +169,15 @@ fn open(
 ) -> Result<(GoogleDrive, PlainOptions, RemoteConfig), Failure> {
     let config = RemoteConfig::load(paths, name)
         .map_err(|error| Failure::refused(Class::Remote, error.to_string()))?;
+    if config.provider != RemoteProviderKind::GoogleDrive {
+        return Err(Failure::refused(
+            Class::Remote,
+            format!(
+                "remote {name} uses {}; plain sync is only supported for Google Drive",
+                config.provider.display_name()
+            ),
+        ));
+    }
     if config.mode != RemoteMode::Plain {
         return Err(Failure::refused(
             Class::Remote,
@@ -245,6 +254,12 @@ pub(crate) fn initial_sync(
 /// The size of the My Drive that mirror remote `name` syncs.
 pub(crate) fn mirror_size(paths: &Paths, name: &RemoteName) -> Result<super::MyDriveSize, String> {
     let config = RemoteConfig::load(paths, name).map_err(|error| error.to_string())?;
+    if config.provider != RemoteProviderKind::GoogleDrive {
+        return Err(format!(
+            "remote {name} uses {}; mirror mode is only supported for Google Drive",
+            config.provider.display_name()
+        ));
+    }
     let client = oauth::client_for(&config.issuer()).map_err(|error| error.to_string())?;
     let drive = remote_cli::open_drive(client, paths, &config, name, None)
         .map_err(|error| error.to_string())?;

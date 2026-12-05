@@ -23,6 +23,9 @@ pub(crate) mod provider;
 pub(crate) mod remove;
 pub(crate) mod state;
 pub(crate) mod sync;
+pub(crate) mod yandex;
+#[cfg(test)]
+pub(crate) mod yandex_fake;
 
 use std::fmt;
 

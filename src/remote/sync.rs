@@ -41,7 +41,7 @@ use super::format::{
     KDF_NAME, LEASES_DIR, MARKER_NAME, MAX_PACK_OBJECTS, MAX_SMALL_FILE, Marker, PACK_PREFIX_LEN,
     PACKS_DIR, PackEntry, ROOTS_DIR, TARGET_PACK_BYTES, encode_pack_header, pack_header_len,
     pack_name, parse_pack_header, parse_pack_name, parse_pack_prefix, parse_root_record_name,
-    root_record_name,
+    root_record_name, valid_gdrive_id,
 };
 use super::provider::{RemoteFile, RemoteProvider, UploadCheckpoint};
 use super::state::{
@@ -2504,8 +2504,7 @@ impl<'a> Fetcher<'a> {
     }
 
     fn path(&self, pack: usize) -> PathBuf {
-        self.incoming
-            .join(format!("{}.zpk", self.index.packs[pack].file.id))
+        incoming_pack_path(&self.incoming, &self.index.packs[pack].file.id)
     }
 
     /// Bytes still to transfer into `incoming/` for `packs`, subtracting any
@@ -3308,7 +3307,7 @@ pub(crate) fn verify(
             verify_pack(
                 remote.provider,
                 pack,
-                &incoming.join(format!("{}.zpk", pack.file.id)),
+                &incoming_pack_path(&incoming, &pack.file.id),
             )
         });
         first_fatal(&results)?;
@@ -3320,6 +3319,19 @@ pub(crate) fn verify(
         }
     }
     Ok(report)
+}
+
+/// Flat local scratch filename under `incoming/` for one remote pack id.
+/// Preserves `<id>.zpk` for flat Drive ids and hashes path-style provider ids
+/// (such as `disk:/...`) so slashes never become local subdirectories.
+fn incoming_pack_path(incoming: &Path, file_id: &str) -> PathBuf {
+    if valid_gdrive_id(file_id) {
+        incoming.join(format!("{file_id}.zpk"))
+    } else {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(file_id.as_bytes());
+        incoming.join(format!("{}.zpk", hex(&digest[..16])))
+    }
 }
 
 /// Downloads one pack, checks every entry's digest, and deletes the copy.

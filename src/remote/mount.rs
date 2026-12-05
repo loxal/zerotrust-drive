@@ -30,7 +30,6 @@ use super::RemoteError;
 use super::cli::{self, Action, StoreKind};
 use super::config::{Paths, RemoteConfig, RemoteMode, RemoteName};
 use super::lease;
-use super::oauth;
 use super::provider::RemoteProvider;
 use super::state::RemoteState;
 use super::sync::{self, LocalStore, PushReport, Relation, Remote, Watch};
@@ -133,7 +132,6 @@ pub(crate) fn prepare(
             ),
         ));
     }
-    let client = oauth::client_for(&config.issuer()).map_err(refused(Class::Remote))?;
     let display = canonical.display().to_string();
     let kind = cli::inspect_store(base, &display)?;
     if kind == StoreKind::V1 {
@@ -148,12 +146,10 @@ pub(crate) fn prepare(
     let passphrase = cli::read_passphrase(passphrase_file, terminal, kind == StoreKind::Absent)
         .map_err(|error| Failure::refused(Class::Custody, error))?;
     // Every way a credential fails to open is a configuration problem.
-    let drive =
-        cli::open_drive(client, &paths, &config, &name, Some(&passphrase)).map_err(|error| {
-            Failure {
-                class: refusal::remote_class(&error).or(Some(Class::Remote)),
-                message: error.to_string(),
-            }
+    let provider =
+        cli::open_provider(&paths, &config, &name, Some(&passphrase)).map_err(|error| Failure {
+            class: refusal::remote_class(&error).or(Some(Class::Remote)),
+            message: error.to_string(),
         })?;
     let state_dir = cli::replica_state(&paths, &name, canonical)?;
     prepare_with(
@@ -168,7 +164,7 @@ pub(crate) fn prepare(
             state_dir: &state_dir,
             startup_deadline: STARTUP_DEADLINE,
         },
-        drive,
+        provider,
         || lock.revalidate(),
     )
 }

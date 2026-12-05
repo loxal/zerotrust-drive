@@ -2,7 +2,7 @@
 
 # Cloud storage backends for zerotrust-drive
 
-Research date: 2026-08-03. Updated 2026-10-18 for native Google Drive API replication (0.17.0).
+Research date: 2026-08-03. Updated 2026-10-18 for native Google Drive API replication (0.17.0) and 2026-12-05 for native Yandex Disk REST API replication (0.25.0).
 
 ## Decision
 
@@ -239,7 +239,7 @@ The REST API has some properties that fit v2 and others that do not:
 - File move is available, but overwrite is documented as deleting the existing target and moving the source. The reviewed documentation does not promise POSIX-atomic replacement, conditional `If-Match`, compare-and-swap, or directory durability. A future direct Yandex adapter must therefore keep `_root.age` conflict checks and must not map a successful API call to local `rename` plus directory `fsync` semantics.
 - Resource metadata includes MD5 and modification time. Those fields are useful for transfer diagnostics but do not replace v2's authenticated object digest and generation chain.
 
-The remote layout of 0.17.0's Google replication needs neither overwrite nor move: packs and per-generation root records are created once and never replaced, and fork detection works on a listing. A Yandex REST adapter can reuse it with `overwrite=false` uploads. Without resumable sessions it re-sends a whole pack (64 MiB target) after an interrupted `PUT`, and because `202` can mean the bytes have not reached Disk yet, it must confirm every pack by listing its size and MD5 before creating a root record. This is recorded in `TODO.md`; WebDAV stays out of scope.
+The remote layout of 0.17.0's Google replication needs neither overwrite nor move: packs and per-generation root records are created once and never replaced, and fork detection works on a listing. Since 0.25.0 `zdrive` implements a native Yandex Disk REST adapter (`src/remote/yandex.rs`) over the `RemoteProvider` trait using `https://cloud-api.yandex.net/v1/disk` with `overwrite=false` uploads (mapping HTTP 409 conflicts on differing content to `RemoteError::Conflict`), paginated listings, `Range` downloads, permanent delete for advisory leases, and the shared `aws-lc-rs` hybrid-PQC `ureq` TLS stack. Without resumable sessions it re-sends a whole pack (64 MiB target) after an interrupted `PUT`, and because `202` can mean the bytes have not reached Disk yet, every upload confirms the resource's size and MD5 via `GET /v1/disk/resources` before returning or creating a root record. WebDAV stays out of scope, and the 30-day upload allowance below remains a material constraint for write-heavy copy-on-write stores.
 
 Sources:
 

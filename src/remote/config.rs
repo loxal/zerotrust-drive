@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::format::valid_file_id;
+use super::format::{valid_gdrive_id, valid_yandex_path};
 use super::{
     RemoteError, ensure_private_dir, hex, read_private_file, unhex_vec, write_private_file,
 };
@@ -29,32 +29,65 @@ pub(crate) const CONFIG_FORMAT: &str = "zerotrust-drive-remote-config";
 pub(crate) const CONFIG_VERSION: u32 = 2;
 const CONFIG_VERSION_V1: u32 = 1;
 pub(crate) const PROVIDER_GOOGLE_DRIVE: &str = "google-drive";
+pub(crate) const PROVIDER_YANDEX_DISK: &str = "yandex-disk";
 /// Full Drive access: for bring-your-own clients, and for a mirror of My
 /// Drive through the bundled desktop client.
 pub(crate) const SCOPE_DRIVE: &str = "https://www.googleapis.com/auth/drive";
 /// Only files this app created: the scope of the bundled clients elsewhere.
 pub(crate) const SCOPE_DRIVE_FILE: &str = "https://www.googleapis.com/auth/drive.file";
+/// Full Yandex Disk REST API access (`disk:/...`).
+pub(crate) const SCOPE_YANDEX_DISK: &str =
+    "cloud_api:disk.read cloud_api:disk.write cloud_api:disk.info";
+/// Yandex Disk application-folder-only REST API access (`app:/...`).
+pub(crate) const SCOPE_YANDEX_APP_FOLDER: &str = "cloud_api:disk.app_folder";
 const MAX_CONFIG_FILE: u64 = 64 << 10;
 const TOKEN_AAD_DOMAIN: &[u8] = b"zerotrust-drive token vault v1\0";
 const MAX_REFRESH_TOKEN: usize = 4096;
+
+/// Which cloud storage backend a configured remote speaks to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum RemoteProviderKind {
+    #[default]
+    GoogleDrive,
+    YandexDisk,
+}
+
+impl RemoteProviderKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::GoogleDrive => PROVIDER_GOOGLE_DRIVE,
+            Self::YandexDisk => PROVIDER_YANDEX_DISK,
+        }
+    }
+
+    pub(crate) fn display_name(self) -> &'static str {
+        match self {
+            Self::GoogleDrive => "Google Drive",
+            Self::YandexDisk => "Yandex Disk",
+        }
+    }
+}
 
 /// Which OAuth client issued a remote's refresh token. A refresh must use
 /// the same client.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum ClientKind {
-    /// A Desktop client JSON the user created (`client_file`).
+    /// A Desktop/OAuth client JSON the user created (`client_file`).
     #[default]
     Byo,
     /// The zdrive Desktop client compiled into release builds.
     BundledDesktop,
     /// The zdrive "TVs and Limited Input devices" client, for the device flow.
     BundledDevice,
+    /// A direct OAuth token sealed under the store passphrase (Yandex Disk).
+    OAuthToken,
 }
 
 impl ClientKind {
     pub(crate) fn bundled(self) -> bool {
-        self != ClientKind::Byo
+        matches!(self, ClientKind::BundledDesktop | ClientKind::BundledDevice)
     }
 }
 
@@ -253,7 +286,7 @@ impl SealedToken {
         })?;
         let plaintext = decrypt_bytes_owned(&key, ciphertext, &token_aad(name)).map_err(|_| {
             RemoteError::Auth(format!(
-                "cannot open the Google credential of remote {name} with this passphrase (it was sealed under the passphrase used at authorization, which may since have been rotated); run `zdrive remote auth --remote {name}` again"
+                "cannot open the credential of remote {name} with this passphrase (it was sealed under the passphrase used at authorization, which may since have been rotated); run `zdrive remote auth --remote {name}` again"
             ))
         })?;
         let token = String::from_utf8(plaintext)
@@ -302,6 +335,34 @@ impl Issuer {
             scope: SCOPE_DRIVE.to_string(),
         }
     }
+
+    /// A direct Yandex Disk OAuth token sealed under the store passphrase.
+    pub(crate) fn yandex_token(app_folder: bool) -> Self {
+        Self {
+            client: ClientKind::OAuthToken,
+            client_file: None,
+            scope: if app_folder {
+                SCOPE_YANDEX_APP_FOLDER
+            } else {
+                SCOPE_YANDEX_DISK
+            }
+            .to_string(),
+        }
+    }
+
+    /// A bring-your-own Yandex OAuth client JSON file.
+    pub(crate) fn yandex_byo(client_file: &Path, app_folder: bool) -> Self {
+        Self {
+            client: ClientKind::Byo,
+            client_file: Some(client_file.to_path_buf()),
+            scope: if app_folder {
+                SCOPE_YANDEX_APP_FOLDER
+            } else {
+                SCOPE_YANDEX_DISK
+            }
+            .to_string(),
+        }
+    }
 }
 
 fn is_false(value: &bool) -> bool {
@@ -323,7 +384,8 @@ pub(crate) struct RemoteConfig {
     pub(crate) format: String,
     pub(crate) version: u32,
     pub(crate) name: String,
-    pub(crate) provider: String,
+    #[serde(default)]
+    pub(crate) provider: RemoteProviderKind,
     /// The authorized account, used as the login hint when re-authorizing.
     pub(crate) account: String,
     /// The provider folder that holds this remote's layout.
@@ -351,6 +413,28 @@ pub(crate) struct RemoteConfig {
 }
 
 impl RemoteConfig {
+    /// An encrypted Yandex Disk remote whose OAuth token or refresh token is
+    /// sealed under the store passphrase.
+    pub(crate) fn yandex_encrypted(
+        name: &RemoteName,
+        account: &str,
+        folder_path: &str,
+        folder_hint: &str,
+        issuer: &Issuer,
+        token: SealedToken,
+    ) -> Self {
+        Self::build(
+            name,
+            RemoteProviderKind::YandexDisk,
+            account,
+            folder_path,
+            folder_hint,
+            issuer,
+            RemoteMode::Encrypted,
+            Some(token),
+        )
+    }
+
     /// An encrypted remote whose credential is sealed under the store
     /// passphrase.
     pub(crate) fn encrypted(
@@ -363,6 +447,7 @@ impl RemoteConfig {
     ) -> Self {
         Self::build(
             name,
+            RemoteProviderKind::GoogleDrive,
             account,
             folder_id,
             folder_hint,
@@ -382,6 +467,7 @@ impl RemoteConfig {
     ) -> Self {
         Self::build(
             name,
+            RemoteProviderKind::GoogleDrive,
             account,
             folder_id,
             folder_hint,
@@ -403,8 +489,10 @@ impl RemoteConfig {
         config
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build(
         name: &RemoteName,
+        provider: RemoteProviderKind,
         account: &str,
         folder_id: &str,
         folder_hint: &str,
@@ -416,7 +504,7 @@ impl RemoteConfig {
             format: CONFIG_FORMAT.to_string(),
             version: CONFIG_VERSION,
             name: name.as_str().to_string(),
-            provider: PROVIDER_GOOGLE_DRIVE.to_string(),
+            provider,
             account: account.to_string(),
             folder_id: folder_id.to_string(),
             folder_hint: folder_hint.to_string(),
@@ -439,10 +527,11 @@ impl RemoteConfig {
         }
     }
 
-    /// Version 1 when 0.17 can read it (bring-your-own, full scope,
-    /// encrypted), so a rollback keeps working; version 2 otherwise.
+    /// Version 1 when 0.17 can read it (Google Drive, bring-your-own, full
+    /// scope, encrypted), so a rollback keeps working; version 2 otherwise.
     fn required_version(&self) -> u32 {
-        if self.client == ClientKind::Byo
+        if self.provider == RemoteProviderKind::GoogleDrive
+            && self.client == ClientKind::Byo
             && self.scope == SCOPE_DRIVE
             && self.mode == RemoteMode::Encrypted
         {
@@ -468,42 +557,82 @@ impl RemoteConfig {
         if self.name != expected.as_str() {
             return Err(format!("names remote {:?}, not {expected}", self.name));
         }
-        if self.provider != PROVIDER_GOOGLE_DRIVE {
-            return Err(format!("uses unsupported provider {:?}", self.provider));
-        }
-        if !valid_file_id(&self.folder_id) {
-            return Err("names an invalid folder id".to_string());
-        }
-        match (self.client, &self.client_file) {
-            (ClientKind::Byo, None) => {
-                return Err("names no OAuth client file".to_string());
+        match self.provider {
+            RemoteProviderKind::GoogleDrive => {
+                if !valid_gdrive_id(&self.folder_id) {
+                    return Err("names an invalid folder id".to_string());
+                }
+                match (self.client, &self.client_file) {
+                    (ClientKind::OAuthToken, _) => {
+                        return Err(
+                            "uses a direct OAuth token with Google Drive, which is unsupported"
+                                .to_string(),
+                        );
+                    }
+                    (ClientKind::Byo, None) => {
+                        return Err("names no OAuth client file".to_string());
+                    }
+                    (ClientKind::Byo, Some(file)) if !file.is_absolute() => {
+                        return Err("names a relative OAuth client file".to_string());
+                    }
+                    (ClientKind::Byo, Some(_)) => {}
+                    (_, Some(_)) => {
+                        return Err("names both a bundled client and a client file".to_string());
+                    }
+                    (_, None) => {}
+                }
+                match self.scope.as_str() {
+                    // Only a mirror asks for it, and only the desktop client can be
+                    // granted it.
+                    SCOPE_DRIVE
+                        if self.client.bundled()
+                            && !(self.mirror && self.client == ClientKind::BundledDesktop) =>
+                    {
+                        return Err("asks for full Drive access with a bundled client".to_string());
+                    }
+                    SCOPE_DRIVE | SCOPE_DRIVE_FILE => {}
+                    other => return Err(format!("uses unsupported scope {other:?}")),
+                }
+                if self.mirror && self.mode != RemoteMode::Plain {
+                    return Err("is a mirror of My Drive but not a plain remote".to_string());
+                }
+                if self.mirror && self.scope != SCOPE_DRIVE {
+                    return Err("is a mirror of My Drive without full Drive access".to_string());
+                }
             }
-            (ClientKind::Byo, Some(file)) if !file.is_absolute() => {
-                return Err("names a relative OAuth client file".to_string());
+            RemoteProviderKind::YandexDisk => {
+                if !valid_yandex_path(&self.folder_id) {
+                    return Err("names an invalid Yandex Disk folder path".to_string());
+                }
+                if self.mode != RemoteMode::Encrypted {
+                    return Err(
+                        "uses Yandex Disk with plain mode, which is unsupported".to_string()
+                    );
+                }
+                if self.mirror {
+                    return Err("cannot mirror My Drive on Yandex Disk".to_string());
+                }
+                match (self.client, &self.client_file) {
+                    (ClientKind::OAuthToken, None) => {}
+                    (ClientKind::OAuthToken, Some(_)) => {
+                        return Err("names both a direct OAuth token and a client file".to_string());
+                    }
+                    (ClientKind::Byo, None) => {
+                        return Err("names no OAuth client file".to_string());
+                    }
+                    (ClientKind::Byo, Some(file)) if !file.is_absolute() => {
+                        return Err("names a relative OAuth client file".to_string());
+                    }
+                    (ClientKind::Byo, Some(_)) => {}
+                    (ClientKind::BundledDesktop | ClientKind::BundledDevice, _) => {
+                        return Err("uses a bundled Google client with Yandex Disk".to_string());
+                    }
+                }
+                match self.scope.as_str() {
+                    SCOPE_YANDEX_DISK | SCOPE_YANDEX_APP_FOLDER => {}
+                    other => return Err(format!("uses unsupported Yandex Disk scope {other:?}")),
+                }
             }
-            (ClientKind::Byo, Some(_)) => {}
-            (_, Some(_)) => {
-                return Err("names both a bundled client and a client file".to_string());
-            }
-            (_, None) => {}
-        }
-        match self.scope.as_str() {
-            // Only a mirror asks for it, and only the desktop client can be
-            // granted it.
-            SCOPE_DRIVE
-                if self.client.bundled()
-                    && !(self.mirror && self.client == ClientKind::BundledDesktop) =>
-            {
-                return Err("asks for full Drive access with a bundled client".to_string());
-            }
-            SCOPE_DRIVE | SCOPE_DRIVE_FILE => {}
-            other => return Err(format!("uses unsupported scope {other:?}")),
-        }
-        if self.mirror && self.mode != RemoteMode::Plain {
-            return Err("is a mirror of My Drive but not a plain remote".to_string());
-        }
-        if self.mirror && self.scope != SCOPE_DRIVE {
-            return Err("is a mirror of My Drive without full Drive access".to_string());
         }
         match (self.mode, &self.token) {
             (RemoteMode::Encrypted, None) => {

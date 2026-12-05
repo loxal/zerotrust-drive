@@ -800,3 +800,48 @@ fn bundled_folder_paths_work_although_drive_file_hides_my_drive() {
         "{error}"
     );
 }
+
+#[test]
+fn yandex_remote_auth_flags_parse_and_accept_provider_aliases() {
+    match remote_command(&[
+        "remote",
+        "auth",
+        "--remote",
+        "yd",
+        "--provider",
+        "yandex",
+        "--token-file",
+        "/tmp/yd.token",
+        "--app-folder",
+        "--folder-path",
+        "Vault",
+    ]) {
+        RemoteCommand::Auth(args) => {
+            assert_eq!(args.remote, "yd");
+            assert_eq!(args.provider, Some(ProviderArg::Yandex));
+            assert_eq!(args.token_file.as_deref(), Some(Path::new("/tmp/yd.token")));
+            assert!(args.app_folder);
+            assert_eq!(args.folder_path.as_deref(), Some("Vault"));
+        }
+        other => panic!("{other:?}"),
+    }
+    match remote_command(&[
+        "remote",
+        "auth",
+        "--remote",
+        "yd2",
+        "--provider",
+        "yandex-disk",
+        "--client-file",
+        "/tmp/yandex-oauth.json",
+    ]) {
+        RemoteCommand::Auth(args) => {
+            assert_eq!(args.provider, Some(ProviderArg::Yandex));
+            assert_eq!(
+                args.client_file.as_deref(),
+                Some(Path::new("/tmp/yandex-oauth.json"))
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}

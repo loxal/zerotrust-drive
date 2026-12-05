@@ -71,6 +71,7 @@ struct HeldRemote {
 #[derive(Debug, Serialize, PartialEq)]
 struct Remote {
     name: String,
+    provider: Option<&'static str>,
     mode: Option<&'static str>,
     client: Option<&'static str>,
     scope: Option<String>,
@@ -542,6 +543,7 @@ fn remotes(paths: &Paths) -> Vec<Remote> {
                             .filter(|&n| n > 0),
                         held,
                         name,
+                        provider: Some(config.provider.as_str()),
                         // A mirror is a plain remote that syncs all of My Drive.
                         mode: Some(if config.mirror {
                             "mirror"
@@ -555,6 +557,7 @@ fn remotes(paths: &Paths) -> Vec<Remote> {
                 }
                 Err(error) => Remote {
                     name,
+                    provider: None,
                     mode: None,
                     client: None,
                     scope: None,
@@ -574,6 +577,7 @@ fn client_name(kind: ClientKind) -> &'static str {
         ClientKind::Byo => "byo",
         ClientKind::BundledDesktop => "bundled-desktop",
         ClientKind::BundledDevice => "bundled-device",
+        ClientKind::OAuthToken => "oauth-token",
     }
 }
 
@@ -686,8 +690,9 @@ impl Report {
                             )
                         });
                         out.push_str(&format!(
-                            "  {}: {}, {} client, scope {}, signed in {}{held}\n",
+                            "  {}: {}, {}, {} client, scope {}, signed in {}{held}\n",
                             remote.name,
+                            remote.provider.unwrap_or("?"),
                             remote.mode.unwrap_or("?"),
                             remote.client.unwrap_or("?"),
                             remote.scope.as_deref().unwrap_or("?"),
@@ -1506,5 +1511,43 @@ mod tests {
                 .any(|line| line.contains(&expected_local_cmd)),
             "{local_problems:?}"
         );
+    }
+
+    #[test]
+    fn doctor_reports_yandex_disk_remote_healthy_without_bundled_google_client_or_secrets() {
+        let dir = TestDir::new("doctor-yandex");
+        let paths = paths(&dir);
+        let name = RemoteName::parse("yd").unwrap();
+        let token = crate::remote::config::SealedToken::seal(
+            &name,
+            "strong-passphrase",
+            "y0_super_secret_token",
+            crate::remote::config::test_kdf(),
+        )
+        .unwrap();
+        let config = RemoteConfig::yandex_encrypted(
+            &name,
+            "yandex-user@yandex.ru",
+            "disk:/ZeroTrust Drive",
+            "disk:/ZeroTrust Drive",
+            &Issuer::yandex_token(false),
+            token,
+        );
+        config.save(&paths).unwrap();
+
+        let listed = remotes(&paths);
+        assert_eq!(listed.len(), 1);
+        let yd = &listed[0];
+        assert_eq!(yd.provider, Some("yandex-disk"));
+        assert_eq!(yd.mode, Some("encrypted"));
+        assert_eq!(yd.client, Some("oauth-token"));
+        assert!(yd.signed_in);
+        // Even without bundled Google clients, a Yandex remote reports no problem.
+        assert_eq!(remote_problem(yd, false, false), None);
+
+        let json = serde_json::to_string(yd).unwrap();
+        assert!(!json.contains("yandex-user@yandex.ru"));
+        assert!(!json.contains("y0_super_secret_token"));
+        assert!(!json.contains("ZeroTrust Drive"));
     }
 }

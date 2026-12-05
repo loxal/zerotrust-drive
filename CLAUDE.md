@@ -7,7 +7,8 @@
 FUSE-based encrypted overlay filesystem. Files are stored encrypted at rest using
 XChaCha20-Poly1305 AEAD with keys derived via Argon2id. Point `--encrypted-dir` at a
 Google Drive sync folder for transparent cloud backup of encrypted content, or keep it
-local and let `--remote` / `zdrive remote` replicate the ciphertext through the Drive API.
+local and let `--remote` / `zdrive remote` replicate the ciphertext through the Google
+Drive or Yandex Disk REST API.
 
 ## Build & Run
 
@@ -64,18 +65,21 @@ environment or prompts on `/dev/tty`.
 | `src/fault.rs` | Deterministic returned-error and test-only real-process kill injection at durability boundaries |
 | `src/migrate.rs` | Crash-safe v0→v1 on-disk format migration |
 | `src/rekey.rs` | Passphrase re-keying (keeps the drive salt; new passphrase → new key) |
-| `src/remote/mod.rs` | Native Drive API replication of v2 stores: typed `RemoteError`, private config/state file helpers |
-| `src/remote/cli.rs` | `zdrive remote auth\|push\|pull\|status\|verify`; never falls back to the demo passphrase |
-| `src/remote/remove.rs` | `zdrive remote remove`: forget a remote on this computer, optional `--revoke` (ends the grant for every install of the account) |
+| `src/remote/mod.rs` | Native cloud REST API replication of v2 stores: typed `RemoteError`, private config/state file helpers |
+| `src/remote/provider.rs` | Provider-neutral `RemoteProvider` trait, `RemoteFile`, `ProviderCapabilities`, `RetryPolicy`, and `UploadCheckpoint` |
+| `src/remote/cli.rs` | `zdrive remote auth\|push\|pull\|status\|verify` (Google Drive and Yandex Disk); never falls back to the demo passphrase |
+| `src/remote/remove.rs` | `zdrive remote remove`: forget a remote on this computer, optional `--revoke` (Google Drive; ends the grant for every install of the account) |
 | `src/remote/oauth.rs` | Installed-app OAuth: loopback redirect, PKCE S256, `state` check, `--no-browser` paste-back, device flow, bundled `drive.file` clients (build-time `ZDRIVE_GOOGLE_*` env; full scope only for a mirror, never through the device flow) or BYO full scope, token refresh with the issuing client |
-| `src/remote/config.rs` | `~/.config/zerotrust-drive/remotes/<name>.json`; refresh token sealed under an Argon2id key from the store passphrase |
-| `src/remote/gdrive.rs` | Blocking `ureq` Drive v3 client: GCRA pacer, jittered backoff, pre-generated ids, resumable uploads, md5 checks |
+| `src/remote/config.rs` | `~/.config/zerotrust-drive/remotes/<name>.json`; `provider` (`google-drive` default, or `yandex-disk`); token sealed under an Argon2id key from the store passphrase |
+| `src/remote/gdrive.rs` | Blocking `ureq` Drive v3 client (aws-lc-rs hybrid-PQC TLS): GCRA pacer, jittered backoff, pre-generated ids, resumable uploads, md5 checks |
+| `src/remote/yandex.rs` | Blocking `ureq` Yandex Disk REST v1 client implementing `RemoteProvider`: `OAuth` auth, `overwrite=false` uploads with 409 conflict mapping and 202 confirmation, paginated listings, Range downloads, permanent delete for leases |
 | `src/remote/format.rs` | Remote layout: marker, `_kdf.json` copy, append-only `packs/*.zpk`, `roots/*.zr`, `leases/` |
 | `src/remote/sync.rs` | Checkpointed push (packs first, root record last, fork/writer refusal), fast-forward pull, status, verify |
 | `src/remote/state.rs` | Per-replica sync state and resumable upload sessions under `~/.local/state/zerotrust-drive/` |
 | `src/remote/mount.rs` | `--remote` mount: catch-up pull, replicator thread, 60 s remote-head watcher, read-only latch, final push (exit 75) |
-| `src/remote/lease.rs` | Advisory writer leases (random replica id, heartbeat); fork detection stays the guarantee |
+| `src/remote/lease.rs` | Advisory writer leases (random replica id, heartbeat; properties on Drive, JSON-body + delete on Yandex Disk); fork detection stays the guarantee |
 | `src/remote/fake.rs` | In-process fake Drive server with fault injection for the hermetic suite |
+| `src/remote/yandex_fake.rs` | In-process fake Yandex Disk REST server with fault injection and end-to-end hermetic tests |
 | `src/remote/crash_tests.rs` | Subprocess SIGKILL matrix at every push and pull checkpoint |
 | `tests/live_fuse.rs` | Opt-in Linux live-mount tests: signals unmount, flush and exit 0; a busy mount keeps serving, and under `--service` retries the unmount by itself |
 | `tests/fixtures/format/` | Committed v1/v2 stores pinning the on-disk format (with KATs in `crypto.rs`) |

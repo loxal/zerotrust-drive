@@ -19,13 +19,15 @@ use crate::prompt::{Prompter, TerminalReader};
 use crate::service::definition::{self, Definition, Instance};
 
 use super::RemoteError;
-use super::config::{Paths, RemoteConfig, RemoteMode, RemoteName};
+use super::config::{Paths, RemoteConfig, RemoteMode, RemoteName, RemoteProviderKind};
 use super::gdrive::http_agent;
 use super::oauth::{self, Revocation};
 use super::state;
 
 /// Where a Google account lists and revokes the apps it signed in to.
 const PERMISSIONS_URL: &str = "https://myaccount.google.com/permissions";
+/// Where a Yandex account lists and revokes the apps it signed in to.
+const YANDEX_PERMISSIONS_URL: &str = "https://id.yandex.com/security/access";
 const NO_TERMINAL: &str =
     "remote remove asks for confirmation on a terminal; add --yes to remove without asking";
 
@@ -247,6 +249,14 @@ impl Found {
                 "remote {name}: plain mirror of the My Drive of {}",
                 config.account
             )),
+            Config::Valid(config) if config.provider == RemoteProviderKind::YandexDisk => {
+                lines.push(format!(
+                    "remote {name}: {} Yandex Disk folder {:?} of {}",
+                    config.mode.as_str(),
+                    config.folder_hint,
+                    config.account,
+                ));
+            }
             Config::Valid(config) => {
                 lines.push(format!(
                     "remote {name}: {} Google Drive folder {:?} of {}, https://drive.google.com/drive/folders/{}",
@@ -274,9 +284,15 @@ impl Found {
                 self.unsent_packs
             ));
         }
+        let is_yandex = matches!(
+            &self.config,
+            Config::Valid(config) if config.provider == RemoteProviderKind::YandexDisk
+        );
         lines.push(
             if mirror {
                 "it keeps the local mirror folder and everything on Google Drive; the folder simply stops syncing"
+            } else if is_yandex {
+                "it keeps every local store and everything on Yandex Disk; delete the remote folder on Yandex Disk yourself once you no longer need it"
             } else {
                 "it keeps every local store and plain folder, and everything on Google Drive; move the Drive folder to the Drive bin yourself once you no longer need it"
             }
@@ -303,6 +319,10 @@ impl Found {
                 }
                 lines.push(warning);
             }
+        } else if is_yandex {
+            lines.push(format!(
+                "the Yandex Disk token stays valid: revoke access at {YANDEX_PERMISSIONS_URL}"
+            ));
         } else {
             lines.push(format!(
                 "the Google sign-in stays valid: revoke zdrive at {PERMISSIONS_URL}, or remove with --revoke"
@@ -377,6 +397,9 @@ fn sharing_account(paths: &Paths, name: &RemoteName, config: &RemoteConfig) -> V
                 return None;
             }
             let theirs = RemoteConfig::load(paths, &other).ok()?;
+            if theirs.provider != config.provider {
+                return None;
+            }
             let same_client = (config.client.bundled() && theirs.client.bundled())
                 || (config.client == theirs.client && config.client_file == theirs.client_file);
             (!config.account.is_empty()
@@ -426,6 +449,11 @@ fn credential(
         Config::Invalid(error) => return Err(cannot(error.clone())),
         Config::Missing => return Err(cannot("it is not configured".to_string())),
     };
+    if config.provider == RemoteProviderKind::YandexDisk {
+        return Err(format!(
+            "Yandex Disk does not support --revoke here; remove remote {name} without --revoke, then revoke access at {YANDEX_PERMISSIONS_URL}"
+        ));
+    }
     let passphrase = match config.mode {
         RemoteMode::Encrypted => Some(operator.passphrase().map_err(cannot)?),
         RemoteMode::Plain => None,
@@ -1018,5 +1046,46 @@ mod tests {
         );
         let mut operator = TerminalOperator::new(None, true, None).unwrap();
         assert_eq!(operator.confirm("remove?"), Ok(true));
+    }
+
+    #[test]
+    fn yandex_remote_removes_cleanly_and_refuses_revoke_without_deleting() {
+        let fixture = Fixture::new("remove-yandex");
+        let name = RemoteName::parse("yd").unwrap();
+        let token = SealedToken::seal(&name, PASSPHRASE, "y0_secret", config::test_kdf()).unwrap();
+        RemoteConfig::yandex_encrypted(
+            &name,
+            "tester-yandex",
+            "disk:/ZeroTrust Drive",
+            "disk:/ZeroTrust Drive",
+            &Issuer::yandex_token(false),
+            token,
+        )
+        .save(&fixture.paths)
+        .unwrap();
+
+        // --revoke on Yandex Disk refuses cleanly and preserves the config.
+        let noop_revoke = |_: &str| Ok(Revocation::Revoked);
+        let mut op = Scripted::new(&[true], Some(PASSPHRASE));
+        let (result, _) = fixture.remove(&name, Some(&noop_revoke), &mut op);
+        let err = result.unwrap_err();
+        assert!(
+            err.contains("Yandex Disk does not support --revoke"),
+            "{err}"
+        );
+        assert!(fixture.paths.remote_config(&name).exists());
+
+        // Without --revoke, removal describes Yandex Disk (no Google Drive URL) and deletes config.
+        let mut op = Scripted::new(&[true], None);
+        let (result, notes) = fixture.remove(&name, None, &mut op);
+        assert!(result.is_ok(), "{result:?}");
+        assert!(
+            notes
+                .iter()
+                .any(|line| line.contains("Yandex Disk folder")
+                    && !line.contains("drive.google.com")),
+            "{notes:?}"
+        );
+        assert!(!fixture.paths.remote_config(&name).exists());
     }
 }

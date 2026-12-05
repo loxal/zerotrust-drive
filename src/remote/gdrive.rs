@@ -21,8 +21,7 @@ use serde::de::DeserializeOwned;
 use ureq::http::Response;
 use ureq::{Body, RequestExt};
 
-use super::format::MARKER_NAME;
-use super::format::valid_file_id;
+use super::format::{MARKER_NAME, valid_gdrive_id};
 pub(crate) use super::provider::{
     ProviderCapabilities, RemoteFile, RemoteProvider, RetryPolicy, UploadCheckpoint,
 };
@@ -83,13 +82,13 @@ pub(crate) trait TokenSource: Send + Sync {
     fn fetch(&self, agent: &ureq::Agent) -> Result<(String, Duration), RemoteError>;
 }
 
-struct Pacer {
+pub(crate) struct Pacer {
     next_any: Mutex<Instant>,
     next_write: Mutex<Instant>,
 }
 
 impl Pacer {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let now = Instant::now();
         Self {
             next_any: Mutex::new(now),
@@ -139,7 +138,12 @@ impl Pacer {
         deadline.is_none_or(|limit| Instant::now() < limit)
     }
 
-    fn wait(&self, policy: &RetryPolicy, write: bool, deadline: Option<Instant>) -> bool {
+    pub(crate) fn wait(
+        &self,
+        policy: &RetryPolicy,
+        write: bool,
+        deadline: Option<Instant>,
+    ) -> bool {
         if write && !Self::reserve(&self.next_write, policy.write_interval, 1, deadline) {
             return false;
         }
@@ -611,7 +615,7 @@ pub(crate) fn http_agent() -> ureq::Agent {
     http_agent_config().build().new_agent()
 }
 
-fn http_agent_with_deadline(deadline: Arc<Mutex<Option<Instant>>>) -> ureq::Agent {
+pub(crate) fn http_agent_with_deadline(deadline: Arc<Mutex<Option<Instant>>>) -> ureq::Agent {
     http_agent_config()
         .middleware(DeadlineMiddleware(deadline))
         .build()
@@ -627,11 +631,11 @@ fn origin(url: &str) -> Option<&str> {
     Some(&url[..scheme.len() + 3 + end])
 }
 
-fn header<'a>(response: &'a Response<Body>, name: &str) -> Option<&'a str> {
+pub(crate) fn header<'a>(response: &'a Response<Body>, name: &str) -> Option<&'a str> {
     response.headers().get(name)?.to_str().ok()
 }
 
-fn retry_after(response: &Response<Body>) -> Option<Duration> {
+pub(crate) fn retry_after(response: &Response<Body>) -> Option<Duration> {
     header(response, "retry-after")?
         .trim()
         .parse::<u64>()
@@ -704,7 +708,7 @@ fn classify(op: &str, result: Result<Response<Body>, ureq::Error>) -> Outcome {
 
 /// Telemetry class of an operation label; labels never carry names or ids.
 /// The first matching keyword wins, so the specific ones come first.
-fn request_class(op: &str) -> RequestClass {
+pub(crate) fn request_class(op: &str) -> RequestClass {
     const CLASSES: [(&str, RequestClass); 12] = [
         ("update file content", RequestClass::Upload),
         ("update file", RequestClass::Update),
@@ -727,7 +731,7 @@ fn request_class(op: &str) -> RequestClass {
 
 /// The token source reports errors rather than statuses: a rejected grant is
 /// a 4xx answer and a transport or availability failure counts as network.
-fn token_status<T>(fetched: &Result<T, RemoteError>) -> Option<u16> {
+pub(crate) fn token_status<T>(fetched: &Result<T, RemoteError>) -> Option<u16> {
     match fetched {
         Ok(_) => Some(200),
         Err(RemoteError::Network(_)) => None,
@@ -769,7 +773,7 @@ fn utc_minute(time: &str) -> String {
 }
 
 fn require_id(id: &str) -> Result<(), RemoteError> {
-    if valid_file_id(id) {
+    if valid_gdrive_id(id) {
         Ok(())
     } else {
         Err(RemoteError::Protocol(format!(
@@ -1345,7 +1349,7 @@ impl GoogleDrive {
                     .query("type", "files")
                     .call()
             })?;
-        if generated.ids.len() != count || !generated.ids.iter().all(|id| valid_file_id(id)) {
+        if generated.ids.len() != count || !generated.ids.iter().all(|id| valid_gdrive_id(id)) {
             return Err(RemoteError::Protocol(
                 "generateIds returned an unexpected id list".to_string(),
             ));

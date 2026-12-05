@@ -118,13 +118,47 @@ impl Marker {
     }
 }
 
-/// Provider file ids are opaque but never need quoting in queries or paths.
-pub(crate) fn valid_file_id(id: &str) -> bool {
+/// Google Drive file ids are opaque and never need quoting in queries or paths.
+pub(crate) fn valid_gdrive_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 256
         && id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+/// Canonical Yandex Disk resource paths begin with `disk:/` or `app:/` and
+/// contain no traversal segments, empty segments, backslashes, or control
+/// characters.
+pub(crate) fn valid_yandex_path(path: &str) -> bool {
+    if path.len() > 1024 || path.chars().any(char::is_control) {
+        return false;
+    }
+    let Some(rest) = path
+        .strip_prefix("disk:/")
+        .or_else(|| path.strip_prefix("app:/"))
+    else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    if rest.starts_with('/') || rest.ends_with('/') {
+        return false;
+    }
+    rest.split('/').all(|segment| {
+        !segment.is_empty()
+            && segment.len() <= 255
+            && segment != "."
+            && segment != ".."
+            && !segment.contains('\\')
+    })
+}
+
+/// Provider file ids accepted in remote markers and replica state: either a
+/// Google-style opaque identifier or a canonical Yandex Disk path.
+pub(crate) fn valid_file_id(id: &str) -> bool {
+    valid_gdrive_id(id) || valid_yandex_path(id)
 }
 
 pub(crate) fn pack_name(md5: &[u8; 16], size: u64) -> String {
