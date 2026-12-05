@@ -704,35 +704,24 @@ fn update_digest_stream(hasher: &mut Blake2s256, identity: &ObjectIdentity) {
 
 fn build_bucket_ranges(histogram: &[usize; 256], chunk_limit: usize) -> Vec<(u128, u128, usize)> {
     let mut ranges = Vec::new();
-    let mut start_byte: Option<usize> = None;
+    let mut start_byte = 0usize;
     let mut current_count = 0usize;
     for (byte, &count) in histogram.iter().enumerate() {
         if count == 0 {
             continue;
         }
-        match start_byte {
-            None => {
-                start_byte = Some(byte);
-                current_count = count;
-            }
-            Some(start) => {
-                if current_count.saturating_add(count) <= chunk_limit {
-                    current_count += count;
-                } else {
-                    let lo = (start as u128) << 120;
-                    let hi = (((byte - 1) as u128) << 120) | ((1u128 << 120) - 1);
-                    ranges.push((lo, hi, current_count));
-                    start_byte = Some(byte);
-                    current_count = count;
-                }
-            }
+        if current_count > 0 && current_count.saturating_add(count) > chunk_limit {
+            let lo = (start_byte as u128) << 120;
+            let hi = (((byte - 1) as u128) << 120) | ((1u128 << 120) - 1);
+            ranges.push((lo, hi, current_count));
+            start_byte = byte;
+            current_count = count;
+        } else {
+            current_count = current_count.saturating_add(count);
         }
     }
-    if let Some(start) = start_byte {
-        let lo = (start as u128) << 120;
-        let hi = u128::MAX;
-        ranges.push((lo, hi, current_count));
-    }
+    let lo = (start_byte as u128) << 120;
+    ranges.push((lo, u128::MAX, current_count));
     ranges
 }
 
@@ -1224,23 +1213,35 @@ fn collect_live_walk_with_budget(
         walker.walk_live(file_root, ExpectedObject::FileRoot(size))?;
     }
 
-    // Honor replica-local retention window from `_tip.age` (if configured).
-    if let Some(window) = ledger_tip.and_then(|tip| tip.retained_prior_window) {
-        let active_ckpt = active_origin_checkpoint(base_path, key, &current)?.ok_or_else(|| {
-            io_invalid("v2 ledger retained_prior_window exists without an active origin checkpoint")
-        })?;
-        if window.head_generation != active_ckpt.prior_head
-            || window.head_number != active_ckpt.prior_head_number
-        {
+    // Verify ledger tip lineage matches the canonical store root and honor
+    // any replica-local retention window from `_tip.age`.
+    if let Some(tip) = ledger_tip {
+        if tip.lineage_id != current.lineage_id {
             return Err(io_invalid(
-                "v2 ledger retained_prior_window head disagrees with active origin checkpoint",
+                "v2 evidence ledger tip lineage disagrees with canonical store root",
             ));
         }
-        walker.walk_generation_chain_until(
-            window.head_generation,
-            true,
-            Some((window.floor_generation, window.floor_number)),
-        )?;
+        if let Some(window) = tip.retained_prior_window {
+            let active_ckpt = active_origin_checkpoint(base_path, key, &current)?.ok_or_else(
+                || {
+                    io_invalid(
+                        "v2 ledger retained_prior_window exists without an active origin checkpoint",
+                    )
+                },
+            )?;
+            if window.head_generation != active_ckpt.prior_head
+                || window.head_number != active_ckpt.prior_head_number
+            {
+                return Err(io_invalid(
+                    "v2 ledger retained_prior_window head disagrees with active origin checkpoint",
+                ));
+            }
+            walker.walk_generation_chain_until(
+                window.head_generation,
+                true,
+                Some((window.floor_generation, window.floor_number)),
+            )?;
+        }
     }
 
     let expectations = std::mem::take(&mut walker.expectations);
@@ -5265,5 +5266,97 @@ mod tests {
         }
 
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn streaming_gc_bucket_ranges_cover_full_keyspace_without_gaps() {
+        let empty = [0usize; 256];
+        let empty_ranges = build_bucket_ranges(&empty, 4);
+        assert_eq!(empty_ranges, vec![(0, u128::MAX, 0)]);
+
+        // Leading zero prefix bytes must still be included in the first bucket
+        // so an object appearing between Pass 0 and Pass 1 cannot be skipped.
+        let mut hist = [0usize; 256];
+        hist[0x20] = 3;
+        hist[0x80] = 3;
+        let ranges = build_bucket_ranges(&hist, 4);
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(ranges[0].0, 0);
+        assert_eq!(ranges[0].1 + 1, ranges[1].0);
+        assert_eq!(ranges[1].1, u128::MAX);
+
+        // Verify for_each_object_streaming still sees an object in prefix 0x00
+        // even when Pass 0 histogram reported 0 for prefix 0x00.
+        let (directory, key, _, _) = create_store("streaming-leading-zero-coverage");
+        let objects_dir = selected_object_directory(&directory)
+            .unwrap()
+            .join(OBJECTS_DIRECTORY);
+        let low_id = [0x00u8; 16];
+        let low_name = object_name(&low_id);
+        let ct =
+            encrypt_bytes(&key, b"low-prefix", &object_aad(ObjectKind::Data, &low_id)).unwrap();
+        fs::write(objects_dir.join(&low_name), ct).unwrap();
+
+        let mut seen = HashSet::new();
+        for_each_object_streaming(&objects_dir, None, &hist, 4, |id, _| {
+            seen.insert(id.reference.id);
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            seen.contains(&low_id),
+            "streaming scan must cover prefix 0x00 even when Pass 0 histogram was 0 there"
+        );
+
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn gc_preview_refuses_ledger_tip_from_different_lineage() {
+        // Two independent stores sharing the same KDF params and passphrase
+        // (same key and KDF fingerprint) but different random lineage_ids.
+        let (store_a, _, _, _) = create_store("gc-ledger-lineage-a");
+        let (store_b, _, _, _) = create_store("gc-ledger-lineage-b");
+        ledger::compact_v2(
+            &store_a,
+            PASSPHRASE,
+            ledger::CompactOptions {
+                keep_generations: 0,
+                evidence_only: true,
+                allow_behind_remote: false,
+            },
+        )
+        .unwrap();
+
+        // Transplant store A's authenticated ledger into store B.
+        fn copy_dir_recursive(src: &Path, dst: &Path) {
+            fs::create_dir_all(dst).unwrap();
+            for entry in fs::read_dir(src).unwrap() {
+                let entry = entry.unwrap();
+                let from = entry.path();
+                let to = dst.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy_dir_recursive(&from, &to);
+                } else {
+                    fs::copy(&from, &to).unwrap();
+                }
+            }
+        }
+        let ledger_a = selected_object_directory(&store_a)
+            .unwrap()
+            .join(ledger::LEDGER_DIRECTORY);
+        let ledger_b = selected_object_directory(&store_b)
+            .unwrap()
+            .join(ledger::LEDGER_DIRECTORY);
+        copy_dir_recursive(&ledger_a, &ledger_b);
+
+        let err = gc_preview(&store_b, PASSPHRASE).unwrap_err();
+        assert!(
+            err.contains("lineage disagrees"),
+            "expected lineage mismatch refusal, got: {err}"
+        );
+
+        fs::remove_dir_all(store_a).unwrap();
+        fs::remove_dir_all(store_b).unwrap();
     }
 }
