@@ -892,6 +892,32 @@ signal, so it retries the unmount every second by itself until the file is close
 received before the drive is mounted, for example at the passphrase prompt, restores the terminal
 and terminates as usual.
 
+### Offline v2 compaction (`--compact-v2`)
+
+While mounted, active `_zdrive-v2/evidence/` entries are automatically folded into a hash-chained,
+AEAD-authenticated replica-local evidence ledger (`_zdrive-v2/ledger/`) once the watermark (4,096
+entries) is reached, moving retired per-transaction evidence into `_zdrive-v2/ledger/archive/`
+without unlinking any file.
+
+To bound generation lineage growth and make superseded pre-checkpoint generations eligible for
+reversible offline GC quarantine, unmount the store everywhere, pause cloud sync, and run:
+
+    zerotrust-drive --encrypted-dir /fully/local/store --compact-v2 --confirm-sync-paused
+
+Optional flags for `--compact-v2`:
+
+- `--keep-generations N`: keep the last `N` pre-checkpoint generations protected in local GC via
+  the replica-local ledger tip (default `0`).
+- `--evidence-only`: fold and archive completed evidence into `_zdrive-v2/ledger/` without
+  advancing `_root.age` or publishing an origin checkpoint (also rescues a store that exceeded
+  250,000 active evidence entries on an older binary).
+- `--allow-behind-remote`: allow compacting past generations not yet confirmed pushed to a locally
+  tracked remote.
+
+Multi-device remote users should upgrade `zdrive` on all replicas before running `--compact-v2`,
+because older binaries intentionally fail closed on origin-checkpoint generations and
+`_zdrive-v2/ledger/`.
+
 ### Offline v2 orphan quarantine
 
 Unmount the store everywhere, wait for every provider to report synchronization complete, make an
@@ -928,10 +954,13 @@ encrypted backing store or persist GC state. This collector does not retire comm
 or recognized conflict/recovery evidence, and it cannot prove that a remote provider replica is
 current.
 
-GC uses one shared 250,000-entry budget across immutable-object and namespace inventory, ready
-controls, normal-write and migration evidence, migration receipts, GC operations, controls, and
-quarantines. Its authenticated plan ciphertext is capped at 64 MiB; preview refuses an oversized
-scan or plan before creating GC state.
+GC uses a 250,000-entry budget across metadata and control directories (namespace, ready controls,
+active uncompacted evidence, migration receipts, GC operations, controls, quarantines, and ledger
+metadata), while scanning immutable objects in `_zdrive-v2/objects/` in bounded prefix-bucketed
+streaming passes (at most 65,536 objects in RAM per pass). New plans use `gc_version = 2`
+digest-anchored summaries and cap each batch to 50,000 orphan candidates (64 MiB ciphertext cap);
+when more orphans exist, preview reports the total and subsequent `--gc-v2` + `--gc-v2-quarantine`
+runs process the remaining batches. Legacy `gc_version = 1` plans remain readable and restorable.
 
 ### Passphrase
 

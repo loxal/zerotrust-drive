@@ -38,7 +38,7 @@ environment or prompts on `/dev/tty`.
 - **Decrypted mount**: `~/z.drive/` (FUSE mount; v2 file I/O is chunked, while legacy v1 open files are RAM-backed)
 - **Index**: v2 stores an immutable encrypted metadata snapshot referenced through an authenticated generation and `_root.age`; v1 uses mutable `_index.age`. Both describe the directory tree, permissions, sizes, timestamps, and opaque backing references.
 - **KDF metadata**: `_kdf.json` (plaintext, salts are not secret) holds the per-drive Argon2id salt + cost params. Its presence marks a v1 (0.7+) drive
-- **On-disk format**: v2 = immutable XChaCha20-Poly1305 chunks and sparse copy-on-write trees, immutable metadata generations, and an authenticated root switched last by atomic exchange/no-replace. V1 reads remain supported and explicit `--migrate-v2` is resumable without deleting the source. V1 = Argon2id + XChaCha20-Poly1305 whole-file blobs. V0 (pre-0.7) = legacy KDF + ChaCha20-Poly1305; upgrade it first with `--migrate-format`.
+- **On-disk format**: v2 = immutable XChaCha20-Poly1305 chunks and sparse copy-on-write trees, immutable metadata generations (with optional `OriginCheckpoint` lineage compaction via `--compact-v2`), a replica-local hash-chained authenticated evidence ledger (`_zdrive-v2/ledger/`), and an authenticated root switched last by atomic exchange/no-replace. Offline `--gc-v2` streams objects in bounded prefix-bucketed passes and emits digest-anchored `gc_version = 2` plans. V1 reads remain supported and explicit `--migrate-v2` is resumable without deleting the source. V1 = Argon2id + XChaCha20-Poly1305 whole-file blobs. V0 (pre-0.7) = legacy KDF + ChaCha20-Poly1305; upgrade it first with `--migrate-format`.
 - **Memory**: normal v2 read, write, and flush memory is bounded independently of complete file size. A mount-wide overlay coalesces at most sixteen dirty 4 MiB slots and tracks at most 256 dirty inodes before pressure flush. V1 reads/writes and the one-time v1 migration still authenticate a complete legacy blob in memory.
 
 ## Key Files
@@ -58,7 +58,8 @@ environment or prompts on `/dev/tty`.
 | `src/fs.rs` | FUSE filesystem + encrypted directory index (InodeEntry tree) |
 | `src/crypto.rs` | Argon2id KDF + XChaCha20-Poly1305 encrypt/decrypt (+ retained v0 legacy readers for migration) |
 | `src/v2.rs` | Immutable chunk/tree objects, copy-on-write generations, authenticated root-last commit and recovery |
-| `src/v2_gc.rs` | Evidence-aware offline v2 preview, reversible quarantine/restore, and authenticated refusal for disabled physical purge |
+| `src/v2_gc.rs` | Evidence-aware offline v2 streaming preview (`gc_version = 2` digest-anchored plans), reversible quarantine/restore, and authenticated refusal for disabled physical purge |
+| `src/v2_ledger.rs` | Authenticated replica-local evidence ledger (online auto-fold, non-destructive archive moves) and offline `--compact-v2` origin-checkpoint compaction |
 | `src/v2_migrate.rs` | Explicit resumable v1-to-v2 migration with authenticated plan and per-file receipts |
 | `src/fault.rs` | Deterministic returned-error and test-only real-process kill injection at durability boundaries |
 | `src/migrate.rs` | Crash-safe v0→v1 on-disk format migration |

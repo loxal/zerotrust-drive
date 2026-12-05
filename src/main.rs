@@ -106,7 +106,7 @@ struct Cli {
     /// backing store. The printed plan ID is required for quarantine.
     #[arg(
         long,
-        conflicts_with_all = ["gc_v2_quarantine", "gc_v2_restore", "gc_v2_purge"]
+        conflicts_with_all = ["gc_v2_quarantine", "gc_v2_restore", "gc_v2_purge", "compact_v2"]
     )]
     gc_v2: bool,
 
@@ -115,7 +115,7 @@ struct Cli {
     #[arg(
         long,
         value_name = "PLAN_ID",
-        conflicts_with_all = ["gc_v2", "gc_v2_restore", "gc_v2_purge"]
+        conflicts_with_all = ["gc_v2", "gc_v2_restore", "gc_v2_purge", "compact_v2"]
     )]
     gc_v2_quarantine: Option<String>,
 
@@ -124,7 +124,7 @@ struct Cli {
     #[arg(
         long,
         value_name = "PLAN_ID",
-        conflicts_with_all = ["gc_v2", "gc_v2_quarantine", "gc_v2_purge"]
+        conflicts_with_all = ["gc_v2", "gc_v2_quarantine", "gc_v2_purge", "compact_v2"]
     )]
     gc_v2_restore: Option<String>,
 
@@ -134,12 +134,40 @@ struct Cli {
     #[arg(
         long,
         value_name = "PLAN_ID",
-        conflicts_with_all = ["gc_v2", "gc_v2_quarantine", "gc_v2_restore"]
+        conflicts_with_all = ["gc_v2", "gc_v2_quarantine", "gc_v2_restore", "compact_v2"]
     )]
     gc_v2_purge: Option<String>,
 
+    /// Offline v2 compaction: publishes an authenticated origin-checkpoint
+    /// generation (unless --evidence-only) and folds completed evidence into
+    /// the authenticated evidence ledger without unlinking any file.
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "rekey", "continue_rekey", "migrate_format", "migrate_v2",
+            "gc_v2", "gc_v2_quarantine", "gc_v2_restore", "gc_v2_purge",
+            "remote",
+        ]
+    )]
+    compact_v2: bool,
+
+    /// With --compact-v2: retain the last N prior generations in local GC
+    /// protection via the replica-local ledger tip (default: 0).
+    #[arg(long, value_name = "N", default_value_t = 0, requires = "compact_v2")]
+    keep_generations: u64,
+
+    /// With --compact-v2: fold and archive completed evidence into the ledger
+    /// without advancing _root.age or creating an origin checkpoint.
+    #[arg(long, requires = "compact_v2", conflicts_with = "keep_generations")]
+    evidence_only: bool,
+
+    /// With --compact-v2: allow compacting past generations not yet confirmed
+    /// pushed to a locally tracked remote.
+    #[arg(long, requires = "compact_v2")]
+    allow_behind_remote: bool,
+
     /// Confirm that synchronization is paused on every device for a mutating
-    /// v2 GC operation. Preview never requires this acknowledgement.
+    /// v2 GC or compaction operation. Preview never requires this acknowledgement.
     #[arg(long)]
     confirm_sync_paused: bool,
 
@@ -159,7 +187,7 @@ struct Cli {
         conflicts_with_all = [
             "rekey", "continue_rekey", "migrate_format", "migrate_v2",
             "gc_v2", "gc_v2_quarantine", "gc_v2_restore", "gc_v2_purge",
-            "confirm_sync_paused", "allow_default_passphrase",
+            "compact_v2", "confirm_sync_paused", "allow_default_passphrase",
         ]
     )]
     remote: Option<String>,
@@ -849,11 +877,12 @@ fn main() {
     let maintenance = cli.migrate_format
         || cli.migrate_v2
         || gc_requested_early
+        || cli.compact_v2
         || cli.rekey
         || cli.continue_rekey;
     // Before telemetry starts, so its start record names the backend that
-    // actually serves. Migration and GC never mount.
-    let mounts = !(cli.migrate_format || cli.migrate_v2 || gc_requested_early);
+    // actually serves. Migration, compaction and GC never mount.
+    let mounts = !(cli.migrate_format || cli.migrate_v2 || gc_requested_early || cli.compact_v2);
     let backend = if mounts {
         fskit::select(cli.fuse_backend)
             .unwrap_or_else(|e| refusal::exit(Failure::refused(refusal::Class::Backend, e)))
@@ -880,8 +909,10 @@ fn main() {
         cli.gc_v2_quarantine.is_some() || cli.gc_v2_restore.is_some() || cli.gc_v2_purge.is_some();
     let gc_requested = cli.gc_v2 || gc_mutation_requested;
     let rekey_requested = cli.rekey || cli.continue_rekey;
-    if cli.confirm_sync_paused && !gc_mutation_requested {
-        exit_with_error("--confirm-sync-paused is accepted only with a mutating v2 GC operation");
+    if cli.confirm_sync_paused && !gc_mutation_requested && !cli.compact_v2 {
+        exit_with_error(
+            "--confirm-sync-paused is accepted only with a mutating v2 GC or --compact-v2 operation",
+        );
     }
     let expanded_base = match &cli.encrypted_dir {
         Some(path) => expand_home_from_env(path).unwrap_or_else(|e| exit_with_error(e)),
@@ -902,16 +933,16 @@ fn main() {
         .unwrap_or_else(|e| exit_with_error(e));
     let expanded_mountpoint =
         expand_home_from_env(&cli.decrypted_dir).unwrap_or_else(|e| exit_with_error(e));
-    if !cli.migrate_format && !cli.migrate_v2 && !gc_requested {
+    if !cli.migrate_format && !cli.migrate_v2 && !gc_requested && !cli.compact_v2 {
         // Catch direct nesting before creating either directory. Canonical
         // validation below repeats the check to cover symlinks and `..`.
         ensure_disjoint_paths(&expanded_base, &expanded_mountpoint)
             .unwrap_or_else(|e| refusal::exit(Failure::refused(refusal::Class::MountPoint, e)));
     }
-    let display_base_path = if gc_requested {
+    let display_base_path = if gc_requested || cli.compact_v2 {
         std::fs::canonicalize(&expanded_base).unwrap_or_else(|error| {
             exit_with_error(format!(
-                "failed to open existing encrypted storage directory {} for offline GC: {error}",
+                "failed to open existing encrypted storage directory {} for offline maintenance: {error}",
                 expanded_base.display()
             ))
         })
@@ -919,7 +950,7 @@ fn main() {
         create_and_canonicalize(&expanded_base, "encrypted storage directory")
             .unwrap_or_else(|e| exit_with_error(e))
     };
-    let mountpoint = if cli.migrate_format || cli.migrate_v2 || gc_requested {
+    let mountpoint = if cli.migrate_format || cli.migrate_v2 || gc_requested || cli.compact_v2 {
         expanded_mountpoint
     } else {
         let canonical_mountpoint =
@@ -1008,8 +1039,12 @@ fn main() {
         .unwrap_or_else(|e| exit_with_error(format!("cannot inspect encrypted index: {e}")));
     let root_exists = fs::backing_entry_exists(&root_path)
         .unwrap_or_else(|e| exit_with_error(format!("cannot inspect encrypted v2 root: {e}")));
-    let creating_store =
-        !index_exists && !root_exists && !cli.migrate_format && !cli.migrate_v2 && !gc_requested;
+    let creating_store = !index_exists
+        && !root_exists
+        && !cli.migrate_format
+        && !cli.migrate_v2
+        && !gc_requested
+        && !cli.compact_v2;
     let passphrase = match &prepared_remote {
         Some(prepared) => prepared.passphrase().to_string(),
         None => {
@@ -1108,6 +1143,14 @@ fn main() {
                     preview.preserved_unidentified_bytes
                 );
             }
+            if preview.has_more_candidates {
+                eprintln!(
+                    "zerotrust-drive: showing first {} of {} orphan candidates ({} total ciphertext bytes); run quarantine and preview again for the remaining batches",
+                    preview.candidate_objects,
+                    preview.total_candidate_objects,
+                    preview.total_candidate_bytes
+                );
+            }
             for name in preview.candidate_names.iter().take(100) {
                 eprintln!("zerotrust-drive: candidate {name}");
             }
@@ -1159,6 +1202,70 @@ fn main() {
             exit_with_error(error);
         }
         unreachable!("gc_requested requires one GC action");
+    }
+
+    if cli.compact_v2 {
+        if cli.migrate_format || cli.migrate_v2 || rekey_requested {
+            exit_with_error(
+                "offline v2 compaction cannot be combined with migration, mounting, or passphrase rotation",
+            );
+        }
+        ensure_recovery_manifest_cleared(&base_path, "_rekey.manifest")
+            .unwrap_or_else(|e| exit_with_error(e));
+        ensure_recovery_manifest_cleared(&base_path, "_migrate.manifest")
+            .unwrap_or_else(|e| exit_with_error(e));
+        for lock_name in ["_rekey.lock", "_migrate.lock"] {
+            if fs::backing_entry_exists(&base_path.join(lock_name))
+                .unwrap_or_else(|e| exit_with_error(format!("inspect {lock_name}: {e}")))
+            {
+                exit_with_error(format!(
+                    "{lock_name} exists; preserve the possible local or foreign maintenance owner and do not run compaction"
+                ));
+            }
+        }
+        if v2_migrate::migration_pending(&base_path).unwrap_or_else(|e| exit_with_error(e)) {
+            exit_with_error(
+                "v1-to-v2 migration is pending; resume it before running offline compaction",
+            );
+        }
+        if !cli.confirm_sync_paused {
+            exit_with_error(
+                "--compact-v2 requires --confirm-sync-paused after pausing synchronization on every device",
+            );
+        }
+        drive_operation_lock
+            .revalidate()
+            .unwrap_or_else(|e| exit_with_error(e));
+        let report = v2::compact_v2(
+            &base_path,
+            &passphrase,
+            v2::CompactOptions {
+                keep_generations: cli.keep_generations,
+                evidence_only: cli.evidence_only,
+                allow_behind_remote: cli.allow_behind_remote,
+            },
+        )
+        .unwrap_or_else(|e| exit_with_error(e));
+        let checkpoint_summary = if report.checkpoint_created {
+            format!(
+                "published origin checkpoint at generation {}",
+                report.head_generation
+            )
+        } else {
+            format!(
+                "kept head at generation {} (active origin {})",
+                report.head_generation, report.active_origin_generation
+            )
+        };
+        let retention_summary = match report.retained_prior_window {
+            Some((floor, head)) => format!("; retaining prior generations {floor}..={head} for GC"),
+            None => String::new(),
+        };
+        eprintln!(
+            "zerotrust-drive: v2 compaction complete: {checkpoint_summary}; folded {} transactions ({} files moved to ledger archive in {} segments){retention_summary}",
+            report.folded_transactions, report.archived_files, report.segments_created
+        );
+        return;
     }
 
     // Recover from any interrupted rekey or format migration before
@@ -2030,6 +2137,51 @@ mod main_tests {
             assert!(cli.passphrase_file.is_some());
             assert_eq!(cli.fuse_backend, backend);
         }
+    }
+
+    #[test]
+    fn compact_v2_flags_parse_and_enforce_conflicts() {
+        let cli = Cli::try_parse_from([
+            "zerotrust-drive",
+            "--compact-v2",
+            "--keep-generations",
+            "5",
+            "--allow-behind-remote",
+            "--confirm-sync-paused",
+        ])
+        .unwrap();
+        assert!(cli.compact_v2);
+        assert_eq!(cli.keep_generations, 5);
+        assert!(!cli.evidence_only);
+        assert!(cli.allow_behind_remote);
+        assert!(cli.confirm_sync_paused);
+
+        let ev_only = Cli::try_parse_from([
+            "zerotrust-drive",
+            "--compact-v2",
+            "--evidence-only",
+            "--confirm-sync-paused",
+        ])
+        .unwrap();
+        assert!(ev_only.compact_v2);
+        assert!(ev_only.evidence_only);
+        assert_eq!(ev_only.keep_generations, 0);
+
+        // --keep-generations requires --compact-v2
+        assert!(Cli::try_parse_from(["zerotrust-drive", "--keep-generations", "3"]).is_err());
+        // --evidence-only conflicts with --keep-generations
+        assert!(
+            Cli::try_parse_from([
+                "zerotrust-drive",
+                "--compact-v2",
+                "--evidence-only",
+                "--keep-generations",
+                "2",
+            ])
+            .is_err()
+        );
+        // --compact-v2 conflicts with --gc-v2
+        assert!(Cli::try_parse_from(["zerotrust-drive", "--compact-v2", "--gc-v2"]).is_err());
     }
 
     #[test]

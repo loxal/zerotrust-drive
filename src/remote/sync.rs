@@ -1135,15 +1135,16 @@ fn push_unrecorded(
             if found.number >= head.state.number {
                 return Err(remote_not_behind(found, &head.state));
             }
-            if !replica::object_exists(local.base, local.pin, &found.generation)? {
-                return Err(diverged(found.number, head.state.number));
-            }
-            let info = walker.generation_info(found.generation)?;
-            if info.number != found.number {
-                return Err(RemoteError::Integrity(format!(
-                    "root record {} holds generation {}",
-                    found.record.name, info.number
-                )));
+            let remote_exists_locally =
+                replica::object_exists(local.base, local.pin, &found.generation)?;
+            if remote_exists_locally {
+                let info = walker.generation_info(found.generation)?;
+                if info.number != found.number {
+                    return Err(RemoteError::Integrity(format!(
+                        "root record {} holds generation {}",
+                        found.record.name, info.number
+                    )));
+                }
             }
             ChainBase::Ancestor {
                 number: found.number,
@@ -1166,18 +1167,27 @@ fn push_unrecorded(
         }
         Ok(())
     };
-    let generations = match walker.chain(head.state.generation, base, &mut visit)? {
-        ChainOutcome::Extends(generations) => generations,
-        ChainOutcome::Diverged => {
+    let generations = match walker.chain(head.state.generation, base, &mut visit) {
+        Ok(ChainOutcome::Extends(generations)) => generations,
+        Ok(ChainOutcome::Diverged) => {
             return Err(diverged(
                 before.as_ref().map_or(0, |found| found.number),
                 head.state.number,
             ));
         }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let remote_num = before.as_ref().map_or(0, |found| found.number);
+            return Err(RemoteError::Local(format!(
+                "local history between remote generation {remote_num} and local origin checkpoint was compacted; restore the GC quarantine or push from a replica holding that range"
+            )));
+        }
+        Err(error) => return Err(error.into()),
     };
     let walk: Vec<GenerationInfo> = match base {
         ChainBase::Ancestor { reference, .. } if index.damaged.is_empty() => {
-            walker.mark_complete(reference)?;
+            if replica::object_exists(local.base, local.pin, &reference)? {
+                walker.mark_complete(reference)?;
+            }
             generations.clone()
         }
         ChainBase::Ancestor { .. } => {
@@ -1842,20 +1852,27 @@ fn pull_unrecorded(
     }
     let mut walker = ClosureWalker::new(local.base, local.key, local.pin);
     if found.number <= head.number {
-        if replica::object_exists(local.base, local.pin, &found.generation)?
-            && let ChainOutcome::Extends(_) = walker.chain(
-                head.generation,
-                ChainBase::Ancestor {
-                    number: found.number,
-                    reference: found.generation,
-                },
-                &mut |_, _| Ok(()),
-            )?
-        {
-            report.outcome = PullOutcome::LocalAhead;
-            return Ok(report);
+        match walker.chain(
+            head.generation,
+            ChainBase::Ancestor {
+                number: found.number,
+                reference: found.generation,
+            },
+            &mut |_, _| Ok(()),
+        ) {
+            Ok(ChainOutcome::Extends(_)) => {
+                report.outcome = PullOutcome::LocalAhead;
+                return Ok(report);
+            }
+            Ok(ChainOutcome::Diverged) => return Err(diverged(found.number, head.number)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(RemoteError::Local(format!(
+                    "local history between remote generation {} and local origin checkpoint was compacted; restore the GC quarantine or sync from a replica holding that range",
+                    found.number
+                )));
+            }
+            Err(error) => return Err(error.into()),
         }
-        return Err(diverged(found.number, head.number));
     }
 
     let index = remote_index(
@@ -2746,22 +2763,25 @@ fn relate(
         Relation::Equal
     } else if found.number > head.number {
         Relation::RemoteAhead
-    } else if replica::object_exists(local.base, local.pin, &found.generation)?
-        && matches!(
-            ClosureWalker::new(local.base, local.key, local.pin).chain(
-                head.generation,
-                ChainBase::Ancestor {
-                    number: found.number,
-                    reference: found.generation,
-                },
-                &mut |_, _| Ok(()),
-            )?,
-            ChainOutcome::Extends(_)
-        )
-    {
-        Relation::LocalAhead
     } else {
-        Relation::Diverged
+        match ClosureWalker::new(local.base, local.key, local.pin).chain(
+            head.generation,
+            ChainBase::Ancestor {
+                number: found.number,
+                reference: found.generation,
+            },
+            &mut |_, _| Ok(()),
+        ) {
+            Ok(ChainOutcome::Extends(_)) => Relation::LocalAhead,
+            Ok(ChainOutcome::Diverged) => Relation::Diverged,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(RemoteError::Local(format!(
+                    "local history between remote generation {} and local origin checkpoint was compacted; restore the GC quarantine or sync from a replica holding that range",
+                    found.number
+                )));
+            }
+            Err(error) => return Err(error.into()),
+        }
     })
 }
 

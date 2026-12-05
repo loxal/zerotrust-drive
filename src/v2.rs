@@ -12,7 +12,7 @@ use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -40,9 +40,12 @@ use crate::storage::{AccessIntent, RelativeStorePath, StoreRoot};
 
 #[path = "v2_gc.rs"]
 mod gc;
+#[path = "v2_ledger.rs"]
+pub(crate) mod ledger;
 #[path = "v2_replica.rs"]
 pub(crate) mod replica;
 pub(crate) use gc::{gc_preview, gc_purge, gc_quarantine, gc_restore};
+pub(crate) use ledger::{CompactOptions, compact_v2};
 
 pub(crate) const ROOT_FILE: &str = "_root.age";
 pub(crate) const WRITE_MANIFEST: &str = "_write.manifest";
@@ -138,6 +141,8 @@ pub(crate) const MAX_ROOT_CIPHERTEXT: u64 = MAX_METADATA_OBJECT + V1_CIPHERTEXT_
 const MAX_MANIFEST_CIPHERTEXT: u64 = 256 * 1024;
 const MAX_EVIDENCE_ENTRIES: usize = 250_000;
 const MAX_VALIDATED_OBJECT_CACHE_ENTRIES: usize = 131_072;
+const MAX_VALIDATED_GENERATIONS_CACHE: usize = 131_072;
+const EVIDENCE_COUNT_UNKNOWN: usize = usize::MAX;
 
 fn max_evidence_entries() -> usize {
     #[cfg(test)]
@@ -187,6 +192,7 @@ pub(crate) struct V2NamespacePin {
     #[cfg(unix)]
     evidence_identity: (u64, u64),
     pending_deferred_objects: AtomicBool,
+    evidence_entries: AtomicUsize,
 }
 
 impl V2NamespacePin {
@@ -229,6 +235,7 @@ impl V2NamespacePin {
                 objects_identity,
                 evidence_identity,
                 pending_deferred_objects: AtomicBool::new(false),
+                evidence_entries: AtomicUsize::new(EVIDENCE_COUNT_UNKNOWN),
             };
             pin.verify(base_path)?;
             Ok(pin)
@@ -503,6 +510,74 @@ impl V2NamespacePin {
         }
     }
 
+    fn set_evidence_entry_count(&self, count: usize) {
+        self.evidence_entries.store(count, Ordering::Relaxed);
+    }
+
+    fn evidence_entry_count(&self) -> usize {
+        self.evidence_entries.load(Ordering::Relaxed)
+    }
+
+    fn record_evidence_entries_added(&self, added: usize) {
+        let mut current = self.evidence_entries.load(Ordering::Relaxed);
+        while current != EVIDENCE_COUNT_UNKNOWN {
+            let next = current.saturating_add(added);
+            let next = if next == EVIDENCE_COUNT_UNKNOWN {
+                EVIDENCE_COUNT_UNKNOWN - 1
+            } else {
+                next
+            };
+            match self.evidence_entries.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    fn count_evidence_entries_now(&self) -> std::io::Result<usize> {
+        let mut count = 0usize;
+        for_each_directory_entry_name(&self.evidence, |_| {
+            count = count.saturating_add(1);
+            Ok(())
+        })?;
+        let stored = if count == EVIDENCE_COUNT_UNKNOWN {
+            EVIDENCE_COUNT_UNKNOWN - 1
+        } else {
+            count
+        };
+        self.set_evidence_entry_count(stored);
+        Ok(count)
+    }
+
+    fn object_exists(&self, reference: &ObjectRef) -> std::io::Result<bool> {
+        entry_exists_at(&self.objects, OsStr::new(&object_name(&reference.id)))
+    }
+
+    fn for_each_evidence_entry_unbounded(
+        &self,
+        base_path: &Path,
+        visit: impl FnMut(&OsStr) -> std::io::Result<()>,
+    ) -> std::io::Result<usize> {
+        self.verify(base_path)?;
+        #[cfg(test)]
+        namespace_test_hook::checkpoint("before pinned v2 evidence inventory");
+        let mut visit = visit;
+        let mut count = 0usize;
+        for_each_directory_entry_name(&self.evidence, |name| {
+            count = count
+                .checked_add(1)
+                .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EFBIG))?;
+            visit(name)
+        })?;
+        self.verify(base_path)?;
+        Ok(count)
+    }
+
     fn for_each_evidence_entry(
         &self,
         base_path: &Path,
@@ -522,6 +597,7 @@ impl V2NamespacePin {
             }
             visit(name)
         })?;
+        self.set_evidence_entry_count(count);
         self.verify(base_path)?;
         Ok(())
     }
@@ -1341,6 +1417,51 @@ struct RootPointer {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct OriginCheckpoint {
+    /// Strictly monotonic compaction sequence (1 for first origin checkpoint, prior + 1 thereafter).
+    pub(crate) sequence: u64,
+    /// Exact generation reference that was canonical head immediately before this checkpoint.
+    pub(crate) prior_head: ObjectRef,
+    /// Generation number of `prior_head` (must equal `generation.number - 1`).
+    pub(crate) prior_head_number: u64,
+    /// Active lineage origin immediately before this checkpoint (`G_1` or prior `OriginCheckpoint`).
+    pub(crate) prior_origin: ObjectRef,
+    /// Generation number of `prior_origin` (`1` or prior checkpoint number).
+    pub(crate) prior_origin_number: u64,
+    /// Immutable generation-1 reference of the lineage, carried forward across repeated
+    /// compactions so completed v1-to-v2 migration anchors remain cryptographically bound.
+    pub(crate) genesis_origin: ObjectRef,
+}
+
+impl OriginCheckpoint {
+    pub(crate) fn validate(
+        &self,
+        generation_number: u64,
+        self_ref: Option<ObjectRef>,
+    ) -> std::io::Result<()> {
+        if self.sequence == 0
+            || self.prior_head_number.checked_add(1) != Some(generation_number)
+            || self.prior_origin_number == 0
+            || self.prior_origin_number > self.prior_head_number
+            || (self.sequence == 1
+                && (self.prior_origin_number != 1 || self.prior_origin != self.genesis_origin))
+            || (self.sequence > 1 && self.prior_origin_number == 1)
+            || (self.prior_head_number == self.prior_origin_number
+                && self.prior_head != self.prior_origin)
+            || self_ref.is_some_and(|r| {
+                r == self.prior_head || r == self.prior_origin || r == self.genesis_origin
+            })
+        {
+            return Err(io_invalid(
+                "authenticated v2 origin checkpoint metadata is malformed",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Generation {
     format_version: u32,
     number: u64,
@@ -1348,6 +1469,9 @@ struct Generation {
     index: ObjectRef,
     previous: Option<ObjectRef>,
     origin: Option<ObjectRef>,
+    /// Present ONLY on an origin-checkpoint generation (number > 1, previous == None, origin == None).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkpoint: Option<OriginCheckpoint>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1393,6 +1517,7 @@ pub(crate) struct CommitState {
     pub(crate) origin: Option<ObjectRef>,
     pub(crate) lineage_id: [u8; 16],
     pub(crate) root_fingerprint: RecoveryFingerprint,
+    pub(crate) checkpoint: Option<OriginCheckpoint>,
 }
 
 #[derive(Debug)]
@@ -1417,6 +1542,9 @@ struct WriteManifest {
     lineage_id: [u8; 16],
     root_ready_name: String,
     manifest_ready_name: String,
+    /// Present ONLY when `new_generation` is an `OriginCheckpoint` generation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkpoint_origin: Option<OriginCheckpoint>,
 }
 
 fn io_invalid(message: impl Into<String>) -> std::io::Error {
@@ -3033,6 +3161,7 @@ fn write_generation(
         index,
         previous: previous.map(|state| state.generation),
         origin: previous.map(|state| state.origin.unwrap_or(state.generation)),
+        checkpoint: None,
     };
     let reference = write_object_with_pin(
         base_path,
@@ -3087,7 +3216,9 @@ fn validate_manifest(manifest: &WriteManifest) -> std::io::Result<()> {
         || manifest.generation_number == 0
         || ((manifest.generation_number == 1) != manifest.old_root.is_none())
         || (manifest.generation_number == 1
-            && (manifest.previous_generation.is_some() || manifest.origin_generation.is_some()))
+            && (manifest.previous_generation.is_some()
+                || manifest.origin_generation.is_some()
+                || manifest.checkpoint_origin.is_some()))
         || (manifest.generation_number > 1
             && (manifest.previous_generation.is_none() || manifest.origin_generation.is_none()))
         || !manifest.kdf_fingerprint.is_exact()
@@ -3099,6 +3230,16 @@ fn validate_manifest(manifest: &WriteManifest) -> std::io::Result<()> {
         || (!canonical_ready_names && !legacy_ready_names)
     {
         return Err(io_invalid("authenticated v2 write manifest is malformed"));
+    }
+    if let Some(ckpt) = &manifest.checkpoint_origin {
+        ckpt.validate(manifest.generation_number, Some(manifest.new_generation))?;
+        if manifest.previous_generation != Some(ckpt.prior_head)
+            || manifest.origin_generation != Some(ckpt.prior_origin)
+        {
+            return Err(io_invalid(
+                "authenticated v2 checkpoint write manifest disagrees with its origin checkpoint",
+            ));
+        }
     }
     Ok(())
 }
@@ -3126,13 +3267,23 @@ fn audit_manifest_evidence(
     namespace_pin: Option<&V2NamespacePin>,
     validated_objects: &mut ValidatedObjectCache,
 ) -> std::io::Result<()> {
+    audit_manifest_evidence_inner(base_path, key, namespace_pin, validated_objects, true)
+}
+
+fn audit_manifest_evidence_inner(
+    base_path: &Path,
+    key: &[u8; 32],
+    namespace_pin: Option<&V2NamespacePin>,
+    validated_objects: &mut ValidatedObjectCache,
+    enforce_cap: bool,
+) -> std::io::Result<()> {
     let evidence = namespace_pin.map_or_else(
         || selected_object_directory(base_path).map(|path| path.join(EVIDENCE_DIRECTORY)),
         |pin| Ok(pin.evidence_path.clone()),
     )?;
     let mut validated_generations = HashSet::new();
     if let Some(pin) = namespace_pin {
-        pin.for_each_evidence_entry(base_path, |raw_name| {
+        let visit = |raw_name: &OsStr| {
             audit_manifest_evidence_entry(
                 base_path,
                 &evidence,
@@ -3142,7 +3293,14 @@ fn audit_manifest_evidence(
                 &mut validated_generations,
                 validated_objects,
             )
-        })
+        };
+        if enforce_cap {
+            pin.for_each_evidence_entry(base_path, visit)
+        } else {
+            let count = pin.for_each_evidence_entry_unbounded(base_path, visit)?;
+            pin.set_evidence_entry_count(count);
+            Ok(())
+        }
     } else {
         let entries = match fs::read_dir(&evidence) {
             Ok(entries) => entries,
@@ -4169,12 +4327,29 @@ fn read_generation_record_with_pin(
     if generation.previous == Some(reference) {
         return Err(io_invalid("authenticated v2 generation references itself"));
     }
-    if (generation.number == 1 && (generation.previous.is_some() || generation.origin.is_some()))
-        || (generation.number > 1 && (generation.previous.is_none() || generation.origin.is_none()))
-    {
-        return Err(io_invalid(
-            "authenticated v2 generation has inconsistent parent/origin metadata",
-        ));
+    match &generation.checkpoint {
+        None => {
+            if (generation.number == 1
+                && (generation.previous.is_some() || generation.origin.is_some()))
+                || (generation.number > 1
+                    && (generation.previous.is_none() || generation.origin.is_none()))
+            {
+                return Err(io_invalid(
+                    "authenticated v2 generation has inconsistent parent/origin metadata",
+                ));
+            }
+        }
+        Some(checkpoint) => {
+            if generation.number <= 1
+                || generation.previous.is_some()
+                || generation.origin.is_some()
+            {
+                return Err(io_invalid(
+                    "authenticated v2 origin-checkpoint generation has invalid parent/origin metadata",
+                ));
+            }
+            checkpoint.validate(generation.number, Some(reference))?;
+        }
     }
     Ok(generation)
 }
@@ -4233,6 +4408,7 @@ fn load_root_bytes_with_pin(
             origin: generation.origin,
             lineage_id: generation.lineage_id,
             root_fingerprint: fingerprint,
+            checkpoint: generation.checkpoint,
         },
     ))
 }
@@ -4249,16 +4425,31 @@ fn validate_manifest_new_lineage(
         load_generation_with_pin(base_path, key, manifest.new_generation, namespace_pin)?;
     if generation.number != manifest.generation_number
         || generation.lineage_id != manifest.lineage_id
-        || generation.previous != manifest.previous_generation
-        || generation.origin != manifest.origin_generation
+        || generation.checkpoint != manifest.checkpoint_origin
     {
         return Err(io_invalid(
             "new generation does not match its authenticated write manifest",
         ));
     }
-    let expected_origin = manifest
-        .origin_generation
-        .unwrap_or(manifest.new_generation);
+    let expected_origin = if manifest.checkpoint_origin.is_some() {
+        if generation.previous.is_some() || generation.origin.is_some() {
+            return Err(io_invalid(
+                "origin-checkpoint generation must not declare previous or origin links",
+            ));
+        }
+        manifest.new_generation
+    } else {
+        if generation.previous != manifest.previous_generation
+            || generation.origin != manifest.origin_generation
+        {
+            return Err(io_invalid(
+                "new generation does not match its authenticated write manifest",
+            ));
+        }
+        manifest
+            .origin_generation
+            .unwrap_or(manifest.new_generation)
+    };
     validate_complete_generation_lineage(
         base_path,
         key,
@@ -4266,6 +4457,7 @@ fn validate_manifest_new_lineage(
         manifest.new_generation,
         generation.number,
         generation.previous,
+        generation.checkpoint.is_some(),
         generation.lineage_id,
         expected_origin,
         namespace_pin,
@@ -4308,6 +4500,7 @@ fn validate_completed_manifest_old_lineage(
         old_state.generation,
         old_state.number,
         old_state.parent,
+        old_state.checkpoint.is_some(),
         old_state.lineage_id,
         expected_origin,
         namespace_pin,
@@ -4324,6 +4517,7 @@ fn validate_complete_generation_lineage(
     first_reference: ObjectRef,
     first_number: u64,
     first_previous: Option<ObjectRef>,
+    first_is_checkpoint: bool,
     lineage_id: [u8; 16],
     expected_origin: ObjectRef,
     namespace_pin: Option<&V2NamespacePin>,
@@ -4341,43 +4535,47 @@ fn validate_complete_generation_lineage(
         }
         .map_err(io_invalid)
     };
-    let remember = |reference: ObjectRef,
-                    validated: &mut HashSet<ObjectRef>|
-     -> std::io::Result<bool> {
-        if validated.contains(&reference) {
-            return Ok(false);
-        }
-        if validated.len() >= MAX_EVIDENCE_ENTRIES {
-            return Err(io_invalid(
-                "authenticated v2 generation lineage exceeds the retained-evidence safety limit",
-            ));
-        }
-        validated
-            .try_reserve(1)
-            .map_err(|_| std::io::Error::from_raw_os_error(libc::ENOMEM))?;
-        Ok(validated.insert(reference))
-    };
+    let remember =
+        |reference: ObjectRef, validated: &mut HashSet<ObjectRef>| -> std::io::Result<bool> {
+            if validated.contains(&reference) {
+                return Ok(false);
+            }
+            if validated.len() < MAX_VALIDATED_GENERATIONS_CACHE {
+                validated
+                    .try_reserve(1)
+                    .map_err(|_| std::io::Error::from_raw_os_error(libc::ENOMEM))?;
+                validated.insert(reference);
+            }
+            Ok(true)
+        };
 
     let mut current_reference = first_reference;
     let mut current_number = first_number;
     let mut current_previous = first_previous;
+    let mut current_is_checkpoint = first_is_checkpoint;
     if !remember(current_reference, validated_generations)? {
         return Ok(());
     }
     validate_files(first_index, validated_objects)?;
     loop {
-        if current_number == 1 {
-            if current_reference != expected_origin || current_previous.is_some() {
+        if current_previous.is_none() {
+            if current_number == 1 {
+                if current_reference != expected_origin || current_is_checkpoint {
+                    return Err(io_invalid(
+                        "authenticated v2 generation lineage does not terminate at its declared origin",
+                    ));
+                }
+                return Ok(());
+            }
+            if !current_is_checkpoint || current_reference != expected_origin {
                 return Err(io_invalid(
-                    "authenticated v2 generation lineage does not terminate at its declared origin",
+                    "authenticated v2 generation lineage does not terminate at its declared origin checkpoint",
                 ));
             }
             return Ok(());
         }
 
-        let parent_reference = current_previous.ok_or_else(|| {
-            io_invalid("authenticated v2 generation lineage has a missing parent")
-        })?;
+        let parent_reference = current_previous.expect("checked is_some above");
         let (parent, parent_index) =
             load_generation_with_pin(base_path, key, parent_reference, namespace_pin)?;
         if parent.number.checked_add(1) != Some(current_number)
@@ -4395,6 +4593,7 @@ fn validate_complete_generation_lineage(
         current_reference = parent_reference;
         current_number = parent.number;
         current_previous = parent.previous;
+        current_is_checkpoint = parent.checkpoint.is_some();
     }
 }
 
@@ -4536,6 +4735,19 @@ pub(crate) fn validate_lineage_origin_with_pin(
     )
 }
 
+pub(crate) fn active_origin_checkpoint(
+    base_path: &Path,
+    key: &[u8; 32],
+    current: &CommitState,
+) -> std::io::Result<Option<OriginCheckpoint>> {
+    let origin_ref = current.origin.unwrap_or(current.generation);
+    if origin_ref == current.generation {
+        return Ok(current.checkpoint.clone());
+    }
+    let origin_record = read_generation_record(base_path, key, origin_ref)?;
+    Ok(origin_record.checkpoint)
+}
+
 fn validate_lineage_origin_internal(
     base_path: &Path,
     key: &[u8; 32],
@@ -4548,20 +4760,31 @@ fn validate_lineage_origin_internal(
         return Err(io_invalid("current v2 generation has the wrong lineage"));
     }
     let current_origin = current.origin.unwrap_or(current.generation);
-    if current_origin != origin {
-        return Err(io_invalid(
-            "current v2 generation has a different authenticated origin",
-        ));
-    }
-    let origin_generation = read_generation_record_with_pin(base_path, key, origin, namespace_pin)?;
-    if origin_generation.number != 1
+    let origin_generation =
+        read_generation_record_with_pin(base_path, key, current_origin, namespace_pin)?;
+    if origin_generation.lineage_id != lineage_id
         || origin_generation.previous.is_some()
         || origin_generation.origin.is_some()
-        || origin_generation.lineage_id != lineage_id
     {
         return Err(io_invalid(
-            "authenticated migration origin is not a valid first v2 generation",
+            "authenticated migration origin is not a valid v2 lineage origin",
         ));
+    }
+    match &origin_generation.checkpoint {
+        None => {
+            if current_origin != origin || origin_generation.number != 1 {
+                return Err(io_invalid(
+                    "current v2 generation has a different authenticated origin",
+                ));
+            }
+        }
+        Some(checkpoint) => {
+            if checkpoint.genesis_origin != origin {
+                return Err(io_invalid(
+                    "compacted v2 lineage checkpoint has a different authenticated genesis origin",
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -4660,6 +4883,8 @@ fn commit_with_phase_and_lineage(
             generation,
             number,
             lineage_id,
+            None,
+            true,
             namespace_pin,
             &mut recovery_required,
             &mut own_intent_may_be_durable,
@@ -4710,6 +4935,8 @@ fn publish_prepared_generation(
     generation: ObjectRef,
     number: u64,
     lineage_id: [u8; 16],
+    checkpoint_origin: Option<OriginCheckpoint>,
+    allow_auto_fold: bool,
     namespace_pin: Option<&V2NamespacePin>,
     recovery_required: &mut bool,
     own_intent_may_be_durable: &mut bool,
@@ -4742,6 +4969,7 @@ fn publish_prepared_generation(
             lineage_id,
             root_ready_name,
             manifest_ready_name: manifest_ready_name.clone(),
+            checkpoint_origin: checkpoint_origin.clone(),
         };
         let evidence_prefix = format!("normal-{}", to_hex(&manifest.transaction_id));
         validate_manifest(&manifest)?;
@@ -4930,15 +5158,48 @@ fn publish_prepared_generation(
         }
         if let Some(pin) = namespace_pin {
             pin.verify_at(base_path, "after v2 manifest completion")?;
+            let added = 2 + usize::from(retained_root_ready) + usize::from(retained_ready);
+            pin.record_evidence_entries_added(added);
         }
-        Ok(CommitState {
+        let commit_state = CommitState {
             number,
             generation,
-            parent: previous.map(|state| state.generation),
-            origin: manifest.origin_generation,
+            parent: if checkpoint_origin.is_some() {
+                None
+            } else {
+                previous.map(|state| state.generation)
+            },
+            origin: if checkpoint_origin.is_some() {
+                None
+            } else {
+                manifest.origin_generation
+            },
             lineage_id: manifest.lineage_id,
             root_fingerprint: new_root,
-        })
+            checkpoint: checkpoint_origin,
+        };
+        if allow_auto_fold && let Some(pin) = namespace_pin {
+            let threshold = ledger::evidence_fold_threshold();
+            let known = pin.evidence_entry_count();
+            let should_fold = if known != EVIDENCE_COUNT_UNKNOWN {
+                known >= threshold
+            } else if threshold <= 64 || number.is_multiple_of(256) {
+                pin.count_evidence_entries_now()? >= threshold
+            } else {
+                false
+            };
+            if should_fold {
+                ledger::fold_completed_evidence_with_pin(
+                    base_path,
+                    key,
+                    kdf_fingerprint,
+                    &commit_state,
+                    pin,
+                    ledger::FoldMode::AutoBatch(ledger::AUTO_FOLD_BATCH_TRANSACTIONS),
+                )?;
+            }
+        }
+        Ok(commit_state)
     }
 }
 
@@ -5051,11 +5312,42 @@ pub(crate) fn fast_forward_pinned(
         let (child, child_index) =
             load_generation_with_pin(base_path, key, generation, Some(namespace_pin))?;
         let expected_origin = previous.origin.unwrap_or(previous.generation);
-        if previous.number.checked_add(1) != Some(child.number)
-            || child.lineage_id != previous.lineage_id
-            || child.previous != Some(previous.generation)
-            || child.origin != Some(expected_origin)
-        {
+        let valid_child = if let Some(ckpt) = &child.checkpoint {
+            if previous.number.checked_add(1) != Some(child.number)
+                || child.lineage_id != previous.lineage_id
+                || child.previous.is_some()
+                || child.origin.is_some()
+                || ckpt.prior_head != previous.generation
+                || ckpt.prior_head_number != previous.number
+                || ckpt.prior_origin != expected_origin
+            {
+                false
+            } else {
+                let origin_record = read_generation_record_with_pin(
+                    base_path,
+                    key,
+                    expected_origin,
+                    Some(namespace_pin),
+                )?;
+                let expected_genesis = origin_record
+                    .checkpoint
+                    .as_ref()
+                    .map_or(expected_origin, |prev| prev.genesis_origin);
+                let expected_seq = origin_record
+                    .checkpoint
+                    .as_ref()
+                    .map_or(1, |prev| prev.sequence.saturating_add(1));
+                ckpt.prior_origin_number == origin_record.number
+                    && ckpt.genesis_origin == expected_genesis
+                    && ckpt.sequence == expected_seq
+            }
+        } else {
+            previous.number.checked_add(1) == Some(child.number)
+                && child.lineage_id == previous.lineage_id
+                && child.previous == Some(previous.generation)
+                && child.origin == Some(expected_origin)
+        };
+        if !valid_child {
             return Err(io_invalid(
                 "fast-forward target is not the authenticated child of the current v2 generation",
             ));
@@ -5080,6 +5372,8 @@ pub(crate) fn fast_forward_pinned(
             generation,
             child.number,
             child.lineage_id,
+            child.checkpoint,
+            true,
             Some(namespace_pin),
             &mut recovery_required,
             &mut own_intent_may_be_durable,
@@ -5188,6 +5482,24 @@ fn recover_with_optional_pin(
     namespace_pin: Option<&V2NamespacePin>,
     validated_objects: &mut ValidatedObjectCache,
 ) -> std::io::Result<bool> {
+    recover_with_optional_pin_inner(
+        base_path,
+        key,
+        kdf_fingerprint,
+        namespace_pin,
+        validated_objects,
+        true,
+    )
+}
+
+fn recover_with_optional_pin_inner(
+    base_path: &Path,
+    key: &[u8; 32],
+    kdf_fingerprint: &RecoveryFingerprint,
+    namespace_pin: Option<&V2NamespacePin>,
+    validated_objects: &mut ValidatedObjectCache,
+    enforce_evidence_cap: bool,
+) -> std::io::Result<bool> {
     let audit_owned_pin = if namespace_pin.is_none()
         && backing_entry_exists(&selected_object_directory(base_path)?)?
     {
@@ -5196,9 +5508,22 @@ fn recover_with_optional_pin(
         None
     };
     let namespace_pin = namespace_pin.or(audit_owned_pin.as_ref());
-    audit_manifest_evidence(base_path, key, namespace_pin, validated_objects)?;
+    let mut ledger_recovered = false;
+    if let Some(pin) = namespace_pin
+        && ledger::ledger_exists(base_path, Some(pin))?
+    {
+        ledger_recovered = ledger::recover_ledger_with_pin(base_path, key, kdf_fingerprint, pin)?;
+        ledger::audit_ledger_with_pin(base_path, key, kdf_fingerprint, pin)?;
+    }
+    audit_manifest_evidence_inner(
+        base_path,
+        key,
+        namespace_pin,
+        validated_objects,
+        enforce_evidence_cap,
+    )?;
     let Some((manifest, manifest_ciphertext)) = read_manifest(base_path, key)? else {
-        return Ok(false);
+        return Ok(ledger_recovered);
     };
     let recovery_owned_pin;
     let namespace_pin = match namespace_pin {
@@ -5269,11 +5594,17 @@ fn recover_with_optional_pin(
         }
         let (ready_index, state) =
             load_root_bytes_with_pin(base_path, key, ready, Some(namespace_pin))?;
+        let (expected_parent, expected_origin) = if manifest.checkpoint_origin.is_some() {
+            (None, None)
+        } else {
+            (manifest.previous_generation, manifest.origin_generation)
+        };
         if state.generation != manifest.new_generation
             || state.number != manifest.generation_number
-            || state.parent != manifest.previous_generation
-            || state.origin != manifest.origin_generation
+            || state.parent != expected_parent
+            || state.origin != expected_origin
             || state.lineage_id != manifest.lineage_id
+            || state.checkpoint != manifest.checkpoint_origin
         {
             return Err(io_invalid(
                 "staged v2 root generation differs from authenticated recovery intent",
@@ -5359,14 +5690,24 @@ fn recover_with_optional_pin(
             "canonical v2 root does not name the authenticated recovery generation",
         ));
     }
-    if state.parent != manifest.previous_generation {
+    let (expected_parent, expected_origin) = if manifest.checkpoint_origin.is_some() {
+        (None, None)
+    } else {
+        (manifest.previous_generation, manifest.origin_generation)
+    };
+    if state.parent != expected_parent {
         return Err(io_invalid(
             "canonical v2 generation parent differs from authenticated recovery intent",
         ));
     }
-    if state.origin != manifest.origin_generation {
+    if state.origin != expected_origin {
         return Err(io_invalid(
             "canonical v2 generation origin differs from authenticated recovery intent",
+        ));
+    }
+    if state.checkpoint != manifest.checkpoint_origin {
+        return Err(io_invalid(
+            "canonical v2 generation checkpoint differs from authenticated recovery intent",
         ));
     }
     namespace_pin.verify_at(base_path, "after canonical v2 recovery validation")?;
@@ -5818,6 +6159,7 @@ mod tests {
             lineage_id: [4; 16],
             root_ready_name: format!("{ROOT_READY_PREFIX}{transaction_hex}.ready"),
             manifest_ready_name: format!("{MANIFEST_READY_PREFIX}{transaction_hex}.ready"),
+            checkpoint_origin: None,
         };
         validate_manifest(&manifest).unwrap();
 

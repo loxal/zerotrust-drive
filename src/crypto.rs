@@ -56,6 +56,9 @@ const MAX_T_COST: u32 = 10;
 const MAX_P_COST: u32 = 16;
 
 /// XChaCha20-Poly1305 extended nonce length (192-bit).
+#[cfg(test)]
+pub(crate) const XNONCE_LEN: usize = 24;
+#[cfg(not(test))]
 const XNONCE_LEN: usize = 24;
 
 /// Poly1305 authentication-tag length appended to every ciphertext.
@@ -796,7 +799,27 @@ fn encrypt_bytes_owned(key: &[u8; 32], plaintext: Vec<u8>, aad: &[u8]) -> Result
 /// Deterministic core of [`encrypt_bytes_owned`]. Production always passes a
 /// fresh random nonce; known-answer tests pin the exact wire format with a
 /// fixed one.
+#[cfg(test)]
+pub(crate) fn encrypt_bytes_owned_with_nonce(
+    key: &[u8; 32],
+    plaintext: Vec<u8>,
+    aad: &[u8],
+    nonce_bytes: [u8; XNONCE_LEN],
+) -> Result<Vec<u8>, String> {
+    encrypt_bytes_owned_with_nonce_inner(key, plaintext, aad, nonce_bytes)
+}
+
+#[cfg(not(test))]
 fn encrypt_bytes_owned_with_nonce(
+    key: &[u8; 32],
+    plaintext: Vec<u8>,
+    aad: &[u8],
+    nonce_bytes: [u8; XNONCE_LEN],
+) -> Result<Vec<u8>, String> {
+    encrypt_bytes_owned_with_nonce_inner(key, plaintext, aad, nonce_bytes)
+}
+
+fn encrypt_bytes_owned_with_nonce_inner(
     key: &[u8; 32],
     mut plaintext: Vec<u8>,
     aad: &[u8],

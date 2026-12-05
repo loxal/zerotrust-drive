@@ -76,13 +76,14 @@ pub(crate) fn decode_root(key: &[u8; 32], ciphertext: &[u8]) -> std::io::Result<
 }
 
 /// The authenticated lineage position of one generation record.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GenerationInfo {
     pub(crate) reference: ObjectRef,
     pub(crate) number: u64,
     pub(crate) lineage_id: [u8; 16],
     pub(crate) previous: Option<ObjectRef>,
     pub(crate) origin: ObjectRef,
+    pub(crate) checkpoint: Option<OriginCheckpoint>,
 }
 
 /// Where a chain walk must end.
@@ -138,6 +139,7 @@ impl<'a> ClosureWalker<'a> {
             lineage_id: generation.lineage_id,
             previous: generation.previous,
             origin: generation.origin.unwrap_or(reference),
+            checkpoint: generation.checkpoint,
         })
     }
 
@@ -210,22 +212,59 @@ impl<'a> ClosureWalker<'a> {
                     break;
                 }
             }
-            descending.push(info);
+            descending.push(info.clone());
             match info.previous {
                 Some(previous) => {
                     expected = Some((info.number - 1, info.lineage_id, info.origin));
                     reference = previous;
                 }
                 None => {
-                    if info.number != 1 || info.origin != reference {
-                        return Err(io_invalid(
-                            "replicated v2 generation lineage does not terminate at its origin",
-                        ));
+                    if let Some(ckpt) = &info.checkpoint {
+                        match base {
+                            ChainBase::Origin => break,
+                            ChainBase::Ancestor {
+                                number: target_num,
+                                reference: target_ref,
+                            } => {
+                                if ckpt.prior_head_number == target_num {
+                                    if ckpt.prior_head == target_ref {
+                                        if object_exists(self.base_path, self.pin, &target_ref)? {
+                                            let prior = self.generation_info(target_ref)?;
+                                            if prior.number != target_num
+                                                || prior.lineage_id != info.lineage_id
+                                                || prior.origin != ckpt.prior_origin
+                                            {
+                                                return Err(io_invalid(
+                                                    "replicated v2 origin checkpoint has an inconsistent prior head",
+                                                ));
+                                            }
+                                        }
+                                        break;
+                                    }
+                                    return Ok(ChainOutcome::Diverged);
+                                } else if ckpt.prior_head_number > target_num {
+                                    expected = Some((
+                                        ckpt.prior_head_number,
+                                        info.lineage_id,
+                                        ckpt.prior_origin,
+                                    ));
+                                    reference = ckpt.prior_head;
+                                } else {
+                                    return Ok(ChainOutcome::Diverged);
+                                }
+                            }
+                        }
+                    } else {
+                        if info.number != 1 || info.origin != reference {
+                            return Err(io_invalid(
+                                "replicated v2 generation lineage does not terminate at its origin",
+                            ));
+                        }
+                        if let ChainBase::Ancestor { .. } = base {
+                            return Ok(ChainOutcome::Diverged);
+                        }
+                        break;
                     }
-                    if let ChainBase::Ancestor { .. } = base {
-                        return Ok(ChainOutcome::Diverged);
-                    }
-                    break;
                 }
             }
         }

@@ -493,6 +493,71 @@ fn lock_exclusive_with(
     }
 }
 
+/// Read-only enumeration of locally tracked remote sync heads whose
+/// `encrypted_dir` matches `canonical_store`. Performs zero network calls.
+pub(crate) fn synced_heads_for_store(
+    canonical_store: &Path,
+) -> Result<Vec<(String, SyncedHead)>, String> {
+    let Ok(paths) = super::config::Paths::from_env() else {
+        return Ok(Vec::new());
+    };
+    synced_heads_for_store_in(&paths.state.join("remotes"), canonical_store)
+}
+
+pub(crate) fn synced_heads_for_store_in(
+    remotes_root: &Path,
+    canonical_store: &Path,
+) -> Result<Vec<(String, SyncedHead)>, String> {
+    let entries = match std::fs::read_dir(remotes_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(format!(
+                "read remote state directory {}: {error}",
+                remotes_root.display()
+            ));
+        }
+    };
+    let mut matches = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            format!(
+                "read remote state entry under {}: {error}",
+                remotes_root.display()
+            )
+        })?;
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let state_path = entry.path().join(STATE_FILE);
+        let bytes = match read_private_file(&state_path, MAX_STATE_FILE) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => continue,
+            Err(error) => {
+                return Err(format!(
+                    "read remote state {}: {error}",
+                    state_path.display()
+                ));
+            }
+        };
+        let record: StateRecord = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("parse remote state {}: {error}", state_path.display()))?;
+        record
+            .validate()
+            .map_err(|error| format!("validate remote state {}: {error}", state_path.display()))?;
+        if let Some(synced) = record.synced {
+            let recorded_path = Path::new(&synced.encrypted_dir);
+            let same_store = recorded_path == canonical_store
+                || std::fs::canonicalize(recorded_path).ok().as_deref() == Some(canonical_store);
+            if same_store {
+                matches.push((name, synced));
+            }
+        }
+    }
+    matches.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(matches)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

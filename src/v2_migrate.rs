@@ -43,6 +43,7 @@ const COMPLETION_AAD_PREFIX: &[u8] = b"zerotrust-drive\0v2\0migration-completion
 pub(crate) struct GcScanBudget {
     consumed: usize,
     maximum: usize,
+    enforce_objects: bool,
 }
 
 impl GcScanBudget {
@@ -50,6 +51,7 @@ impl GcScanBudget {
         Self {
             consumed: 0,
             maximum: MAX_GC_SCAN_ENTRIES,
+            enforce_objects: false,
         }
     }
 
@@ -58,6 +60,7 @@ impl GcScanBudget {
         Self {
             consumed: 0,
             maximum,
+            enforce_objects: true,
         }
     }
 
@@ -70,6 +73,13 @@ impl GcScanBudget {
         }
         self.consumed += 1;
         Ok(())
+    }
+
+    pub(crate) fn charge_object(&mut self, context: &str) -> Result<(), String> {
+        if !self.enforce_objects {
+            return Ok(());
+        }
+        self.charge(context)
     }
 }
 
@@ -1244,11 +1254,23 @@ pub(crate) fn gc_completed_evidence_roots(
         anchor_paths.push(entry.path());
     }
     anchor_paths.sort();
-    Ok(GcMigrationEvidence {
-        generations: vec![completion.migration_generation],
-        file_roots,
-        anchor_paths,
-    })
+    let active_checkpoint = v2::active_origin_checkpoint(base_path, key, current)
+        .map_err(|error| format!("inspect active v2 origin checkpoint for GC: {error}"))?;
+    let compacted_past_genesis = active_checkpoint
+        .is_some_and(|ckpt| ckpt.genesis_origin == completion.migration_generation);
+    if compacted_past_genesis {
+        Ok(GcMigrationEvidence {
+            generations: Vec::new(),
+            file_roots: Vec::new(),
+            anchor_paths,
+        })
+    } else {
+        Ok(GcMigrationEvidence {
+            generations: vec![completion.migration_generation],
+            file_roots,
+            anchor_paths,
+        })
+    }
 }
 
 fn ensure_no_provider_head_siblings_with_pin(

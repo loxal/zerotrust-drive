@@ -2089,3 +2089,127 @@ fn pull_and_bootstrap_refuse_early_on_low_free_space_and_account_for_resumed_byt
     assert_eq!(report.outcome, PullOutcome::Advanced);
     assert_eq!(older.contents(), origin.contents());
 }
+
+#[test]
+fn compacted_lineage_push_pull_bootstrap_verify_and_behind_preflight() {
+    let env = Env::new();
+    let mut replica_a = Store::create(
+        "compact-remote-a",
+        test_kdf(),
+        &[("shared.txt", content(1, 2048))],
+    );
+
+    // Push G_1..G_2 and bootstrap Replica B at G_2 so Replica B will be behind later.
+    replica_a.write("shared.txt", content(2, 2048));
+    assert_eq!(env.push(&replica_a).unwrap().number, 2);
+
+    let mut replica_b = env
+        .bootstrap_into(TestDir::new("compact-remote-b"), PASSPHRASE)
+        .unwrap_or_else(|(_, error)| panic!("bootstrap replica_b failed: {error}"));
+    assert_eq!(replica_b.head.number, 2);
+
+    // Advance Replica A through G_3..G_5 and push G_5 to remote.
+    for seed in 3..=5u8 {
+        replica_a.write("shared.txt", content(seed, 2048));
+    }
+    let pushed5 = env.push(&replica_a).unwrap();
+    assert_eq!(pushed5.number, 5);
+    let gen5_ref = replica_a.head.generation;
+
+    // Compact Replica A (G_6, keep_generations: 0) and quarantine G_1..G_5 locally!
+    let report = crate::v2::compact_v2(
+        &replica_a.base,
+        PASSPHRASE,
+        crate::v2::CompactOptions {
+            keep_generations: 0,
+            evidence_only: false,
+            allow_behind_remote: true,
+        },
+    )
+    .unwrap();
+    assert!(report.checkpoint_created);
+    assert_eq!(report.head_generation, 6);
+    replica_a.reload();
+
+    let preview = crate::v2::gc_preview(&replica_a.base, PASSPHRASE).unwrap();
+    assert!(preview.candidate_objects >= 5);
+    let plan_id = preview.plan_id.unwrap();
+    crate::v2::gc_quarantine(&replica_a.base, PASSPHRASE, &plan_id).unwrap();
+    assert!(
+        !crate::v2::replica::object_exists(&replica_a.base, &replica_a.pin, &gen5_ref).unwrap(),
+        "G_5 should be quarantined locally on Replica A before pushing G_6"
+    );
+
+    // Status and push on Replica A MUST succeed via ckpt.prior_head == G_5 without re-uploading chunks!
+    let st = env.status(&replica_a);
+    assert_eq!(st.relation, Relation::LocalAhead);
+    let pushed6 = env.push(&replica_a).unwrap();
+    assert_eq!(pushed6.number, 6);
+    assert_eq!(
+        pushed6.objects, 1,
+        "pushing checkpoint G_6 should upload ONLY the new generation object (reusing index & chunks)"
+    );
+
+    // Behind Replica B (at G_2) pulls G_6 across the checkpoint using append-only remote packs!
+    let pulled_b = env.pull(&mut replica_b).unwrap();
+    assert_eq!(pulled_b.outcome, PullOutcome::Advanced);
+    assert_eq!(replica_b.head.number, 6);
+    assert_eq!(replica_b.contents(), replica_a.contents());
+
+    // Advance Replica A to G_7 and push.
+    replica_a.write("after.txt", content(7, 1024));
+    assert_eq!(env.push(&replica_a).unwrap().number, 7);
+
+    // Fresh Replica C bootstraps at G_7: must download ONLY G_6..G_7, NOT G_1..G_5!
+    let replica_c = env
+        .bootstrap_into(TestDir::new("compact-remote-c"), PASSPHRASE)
+        .unwrap_or_else(|(_, error)| panic!("bootstrap replica_c failed: {error}"));
+    assert_eq!(replica_c.head.number, 7);
+    assert_eq!(replica_c.contents(), replica_a.contents());
+    assert!(
+        !crate::v2::replica::object_exists(&replica_c.base, &replica_c.pin, &gen5_ref).unwrap(),
+        "fresh bootstrap at G_7 must not download pre-checkpoint G_5"
+    );
+    let gc_c = crate::v2::gc_preview(&replica_c.base, PASSPHRASE).unwrap();
+    assert!(gc_c.is_v2);
+    assert_eq!(gc_c.candidate_objects, 0);
+
+    // `remote verify` (shallow and full) passes cleanly on compacted lineage!
+    let v_shallow = env.verify(&replica_c, false);
+    assert!(v_shallow.problems.is_empty(), "{:?}", v_shallow.problems);
+    assert_eq!(v_shallow.generations, 2); // G_6 and G_7 only
+    let v_full = env.verify(&replica_c, true);
+    assert!(v_full.problems.is_empty(), "{:?}", v_full.problems);
+
+    // Behind-remote preflight check: verify `synced_heads_for_store_in` detects behind state
+    // when local head is ahead of synced remote head.
+    let state_root = replica_a.dir.path().join("state_preflight");
+    let remotes_root = state_root.join("remotes");
+    let main_remote_dir = remotes_root.join("origin");
+    let mut tracked = RemoteState::open(&main_remote_dir, &env.folder).unwrap();
+    let canonical_a = std::fs::canonicalize(&replica_a.base).unwrap();
+    tracked.record.synced = Some(SyncedHead {
+        number: 6,
+        generation: "00".repeat(48),
+        record: "rec_6".to_string(),
+        record_md5: None,
+        encrypted_dir: canonical_a.to_string_lossy().into_owned(),
+        unix_seconds: 1,
+    });
+    tracked.save().unwrap();
+    drop(tracked);
+
+    let matched =
+        crate::remote::state::synced_heads_for_store_in(&remotes_root, &canonical_a).unwrap();
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0].0, "origin");
+    assert_eq!(matched[0].1.number, 6);
+
+    // Local head at 9 with remote synced at 6 needs keep_generations >= 4.
+    let err = crate::v2::ledger::check_behind_remotes(9, 0, &matched).unwrap_err();
+    assert!(
+        err.contains("remote 'origin'") && err.contains("--keep-generations 4"),
+        "unexpected behind-remote error: {err}"
+    );
+    crate::v2::ledger::check_behind_remotes(9, 4, &matched).unwrap();
+}

@@ -36,7 +36,12 @@ _root.age
 _write.manifest                     while normal-write recovery is active
 _z2-*.ready                         transaction-specific staging artifacts
 _zdrive-v2/objects/<id>.z2          immutable authenticated objects
-_zdrive-v2/evidence/*               retained roots/manifests/conflict evidence
+_zdrive-v2/evidence/*               active uncompacted roots/manifests/migration evidence
+_zdrive-v2/ledger/_tip.age          authenticated evidence ledger tip (created lazily)
+_zdrive-v2/ledger/_ledger.manifest  transient ledger tip-switch write intent
+_zdrive-v2/ledger/segments/*        hash-chained AEAD ledger segments and archived markers
+_zdrive-v2/ledger/archive/*         archived per-transaction normal-* evidence (never unlinked)
+_zdrive-v2/ledger/evidence/*        retained ledger manifests and displaced tips
 _zdrive-v2/gc/<plan-id>/*           authenticated offline-GC plan and quarantine
 _v2_migrate.plan.age                retained migration plan
 _v2_migrate.complete.age            authenticated migration completion anchor
@@ -249,6 +254,76 @@ completion metadata without replacing a later descendant root.
 This policy intentionally leaks storage and directory entries. It prefers
 forensic evidence and recoverability over automatic deletion.
 
+## Authenticated evidence ledger (C1)
+
+Retaining every per-transaction `normal-<tx>-*` file directly in
+`_zdrive-v2/evidence/` eventually hits the 250,000-entry active evidence cap
+(`EFBIG`). To keep active evidence bounded without ever unlinking an evidence
+file, completed transactions on the committed lineage are folded into an
+AEAD-authenticated, hash-chained replica-local evidence ledger under
+`_zdrive-v2/ledger/`:
+
+1. `_zdrive-v2/ledger/` is created lazily on the first evidence fold or
+   `--compact-v2` run; uncompacted stores remain byte-for-byte identical.
+2. Online auto-folding triggers automatically after a normal commit once active
+   `_zdrive-v2/evidence/` entries reach the watermark (4,096 entries in
+   production, strictly outside the `_root.age` exchange critical section so the
+   committed generation is already durable). Offline `--compact-v2 --evidence-only`
+   folds all pending completed transactions in bounded segments of up to 16,384
+   transactions (and at most 16 MiB ciphertext) and can rescue a store that
+   already exceeded the 250,000-entry cap on an older binary.
+3. Each segment (`segments/seg-<seq:020>-<id>.age`) is encrypted under a
+   domain-separated AAD binding its sequence and random segment ID and chains to
+   its predecessor through a BLAKE2s-256 `prior_chain_digest`.
+4. The ledger tip (`_tip.age`) is published through its own crash-safe
+   `_ledger.manifest` + atomic exchange / no-replace + manifest-last retention
+   protocol under `_zdrive-v2/ledger/evidence/`.
+5. Only after the segment and updated `_tip.age` are durable are the folded
+   `normal-<tx>-*` files moved by descriptor-relative atomic `renameat_noreplace`
+   into `ledger/archive/seg-<seq:020>-<id>/` (preserving shared hard-link inodes
+   between `.durable` and `.retained` without unlinking either name), followed by
+   directory `fsync`s and publication of an authenticated `.archived.age` marker.
+6. Startup recovery finishes any pending `_ledger.manifest` or incomplete archive
+   move idempotently, then audits the complete ledger chain in streaming O(1) RAM
+   and verifies that no archived file is duplicated back into active `evidence/`.
+
+## Origin-checkpoint lineage compaction and streaming GC (C7)
+
+Long-lived stores accumulate historical generations and overwritten copy-on-write
+objects that remain reachable from generation 1 until explicitly compacted:
+
+1. `--compact-v2 --confirm-sync-paused` (offline, under the one-writer lock)
+   publishes a portable `OriginCheckpoint` generation (`previous: None`,
+   `origin: None`, `checkpoint: Some(...)`) reusing the current index object so
+   no file data or metadata index is rewritten, then folds all completed
+   `normal-<tx>-*` evidence (including the checkpoint transition) into the
+   evidence ledger.
+2. `OriginCheckpoint` carries portable lineage custody (`sequence`, `prior_head`,
+   `prior_head_number`, `prior_origin`, `prior_origin_number`, `genesis_origin`)
+   so subsequent normal commits, mount audits, completed v1-to-v2 migration
+   validation (`checkpoint.genesis_origin == completion.migration_generation`),
+   and offline GC stop cleanly at the active origin checkpoint without needing
+   pre-checkpoint generations to stay in `_zdrive-v2/objects/`.
+3. Optional `--keep-generations N` records a replica-local
+   `retained_prior_window` in `_zdrive-v2/ledger/_tip.age` so offline GC keeps
+   the last `N` pre-checkpoint generations protected. Before creating a
+   checkpoint, `--compact-v2` inspects locally tracked remote sync heads
+   (`$XDG_STATE_HOME/zerotrust-drive/remotes/*/state.json`, zero network calls)
+   and refuses to compact past an unpushed generation unless `--keep-generations`
+   covers that range or `--allow-behind-remote` is passed.
+4. Remote replication remains wire-compatible (`remote_format_version = 1`):
+   a compacted replica can push after quarantining pre-checkpoint history when
+   `ckpt.prior_head` equals the remote head, behind replicas pull across the
+   checkpoint using the remote's append-only packs, and fresh bootstraps fetch
+   only generations from the active origin checkpoint forward.
+5. Offline GC emits `gc_version = 2` digest-anchored plans (`InventoryDigestSummary`)
+   using a direct-read graph walker and a prefix-bucketed streaming object scan
+   holding at most 65,536 objects in RAM per pass (invariant `plan_id` regardless
+   of chunk count) and capping each plan to 50,000 orphan candidates so plan
+   ciphertext stays well under 64 MiB. Larger orphan sets are quarantined in
+   multiple reversible batches. Legacy `gc_version = 1` plans remain readable,
+   auditable, and restorable.
+
 ## Evidence-aware offline orphan quarantine
 
 V2 GC is an explicit offline protocol, not background cleanup. It preserves
@@ -288,11 +363,13 @@ partial staged write cannot wedge resume. Every mutating operation holds the
 same local one-writer lock and is resumable after every write, file `fsync`,
 rename, directory `fsync`, cleanup, and recovery checkpoint.
 
-One shared 250,000-entry budget covers immutable-object and namespace
-inventory, ready controls, normal-write and migration evidence, migration
-receipts, GC operations, controls, and quarantines.
-Authenticated plan ciphertext is limited to 64 MiB, and preview rejects an
-oversized scan or plan before creating persistent GC state.
+The shared 250,000-entry scan budget covers metadata and control directories
+(namespace, ready controls, active uncompacted evidence, migration receipts, GC
+operations/controls/quarantines, and ledger metadata), while immutable objects
+in `_zdrive-v2/objects/` are scanned in bounded prefix-bucketed streaming passes
+(at most 65,536 objects in RAM at once) and anchored by canonical BLAKE2s-256
+digests in `gc_version = 2` plans. Authenticated plan ciphertext remains capped
+at 64 MiB, and each plan includes at most 50,000 orphan candidates per batch.
 
 Interrupted control stages are append-only evidence: they are never selected as
 state, overwritten, or silently removed. Subsequent GC scans inventory and
@@ -414,12 +491,12 @@ store.
 - The bounded overlay coalesces writes only until capacity pressure, close,
   `fsync`, or the dirty timer commits it. Commit-heavy workloads can still
   produce substantial chunk/tree/file-root upload amplification.
-- Orphan handling is offline and operator-driven. It can authenticate,
-  quarantine, and restore objects proven unreachable, but new destructive
-  reclaim is disabled. Committed generations, displaced roots, and
-  durable/retained transaction evidence remain intentionally reachable.
-  Historical growth and evidence retirement therefore remain open policy
-  problems for sustained write-heavy use.
+- Orphan handling is offline and operator-driven. Online evidence folding and
+  offline `--compact-v2` bound active `_zdrive-v2/evidence/` entries and allow
+  origin-checkpoint compaction so superseded pre-checkpoint generations and
+  overwritten COW objects become reversible `--gc-v2-quarantine` candidates
+  (with `--gc-v2-restore` to reverse them). Physical purge remains disabled, so
+  quarantine isolates unreachable objects without unlinking their bytes.
 - Portable pathname APIs do not provide a transaction against a hostile sync
   provider. Rather than retain a final destructive race window, physical purge
   is disabled and fails without mutating the store. Pausing sync remains mandatory
