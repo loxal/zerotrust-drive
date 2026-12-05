@@ -135,6 +135,14 @@ const MAX_METADATA_OBJECT: u64 = 64 * 1024;
 pub(crate) const MAX_ROOT_CIPHERTEXT: u64 = MAX_METADATA_OBJECT + V1_CIPHERTEXT_OVERHEAD;
 const MAX_MANIFEST_CIPHERTEXT: u64 = 256 * 1024;
 const MAX_EVIDENCE_ENTRIES: usize = 250_000;
+
+fn max_evidence_entries() -> usize {
+    #[cfg(test)]
+    if let Some(limit) = evidence_entry_limit_override::current() {
+        return limit;
+    }
+    MAX_EVIDENCE_ENTRIES
+}
 const OBJECT_AAD_PREFIX: &[u8] = b"zerotrust-drive\0v2\0object\0";
 const ROOT_AAD: &[u8] = b"zerotrust-drive\0v2\0root\0";
 const MANIFEST_AAD: &[u8] = b"zerotrust-drive\0v2\0normal-write-manifest\0";
@@ -485,7 +493,7 @@ impl V2NamespacePin {
             count = count
                 .checked_add(1)
                 .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EFBIG))?;
-            if count > MAX_EVIDENCE_ENTRIES {
+            if count > max_evidence_entries() {
                 return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
             }
             visit(name)
@@ -930,6 +938,36 @@ fn verify_pinned_directory(
 
 fn namespace_changed(message: impl Into<String>) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::AlreadyExists, message.into())
+}
+
+#[cfg(test)]
+mod evidence_entry_limit_override {
+    use std::cell::Cell;
+
+    thread_local! {
+        static LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    pub(super) struct Guard {
+        previous: Option<usize>,
+    }
+
+    impl Guard {
+        pub(super) fn set(limit: usize) -> Self {
+            let previous = LIMIT.with(|cell| cell.replace(Some(limit)));
+            Self { previous }
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            LIMIT.with(|cell| cell.set(self.previous));
+        }
+    }
+
+    pub(super) fn current() -> Option<usize> {
+        LIMIT.with(Cell::get)
+    }
 }
 
 #[cfg(test)]
@@ -6730,5 +6768,55 @@ mod tests {
             drop(pin);
             fs::remove_dir_all(directory).unwrap();
         }
+    }
+
+    #[test]
+    fn audit_manifest_evidence_refuses_evidence_exceeding_cap_with_efbig() {
+        let directory = test_directory("evidence-entry-cap-efbig");
+        fs::create_dir_all(&directory).unwrap();
+        let key = test_key();
+        let kdf = kdf_fingerprint();
+
+        let state0 = commit_index(&directory, &key, &index_with_file("g0.txt"), None).unwrap();
+        let state1 =
+            commit_index(&directory, &key, &index_with_file("g1.txt"), Some(&state0)).unwrap();
+        let state2 =
+            commit_index(&directory, &key, &index_with_file("g2.txt"), Some(&state1)).unwrap();
+
+        let evidence_dir = selected_object_directory(&directory)
+            .unwrap()
+            .join(EVIDENCE_DIRECTORY);
+        let count_at_cap = fs::read_dir(&evidence_dir).unwrap().count();
+        assert!(
+            count_at_cap >= 6,
+            "two update commits should retain at least 6 evidence entries, found {count_at_cap}"
+        );
+
+        let pin = V2NamespacePin::capture(&directory).unwrap();
+        {
+            let _cap = evidence_entry_limit_override::Guard::set(count_at_cap);
+            audit_manifest_evidence(&directory, &key, Some(&pin)).unwrap();
+            assert!(!recover_with_namespace_pin(&directory, &key, &kdf, &pin).unwrap());
+        }
+
+        let _state3 =
+            commit_index(&directory, &key, &index_with_file("g3.txt"), Some(&state2)).unwrap();
+        let count_over_cap = fs::read_dir(&evidence_dir).unwrap().count();
+        assert!(count_over_cap > count_at_cap);
+
+        {
+            let _cap = evidence_entry_limit_override::Guard::set(count_at_cap);
+            let audit_err = audit_manifest_evidence(&directory, &key, Some(&pin)).unwrap_err();
+            assert_eq!(audit_err.raw_os_error(), Some(libc::EFBIG));
+            let recover_err = recover_with_namespace_pin(&directory, &key, &kdf, &pin).unwrap_err();
+            assert_eq!(recover_err.raw_os_error(), Some(libc::EFBIG));
+        }
+
+        // Restoring the default cap permits audit and recovery again.
+        audit_manifest_evidence(&directory, &key, Some(&pin)).unwrap();
+        assert!(!recover_with_namespace_pin(&directory, &key, &kdf, &pin).unwrap());
+
+        drop(pin);
+        fs::remove_dir_all(directory).unwrap();
     }
 }

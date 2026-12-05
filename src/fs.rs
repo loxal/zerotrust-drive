@@ -3314,10 +3314,14 @@ impl ZeroTrustFs {
 
     /// Perform an unlink as one testable namespace mutation. Open or dirty
     /// files remain fail-closed until inode tombstones can preserve POSIX
-    /// open-unlink semantics without dropping acknowledged plaintext.
+    /// open-unlink semantics without dropping acknowledged plaintext. V2
+    /// defers index persistence via `mark_dirty` because unlinking deletes no
+    /// immutable backing object; V1 commits synchronously before removing the
+    /// backing blob.
     fn unlink_name(&self, parent: u64, name: &str) -> Result<(), std::io::Error> {
         let _persistence = self.inner.persistence_mutex.lock().unwrap();
         self.inner.ensure_writable()?;
+        let force_commit = self.inner.format == StoreFormat::V1;
         let (ino, disk_filename, previous_state) = {
             let mut state = self.inner.state.write().unwrap();
             match state.inodes.get(&parent) {
@@ -3344,37 +3348,46 @@ impl ZeroTrustFs {
             {
                 return Err(std::io::Error::from_raw_os_error(libc::EBUSY));
             }
-            let disk_filename = entry.disk_filename.clone();
-            let previous_state = state.clone();
+            let disk_filename = if force_commit {
+                entry.disk_filename.clone()
+            } else {
+                String::new()
+            };
+            let previous_state = force_commit.then(|| state.clone());
             state.inodes.remove(&ino);
             if let Some(children) = state.children.get_mut(&parent) {
                 children.retain(|child| child.inode != ino);
             }
             (ino, disk_filename, previous_state)
         };
-        if let Err(error) = self.flush_pending_state_locked(true) {
-            if !self
-                .inner
-                .prospective_intent_may_be_durable
-                .swap(false, Ordering::AcqRel)
-            {
-                *self.inner.state.write().unwrap() = previous_state;
-            } else {
-                // Recovery will roll the authenticated unlink forward. Keep
-                // RAM aligned with that prospective generation while the
-                // mount remains latched read-only.
-                self.inner.open_files.write().unwrap().remove(&ino);
-                self.inner.dirty_inodes.lock().unwrap().remove(&ino);
-                self.inner.open_counts.lock().unwrap().remove(&ino);
-                self.inner.v2_dirty.lock().unwrap().remove_inode(ino);
+        if force_commit {
+            if let Err(error) = self.flush_pending_state_locked(true) {
+                if !self
+                    .inner
+                    .prospective_intent_may_be_durable
+                    .swap(false, Ordering::AcqRel)
+                {
+                    *self.inner.state.write().unwrap() =
+                        previous_state.expect("v1 unlink retains rollback state");
+                } else {
+                    // Recovery will roll the authenticated unlink forward. Keep
+                    // RAM aligned with that prospective generation while the
+                    // mount remains latched read-only.
+                    self.inner.open_files.write().unwrap().remove(&ino);
+                    self.inner.dirty_inodes.lock().unwrap().remove(&ino);
+                    self.inner.open_counts.lock().unwrap().remove(&ino);
+                    self.inner.v2_dirty.lock().unwrap().remove_inode(ino);
+                }
+                return Err(error);
             }
-            return Err(error);
+        } else {
+            self.mark_dirty();
         }
         self.inner.open_files.write().unwrap().remove(&ino);
         self.inner.dirty_inodes.lock().unwrap().remove(&ino);
         self.inner.open_counts.lock().unwrap().remove(&ino);
         self.inner.v2_dirty.lock().unwrap().remove_inode(ino);
-        if self.inner.format == StoreFormat::V1
+        if force_commit
             && !disk_filename.is_empty()
             && let Err(error) = fs::remove_file(self.inner.base_path.join(&disk_filename))
             && error.kind() != std::io::ErrorKind::NotFound
@@ -6085,6 +6098,45 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
+    #[test]
+    #[ignore = "manual structural small-file measurement"]
+    fn measure_v2_unlink_1000_files() {
+        use crate::fault::FaultInjectionGuard;
+
+        require_small_file_measurement_opt_in();
+        let process = std::process::id();
+        let directory = PathBuf::from(format!("target/measure-v2-small-files-{process}-unlink"));
+        let _ = fs::remove_dir_all(&directory);
+        let mut ztfs = ZeroTrustFs::new_v2("pw", directory.clone());
+        ztfs.stop_debounce_thread_for_test();
+        for index in 0..1_000 {
+            add_v2_file(&ztfs, &format!("u{index:06}"));
+        }
+        ztfs.mark_dirty();
+        ztfs.flush_state().unwrap();
+        let objects_before = v2_object_count(&directory);
+        let files_before = regular_file_summary(&directory);
+        let recorder = FaultInjectionGuard::record();
+        let started = Instant::now();
+        for index in 0..1_000 {
+            ztfs.unlink_name(1, &format!("u{index:06}")).unwrap();
+        }
+        ztfs.fsync_inode(1).unwrap();
+        let elapsed = started.elapsed();
+        let checkpoints = recorder.checkpoints();
+        drop(recorder);
+        report_small_file_measurement(
+            "unlink-1000-empty",
+            &directory,
+            objects_before,
+            files_before,
+            &checkpoints,
+            elapsed,
+        );
+        drop(ztfs);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
     fn leave_v2_overlay_after_failed_last_release(ztfs: &ZeroTrustFs, ino: u64) {
         use crate::fault::FaultInjectionGuard;
 
@@ -7096,6 +7148,309 @@ mod tests {
             Some(file)
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2_unlink_1000_files_batches_into_one_commit() {
+        use std::sync::atomic::AtomicUsize;
+
+        use crate::fault::FaultInjectionGuard;
+
+        let dir = crate::remote::TestDir::new("v2-unlink-1000-batch");
+        let mut ztfs = ZeroTrustFs::new_v2("pw", dir.path().to_path_buf());
+        ztfs.stop_debounce_thread_for_test();
+        for index in 0..1_000 {
+            add_v2_file(&ztfs, &format!("u{index:06}"));
+        }
+        ztfs.mark_dirty();
+        ztfs.flush_state().unwrap();
+
+        let observed_commits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&observed_commits);
+        assert!(ztfs.inner.observe_v2_commits(Box::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        })));
+        let commit_before = ztfs
+            .inner
+            .v2_commit
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("initial v2 flush records commit state")
+            .number;
+        let root_before = fs::read(dir.path().join(v2::ROOT_FILE)).unwrap();
+
+        let recorder = FaultInjectionGuard::record();
+        for index in 0..1_000 {
+            ztfs.unlink_name(1, &format!("u{index:06}")).unwrap();
+        }
+        let unlink_events = recorder.events();
+        drop(recorder);
+
+        assert!(
+            unlink_events.is_empty(),
+            "v2 unlink_name must defer persistence instead of committing per file: {unlink_events:?}"
+        );
+        assert_eq!(observed_commits.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            ztfs.inner
+                .v2_commit
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .number,
+            commit_before
+        );
+        assert_eq!(
+            fs::read(dir.path().join(v2::ROOT_FILE)).unwrap(),
+            root_before
+        );
+        assert!(ztfs.inner.index_dirty.load(Ordering::Acquire));
+
+        ztfs.fsync_inode(1).unwrap();
+        assert_eq!(observed_commits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            ztfs.inner
+                .v2_commit
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .number,
+            commit_before + 1
+        );
+        assert_ne!(
+            fs::read(dir.path().join(v2::ROOT_FILE)).unwrap(),
+            root_before
+        );
+        drop(ztfs);
+
+        let reopened = ZeroTrustFs::new_v2("pw", dir.path().to_path_buf());
+        let state = reopened.inner.state.read().unwrap();
+        assert!(
+            state
+                .children
+                .get(&1)
+                .is_none_or(|children| children.is_empty()),
+            "reopened store must have persisted all 1,000 unlinks"
+        );
+    }
+
+    #[test]
+    fn v2_unlink_drop_persists_pending_removal() {
+        let dir = crate::remote::TestDir::new("v2-unlink-drop-persists");
+        {
+            let ztfs = ZeroTrustFs::new_v2("pw", dir.path().to_path_buf());
+            let ino = add_v2_file(&ztfs, "gone-on-drop.txt");
+            ztfs.fsync_inode(ino).unwrap();
+            ztfs.unlink_name(1, "gone-on-drop.txt").unwrap();
+            // Drop runs the same shutdown flush path as FUSE destroy.
+        }
+
+        let reopened = ZeroTrustFs::new_v2("pw", dir.path().to_path_buf());
+        assert!(
+            ZeroTrustFs::find_child(&reopened.inner.state.read().unwrap(), 1, "gone-on-drop.txt")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn v2_unlink_crash_recovery_reverts_uncommitted_and_persists_committed() {
+        use crate::fault::{DurabilityEvent, FaultInjectionGuard};
+
+        let root_dir = crate::remote::TestDir::new("v2-unlink-crash-recovery");
+        let baseline = root_dir.path().join("baseline");
+        let kept;
+        let target;
+        {
+            let ztfs = ZeroTrustFs::new_v2("pw", baseline.clone());
+            kept = add_v2_file(&ztfs, "kept.txt");
+            ztfs.open_inode(kept).unwrap();
+            ztfs.write_inode_content(kept, 0, b"still-here").unwrap();
+            ztfs.fsync_inode(kept).unwrap();
+            ztfs.release_inode(kept).unwrap();
+
+            target = add_v2_file(&ztfs, "target.txt");
+            ztfs.open_inode(target).unwrap();
+            ztfs.write_inode_content(target, 0, b"payload").unwrap();
+            ztfs.fsync_inode(target).unwrap();
+            ztfs.release_inode(target).unwrap();
+        }
+        let old_root = fs::read(baseline.join(v2::ROOT_FILE)).unwrap();
+
+        // Crash before commit: an uncommitted v2 unlink rolls back cleanly on remount.
+        let uncommitted = root_dir.path().join("uncommitted");
+        copy_test_directory(&baseline, &uncommitted);
+        {
+            let mut ztfs = ZeroTrustFs::new_v2("pw", uncommitted.clone());
+            ztfs.stop_debounce_thread_for_test();
+            ztfs.unlink_name(1, "target.txt").unwrap();
+            assert!(
+                ZeroTrustFs::find_child(&ztfs.inner.state.read().unwrap(), 1, "target.txt")
+                    .is_none()
+            );
+            assert_eq!(fs::read(uncommitted.join(v2::ROOT_FILE)).unwrap(), old_root);
+            // Drop with debounce stopped simulates a crash before flush/unmount.
+        }
+        {
+            let reopened = ZeroTrustFs::new_v2("pw", uncommitted.clone());
+            let state = reopened.inner.state.read().unwrap();
+            assert_eq!(
+                ZeroTrustFs::find_child(&state, 1, "target.txt"),
+                Some(target)
+            );
+            assert_eq!(ZeroTrustFs::find_child(&state, 1, "kept.txt"), Some(kept));
+            drop(state);
+            assert_eq!(
+                reopened.read_v2_inode_range(target, 0, 32).unwrap(),
+                b"payload"
+            );
+            assert_eq!(
+                reopened.read_v2_inode_range(kept, 0, 32).unwrap(),
+                b"still-here"
+            );
+            assert_eq!(fs::read(uncommitted.join(v2::ROOT_FILE)).unwrap(), old_root);
+        }
+
+        // Committed unlink via fsync persists durably; record every durability checkpoint.
+        let successful = root_dir.path().join("successful");
+        copy_test_directory(&baseline, &successful);
+        let events = {
+            let mut ztfs = ZeroTrustFs::new_v2("pw", successful.clone());
+            ztfs.stop_debounce_thread_for_test();
+            ztfs.unlink_name(1, "target.txt").unwrap();
+            let recorder = FaultInjectionGuard::record();
+            ztfs.fsync_inode(1).unwrap();
+            let events = recorder.events();
+            drop(recorder);
+            events
+        };
+        for required in [
+            DurabilityEvent::Write,
+            DurabilityEvent::FileSync,
+            DurabilityEvent::Rename,
+            DurabilityEvent::DirectorySync,
+            DurabilityEvent::Cleanup,
+        ] {
+            assert!(
+                events.contains(&required),
+                "v2 unlink commit trace omitted {required:?}"
+            );
+        }
+        assert_ne!(fs::read(successful.join(v2::ROOT_FILE)).unwrap(), old_root);
+        {
+            let reopened = ZeroTrustFs::new_v2("pw", successful.clone());
+            let state = reopened.inner.state.read().unwrap();
+            assert!(ZeroTrustFs::find_child(&state, 1, "target.txt").is_none());
+            assert_eq!(ZeroTrustFs::find_child(&state, 1, "kept.txt"), Some(kept));
+            drop(state);
+            assert_eq!(
+                reopened.read_v2_inode_range(kept, 0, 32).unwrap(),
+                b"still-here"
+            );
+        }
+
+        // Crash at every durability checkpoint during fsync recovers cleanly to old or new.
+        for checkpoint in 1..=events.len() {
+            let crashed = root_dir.path().join(format!("checkpoint-{checkpoint}"));
+            copy_test_directory(&baseline, &crashed);
+            {
+                let mut ztfs = ZeroTrustFs::new_v2("pw", crashed.clone());
+                ztfs.stop_debounce_thread_for_test();
+                ztfs.unlink_name(1, "target.txt").unwrap();
+                let injector = FaultInjectionGuard::fail_at(checkpoint);
+                let result = ztfs.fsync_inode(1);
+                drop(injector);
+                assert!(result.is_err(), "checkpoint {checkpoint} was not exercised");
+            }
+
+            let reopened = ZeroTrustFs::new_v2("pw", crashed.clone());
+            let state = reopened.inner.state.read().unwrap();
+            assert_eq!(ZeroTrustFs::find_child(&state, 1, "kept.txt"), Some(kept));
+            let target_visible = ZeroTrustFs::find_child(&state, 1, "target.txt");
+            drop(state);
+            assert_eq!(
+                reopened.read_v2_inode_range(kept, 0, 32).unwrap(),
+                b"still-here"
+            );
+            let visible_root = fs::read(crashed.join(v2::ROOT_FILE)).unwrap();
+            match target_visible {
+                Some(ino) => {
+                    assert_eq!(ino, target);
+                    assert_eq!(
+                        visible_root, old_root,
+                        "checkpoint {checkpoint} changed root while target remained"
+                    );
+                    assert_eq!(
+                        reopened.read_v2_inode_range(target, 0, 32).unwrap(),
+                        b"payload"
+                    );
+                }
+                None => {
+                    assert_ne!(
+                        visible_root, old_root,
+                        "checkpoint {checkpoint} removed target while keeping old root"
+                    );
+                }
+            }
+            drop(reopened);
+            fs::remove_dir_all(crashed).unwrap();
+        }
+    }
+
+    #[test]
+    fn v1_unlink_commits_synchronously_and_removes_backing_blob() {
+        use crate::fault::FaultInjectionGuard;
+
+        let root_dir = crate::remote::TestDir::new("v1-unlink-sync-commit");
+        let baseline = root_dir.path().join("baseline");
+        let (ino, disk_filename) = {
+            let mut ztfs = ZeroTrustFs::new("pw", baseline.clone());
+            ztfs.stop_debounce_thread_for_test();
+            let (ino, disk_filename) = add_file(&ztfs, "v1.txt");
+            ztfs.open_inode(ino).unwrap();
+            ztfs.write_inode_content(ino, 0, b"v1-data").unwrap();
+            ztfs.fsync_inode(ino).unwrap();
+            ztfs.release_inode(ino).unwrap();
+            (ino, disk_filename)
+        };
+        assert!(baseline.join(&disk_filename).exists());
+
+        // Failed commit must roll back RAM state and preserve the backing blob.
+        let failed = root_dir.path().join("failed");
+        copy_test_directory(&baseline, &failed);
+        {
+            let mut ztfs = ZeroTrustFs::new("pw", failed.clone());
+            ztfs.stop_debounce_thread_for_test();
+            let injector = FaultInjectionGuard::fail_at(1);
+            let error = ztfs.unlink_name(1, "v1.txt").unwrap_err();
+            drop(injector);
+            assert!(
+                error.to_string().contains("deterministic injected crash"),
+                "unexpected v1 unlink failure: {error}"
+            );
+            assert_eq!(
+                ZeroTrustFs::find_child(&ztfs.inner.state.read().unwrap(), 1, "v1.txt"),
+                Some(ino)
+            );
+            assert!(failed.join(&disk_filename).exists());
+        }
+
+        // Successful v1 unlink commits synchronously and removes the backing blob.
+        let ok = root_dir.path().join("ok");
+        copy_test_directory(&baseline, &ok);
+        {
+            let mut ztfs = ZeroTrustFs::new("pw", ok.clone());
+            ztfs.stop_debounce_thread_for_test();
+            ztfs.unlink_name(1, "v1.txt").unwrap();
+            assert!(!ok.join(&disk_filename).exists());
+        }
+
+        let reopened = ZeroTrustFs::new("pw", ok);
+        assert!(
+            ZeroTrustFs::find_child(&reopened.inner.state.read().unwrap(), 1, "v1.txt").is_none()
+        );
     }
 
     /// One FUSE_READDIR batch of at most `limit` entries from `offset`, as
