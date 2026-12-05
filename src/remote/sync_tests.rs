@@ -332,6 +332,7 @@ fn index_json(files: &BTreeMap<String, (Vec<u8>, String)>) -> Vec<u8> {
         next_file_id: 1,
         inodes,
         children: HashMap::from([(1, children)]),
+        child_names: HashMap::new(),
     })
     .unwrap()
 }

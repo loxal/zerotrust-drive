@@ -1119,7 +1119,7 @@ checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 
 [[package]]
 name = "zerotrust-drive"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "argon2",
  "blake2",

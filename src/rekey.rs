@@ -1119,6 +1119,12 @@ pub fn rekey_online(
                 .key
                 .write()
                 .map_err(|_| "filesystem key lock is poisoned".to_string())? = snapshot.new_key;
+            inner
+                .state
+                .write()
+                .map_err(|_| "filesystem state lock is poisoned".to_string())?
+                .rebuild_child_names();
+            inner.clear_v2_read_cache();
             *inner
                 .index_fingerprint
                 .lock()
@@ -1168,7 +1174,7 @@ pub fn rekey_online(
 mod tests {
     use super::*;
     use crate::crypto::derive_key_at;
-    use crate::fs::{DirChild, InodeEntry, InodeKind, ZeroTrustFs};
+    use crate::fs::{InodeEntry, InodeKind, ZeroTrustFs};
     use crate::transaction_lock::local_lock_record_for_test;
     use std::fs;
     use std::path::PathBuf;
@@ -1211,10 +1217,7 @@ mod tests {
                     parent: 1,
                 },
             );
-            state.children.entry(1).or_default().push(DirChild {
-                name: "secret.txt".to_string(),
-                inode: ino,
-            });
+            state.insert_child(1, "secret.txt".to_string(), ino);
             drop(state);
             ztfs.write_encrypted_file(&df, b"secret data").unwrap();
             ztfs.flush_state().unwrap();
@@ -1276,10 +1279,7 @@ mod tests {
                             parent: 1,
                         },
                     );
-                    state.children.entry(1).or_default().push(DirChild {
-                        name: name.to_string(),
-                        inode: ino,
-                    });
+                    state.insert_child(1, name.to_string(), ino);
                     df
                 };
                 ztfs.write_encrypted_file(&df, content).unwrap();
@@ -1569,10 +1569,7 @@ mod tests {
                     parent: 1,
                 },
             );
-            state.children.entry(1).or_default().push(DirChild {
-                name: "online.txt".to_string(),
-                inode: ino,
-            });
+            state.insert_child(1, "online.txt".to_string(), ino);
         }
         ztfs.write_encrypted_file("000001.age", b"online data!")
             .unwrap();
@@ -1643,10 +1640,7 @@ mod tests {
                     parent: 1,
                 },
             );
-            state.children.entry(1).or_default().push(DirChild {
-                name: "test.txt".to_string(),
-                inode: ino,
-            });
+            state.insert_child(1, "test.txt".to_string(), ino);
         }
         ztfs.write_encrypted_file("000001.age", b"test").unwrap();
         ztfs.flush_state().unwrap();
@@ -1761,10 +1755,7 @@ mod tests {
                     parent: 1,
                 },
             );
-            state.children.entry(1).or_default().push(DirChild {
-                name: "empty.txt".to_string(),
-                inode: ino,
-            });
+            state.insert_child(1, "empty.txt".to_string(), ino);
         }
         ztfs.flush_state().unwrap();
         assert!(!dir.join("000001.age").exists());
@@ -1833,10 +1824,7 @@ mod tests {
                         parent: 1,
                     },
                 );
-                state.children.entry(1).or_default().push(DirChild {
-                    name: format!("file{i}.txt"),
-                    inode: ino,
-                });
+                state.insert_child(1, format!("file{i}.txt"), ino);
             }
         }
         ztfs.write_encrypted_file("000001.age", b"aaa").unwrap();
@@ -1933,10 +1921,7 @@ mod tests {
                     parent: 1,
                 },
             );
-            state.children.entry(1).or_default().push(DirChild {
-                name: "file.txt".to_string(),
-                inode: ino,
-            });
+            state.insert_child(1, "file.txt".to_string(), ino);
         }
         ztfs.write_encrypted_file("000001.age", b"data").unwrap();
         ztfs.flush_state().unwrap();

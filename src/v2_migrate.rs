@@ -1730,6 +1730,7 @@ mod tests {
                     inode: 2,
                 }],
             )]),
+            child_names: HashMap::new(),
         };
         durable_write(
             &path.join("000001.age"),

@@ -856,6 +856,7 @@ mod tests {
             next_file_id,
             inodes,
             children,
+            child_names: HashMap::new(),
         };
         let index_json = serde_json::to_vec(&index).unwrap();
         std::fs::write(dir.join(INDEX_FILE), v0_encrypt(&index_json)).unwrap();

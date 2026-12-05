@@ -157,6 +157,7 @@ fn index_with_empty_file(name: &str) -> DiskIndex {
                 inode: 2,
             }],
         )]),
+        child_names: HashMap::new(),
     }
 }
 

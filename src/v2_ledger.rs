@@ -2973,6 +2973,7 @@ mod tests {
                     inode: 2,
                 }],
             )]),
+            child_names: HashMap::new(),
         }
     }
 

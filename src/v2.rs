@@ -13,6 +13,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -142,6 +143,13 @@ const MAX_MANIFEST_CIPHERTEXT: u64 = 256 * 1024;
 const MAX_EVIDENCE_ENTRIES: usize = 250_000;
 const MAX_VALIDATED_OBJECT_CACHE_ENTRIES: usize = 131_072;
 const MAX_VALIDATED_GENERATIONS_CACHE: usize = 131_072;
+/// Maximum authenticated plaintext data chunks retained in a mount's v2 read
+/// cache (4 x 4 MiB = 16 MiB worst case, inside the bounded-memory budget).
+pub(crate) const READ_CACHE_DATA_CHUNKS: usize = 4;
+/// Maximum parsed immutable `TreeNode` objects retained in a mount's v2 read cache.
+pub(crate) const READ_CACHE_TREE_NODES: usize = 128;
+/// Maximum parsed immutable `FileRoot` objects retained in a mount's v2 read cache.
+pub(crate) const READ_CACHE_FILE_ROOTS: usize = 256;
 const EVIDENCE_COUNT_UNKNOWN: usize = usize::MAX;
 
 fn max_evidence_entries() -> usize {
@@ -1372,6 +1380,169 @@ impl ValidatedObjectCache {
     }
 }
 
+#[derive(Debug)]
+struct LruCache<K, V> {
+    entries: HashMap<K, (V, u64)>,
+    capacity: usize,
+    clock: u64,
+}
+
+impl<K: Eq + std::hash::Hash + Copy, V: Clone> LruCache<K, V> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            capacity,
+            clock: 0,
+        }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        if let Some(next) = self.clock.checked_add(1) {
+            self.clock = next;
+            next
+        } else {
+            self.entries.clear();
+            self.clock = 1;
+            1
+        }
+    }
+
+    fn get(&mut self, key: &K) -> Option<V> {
+        let tick = self.next_tick();
+        let entry = self.entries.get_mut(key)?;
+        entry.1 = tick;
+        Some(entry.0.clone())
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        if self.capacity == 0 {
+            return;
+        }
+        let tick = self.next_tick();
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.0 = value;
+            entry.1 = tick;
+            return;
+        }
+        if self.entries.len() >= self.capacity
+            && let Some(&evict) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, last_used))| *last_used)
+                .map(|(k, _)| k)
+        {
+            self.entries.remove(&evict);
+        }
+        if self.entries.try_reserve(1).is_ok() {
+            self.entries.insert(key, (value, tick));
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.clock = 0;
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+#[derive(Debug)]
+struct ReadCacheState {
+    data_chunks: LruCache<ObjectRef, Arc<Vec<u8>>>,
+    trees: LruCache<ObjectRef, Arc<TreeNode>>,
+    file_roots: LruCache<ObjectRef, FileRoot>,
+}
+
+/// Mount-scoped bounded LRU cache of authenticated, immutable v2 objects keyed
+/// by `ObjectRef` (16-byte object id + 32-byte ciphertext digest).
+///
+/// Entries are inserted strictly after full ciphertext digest verification,
+/// AEAD decryption under the mount key, and structural validation. Because
+/// referenced v2 objects are immutable and bound to their ciphertext digest,
+/// valid entries never need invalidation within one mount/key scope.
+#[derive(Debug)]
+pub(crate) struct ReadCache {
+    inner: Mutex<ReadCacheState>,
+}
+
+impl Default for ReadCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ReadCache {
+    pub(crate) fn new() -> Self {
+        Self::with_capacities(
+            READ_CACHE_DATA_CHUNKS,
+            READ_CACHE_TREE_NODES,
+            READ_CACHE_FILE_ROOTS,
+        )
+    }
+
+    pub(crate) fn with_capacities(data_chunks: usize, trees: usize, file_roots: usize) -> Self {
+        Self {
+            inner: Mutex::new(ReadCacheState {
+                data_chunks: LruCache::new(data_chunks),
+                trees: LruCache::new(trees),
+                file_roots: LruCache::new(file_roots),
+            }),
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        let mut state = self.inner.lock().unwrap();
+        state.data_chunks.clear();
+        state.trees.clear();
+        state.file_roots.clear();
+    }
+
+    fn get_data(&self, reference: &ObjectRef) -> Option<Arc<Vec<u8>>> {
+        self.inner.lock().unwrap().data_chunks.get(reference)
+    }
+
+    fn insert_data(&self, reference: ObjectRef, bytes: Arc<Vec<u8>>) {
+        self.inner
+            .lock()
+            .unwrap()
+            .data_chunks
+            .insert(reference, bytes);
+    }
+
+    fn get_tree(&self, reference: &ObjectRef) -> Option<Arc<TreeNode>> {
+        self.inner.lock().unwrap().trees.get(reference)
+    }
+
+    fn insert_tree(&self, reference: ObjectRef, node: Arc<TreeNode>) {
+        self.inner.lock().unwrap().trees.insert(reference, node);
+    }
+
+    fn get_file_root(&self, reference: &ObjectRef) -> Option<FileRoot> {
+        self.inner.lock().unwrap().file_roots.get(reference)
+    }
+
+    fn insert_file_root(&self, reference: ObjectRef, root: FileRoot) {
+        self.inner
+            .lock()
+            .unwrap()
+            .file_roots
+            .insert(reference, root);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn counts(&self) -> (usize, usize, usize) {
+        let state = self.inner.lock().unwrap();
+        (
+            state.data_chunks.len(),
+            state.trees.len(),
+            state.file_roots.len(),
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Hash)]
 pub(crate) struct ObjectRef {
     id: [u8; 16],
@@ -1932,6 +2103,35 @@ fn read_tree_with_pin(
     Ok(node)
 }
 
+fn read_tree_with_pin_and_cache(
+    base_path: &Path,
+    key: &[u8; 32],
+    reference: &ObjectRef,
+    expected_height: u8,
+    namespace_pin: Option<&V2NamespacePin>,
+    read_cache: Option<&ReadCache>,
+) -> std::io::Result<Arc<TreeNode>> {
+    if let Some(cache) = read_cache
+        && let Some(node) = cache.get_tree(reference)
+    {
+        if node.format_version != FORMAT_VERSION || node.height != expected_height {
+            return Err(io_invalid("v2 tree node version/height mismatch"));
+        }
+        return Ok(node);
+    }
+    let node = Arc::new(read_tree_with_pin(
+        base_path,
+        key,
+        reference,
+        expected_height,
+        namespace_pin,
+    )?);
+    if let Some(cache) = read_cache {
+        cache.insert_tree(*reference, Arc::clone(&node));
+    }
+    Ok(node)
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 fn write_tree(base_path: &Path, key: &[u8; 32], node: &TreeNode) -> std::io::Result<ObjectRef> {
     write_tree_with_pin(base_path, key, node, None)
@@ -1993,10 +2193,30 @@ fn find_child(node: &TreeNode, slot: u8) -> Option<ObjectRef> {
 fn get_chunk_ref(
     base_path: &Path,
     key: &[u8; 32],
+    node_ref: Option<ObjectRef>,
+    height: u8,
+    chunk_index: u64,
+    namespace_pin: Option<&V2NamespacePin>,
+) -> std::io::Result<Option<ObjectRef>> {
+    get_chunk_ref_cached(
+        base_path,
+        key,
+        node_ref,
+        height,
+        chunk_index,
+        namespace_pin,
+        None,
+    )
+}
+
+fn get_chunk_ref_cached(
+    base_path: &Path,
+    key: &[u8; 32],
     mut node_ref: Option<ObjectRef>,
     mut height: u8,
     chunk_index: u64,
     namespace_pin: Option<&V2NamespacePin>,
+    read_cache: Option<&ReadCache>,
 ) -> std::io::Result<Option<ObjectRef>> {
     // A short tree addresses only 256^(height + 1) chunks. Without this
     // guard, the radix digits of a far sparse read would wrap and could alias
@@ -2005,7 +2225,14 @@ fn get_chunk_ref(
         return Ok(None);
     }
     while let Some(reference) = node_ref {
-        let node = read_tree_with_pin(base_path, key, &reference, height, namespace_pin)?;
+        let node = read_tree_with_pin_and_cache(
+            base_path,
+            key,
+            &reference,
+            height,
+            namespace_pin,
+            read_cache,
+        )?;
         node_ref = find_child(&node, digit(chunk_index, height));
         if height == 0 {
             return Ok(node_ref);
@@ -2096,6 +2323,7 @@ fn grow_tree(
     Ok((tree, current_height))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn load_file_root(
     base_path: &Path,
     key: &[u8; 32],
@@ -2112,6 +2340,17 @@ fn load_file_root_with_pin(
     expected_size: u64,
     namespace_pin: Option<&V2NamespacePin>,
 ) -> std::io::Result<FileRoot> {
+    load_file_root_with_pin_and_cache(base_path, key, encoded, expected_size, namespace_pin, None)
+}
+
+fn load_file_root_with_pin_and_cache(
+    base_path: &Path,
+    key: &[u8; 32],
+    encoded: &str,
+    expected_size: u64,
+    namespace_pin: Option<&V2NamespacePin>,
+    read_cache: Option<&ReadCache>,
+) -> std::io::Result<FileRoot> {
     if encoded.is_empty() {
         if expected_size == 0 {
             return Ok(FileRoot::empty());
@@ -2122,6 +2361,18 @@ fn load_file_root_with_pin(
     }
     let reference = decode_file_root(encoded)
         .ok_or_else(|| io_invalid("v2 file has an invalid authenticated root reference"))?;
+    if let Some(cache) = read_cache
+        && let Some(root) = cache.get_file_root(&reference)
+    {
+        if root.format_version != FORMAT_VERSION
+            || root.size != expected_size
+            || root.height > MAX_TREE_HEIGHT
+            || (root.tree.is_none() && root.height != 0)
+        {
+            return Err(io_invalid("authenticated v2 file root is inconsistent"));
+        }
+        return Ok(root);
+    }
     let bytes = read_object_with_pin(
         base_path,
         key,
@@ -2137,6 +2388,9 @@ fn load_file_root_with_pin(
         || (root.tree.is_none() && root.height != 0)
     {
         return Err(io_invalid("authenticated v2 file root is inconsistent"));
+    }
+    if let Some(cache) = read_cache {
+        cache.insert_file_root(reference, root.clone());
     }
     Ok(root)
 }
@@ -2204,6 +2458,43 @@ fn load_chunk(
     Ok(bytes)
 }
 
+fn load_chunk_cached(
+    base_path: &Path,
+    key: &[u8; 32],
+    root: &FileRoot,
+    chunk_index: u64,
+    namespace_pin: Option<&V2NamespacePin>,
+    read_cache: Option<&ReadCache>,
+) -> std::io::Result<Option<Arc<Vec<u8>>>> {
+    let Some(reference) = get_chunk_ref_cached(
+        base_path,
+        key,
+        root.tree,
+        root.height,
+        chunk_index,
+        namespace_pin,
+        read_cache,
+    )?
+    else {
+        return Ok(None);
+    };
+    if let Some(cache) = read_cache
+        && let Some(bytes) = cache.get_data(&reference)
+    {
+        return Ok(Some(bytes));
+    }
+    let bytes = read_object_with_pin(base_path, key, ObjectKind::Data, &reference, namespace_pin)?;
+    if bytes.len() > CHUNK_SIZE {
+        return Err(io_invalid("authenticated v2 data chunk is oversized"));
+    }
+    let bytes = Arc::new(bytes);
+    if let Some(cache) = read_cache {
+        cache.insert_data(reference, Arc::clone(&bytes));
+    }
+    Ok(Some(bytes))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn read_file_range(
     base_path: &Path,
     key: &[u8; 32],
@@ -2212,15 +2503,46 @@ pub(crate) fn read_file_range(
     offset: u64,
     requested: usize,
 ) -> std::io::Result<Vec<u8>> {
+    read_file_range_with_pin_and_cache(
+        base_path,
+        key,
+        encoded_root,
+        file_size,
+        offset,
+        requested,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn read_file_range_with_pin_and_cache(
+    base_path: &Path,
+    key: &[u8; 32],
+    encoded_root: &str,
+    file_size: u64,
+    offset: u64,
+    requested: usize,
+    namespace_pin: Option<&V2NamespacePin>,
+    read_cache: Option<&ReadCache>,
+) -> std::io::Result<Vec<u8>> {
     if offset >= file_size || requested == 0 {
         return Ok(Vec::new());
     }
-    let root = load_file_root(base_path, key, encoded_root, file_size)?;
+    let root = load_file_root_with_pin_and_cache(
+        base_path,
+        key,
+        encoded_root,
+        file_size,
+        namespace_pin,
+        read_cache,
+    )?;
     let remaining = file_size - offset;
     // Cached FUSE reads must return the complete requested range except at EOF;
     // otherwise the kernel substitutes zeroes for the missing tail. The
     // negotiated request ceiling bounds this response, while the loop below
-    // retains only one decrypted data chunk at a time.
+    // retains only one decrypted data chunk at a time (plus the bounded read
+    // cache when supplied by a mount).
     let result_len = usize::try_from(remaining.min(requested as u64))
         .map_err(|_| std::io::Error::from_raw_os_error(libc::EFBIG))?;
     if result_len > MAX_FUSE_READ_SIZE {
@@ -2240,8 +2562,15 @@ pub(crate) fn read_file_range(
         let chunk_index = absolute / CHUNK_SIZE as u64;
         let within = (absolute % CHUNK_SIZE as u64) as usize;
         let take = (CHUNK_SIZE - within).min(result.len() - result_offset);
-        let chunk = load_chunk(base_path, key, &root, chunk_index, None)?;
-        if within < chunk.len() {
+        if let Some(chunk) = load_chunk_cached(
+            base_path,
+            key,
+            &root,
+            chunk_index,
+            namespace_pin,
+            read_cache,
+        )? && within < chunk.len()
+        {
             let available = take.min(chunk.len() - within);
             result[result_offset..result_offset + available]
                 .copy_from_slice(&chunk[within..within + available]);
@@ -4368,9 +4697,10 @@ fn load_generation_with_pin(
         &generation.index,
         namespace_pin,
     )?;
-    let index: DiskIndex = serde_json::from_slice(&index_bytes)
+    let mut index: DiskIndex = serde_json::from_slice(&index_bytes)
         .map_err(|error| io_invalid(format!("parse authenticated v2 index: {error}")))?;
     validate_disk_index_v2(&index).map_err(io_invalid)?;
+    index.rebuild_child_names();
     Ok((generation, index))
 }
 
@@ -6524,7 +6854,7 @@ mod tests {
             nlink: 1,
             parent: 1,
         };
-        DiskIndex {
+        let mut index = DiskIndex {
             next_inode: 3,
             next_file_id: 1,
             inodes: HashMap::from([(1, root), (2, file)]),
@@ -6535,7 +6865,10 @@ mod tests {
                     inode: 2,
                 }],
             )]),
-        }
+            child_names: HashMap::new(),
+        };
+        index.rebuild_child_names();
+        index
     }
 
     fn copy_directory(source: &Path, destination: &Path) {
@@ -8227,12 +8560,15 @@ mod tests {
                 inode,
             });
         }
-        DiskIndex {
+        let mut index = DiskIndex {
             next_inode: (files.len() as u64) + 2,
             next_file_id: 1,
             inodes,
             children: HashMap::from([(1u64, children)]),
-        }
+            child_names: HashMap::new(),
+        };
+        index.rebuild_child_names();
+        index
     }
 
     #[test]
@@ -9062,6 +9398,484 @@ mod tests {
         assert_eq!(writes.snapshot().total(), 0);
 
         drop(writes);
+        drop(pin);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_cache_absorbs_sequential_small_slice_reads_of_4mib_chunk() {
+        let directory = test_directory("read-cache-4mib-sequential");
+        fs::create_dir_all(&directory).unwrap();
+        ensure_layout(&directory).unwrap();
+        let key = test_key();
+        let pin = V2NamespacePin::capture(&directory).unwrap();
+
+        let payload: Vec<u8> = (0..CHUNK_SIZE)
+            .map(|i| ((i.wrapping_mul(131) ^ (i >> 8)) & 0xff) as u8)
+            .collect();
+        let (root, size) =
+            write_file_range_with_pin(&directory, &key, "", 0, 0, &payload, Some(&pin)).unwrap();
+        assert_eq!(size, CHUNK_SIZE as u64);
+
+        let slice_len = 128 * 1024;
+        let slices = CHUNK_SIZE / slice_len;
+        assert_eq!(slices, 32);
+
+        // Baseline without cache: 4 x 128 KiB reads amplify into 4 reads each
+        // of the data chunk, tree node, and file root (O(reads) amplification).
+        let uncached_guard = ObjectReadCounterGuard::start();
+        for step in 0..4usize {
+            let offset = (step * slice_len) as u64;
+            let part = read_file_range_with_pin_and_cache(
+                &directory,
+                &key,
+                &root,
+                size,
+                offset,
+                slice_len,
+                Some(&pin),
+                None,
+            )
+            .unwrap();
+            assert_eq!(part, payload[step * slice_len..(step + 1) * slice_len]);
+        }
+        let uncached_counts = uncached_guard.snapshot();
+        assert_eq!(uncached_counts.data, 4);
+        assert_eq!(uncached_counts.tree, 4);
+        assert_eq!(uncached_counts.file_root, 4);
+
+        // With ReadCache: the same 32 x 128 KiB reads read each immutable
+        // object from disk and authenticate it exactly once.
+        let cache = ReadCache::new();
+        uncached_guard.reset();
+        let mut cached_out = Vec::with_capacity(CHUNK_SIZE);
+        for step in 0..slices {
+            let offset = (step * slice_len) as u64;
+            let part = read_file_range_with_pin_and_cache(
+                &directory,
+                &key,
+                &root,
+                size,
+                offset,
+                slice_len,
+                Some(&pin),
+                Some(&cache),
+            )
+            .unwrap();
+            cached_out.extend_from_slice(&part);
+        }
+        let cached_counts = uncached_guard.snapshot();
+        assert_eq!(cached_out, payload);
+        assert_eq!(cached_counts.data, 1);
+        assert_eq!(cached_counts.tree, 1);
+        assert_eq!(cached_counts.file_root, 1);
+        assert_eq!(cache.counts(), (1, 1, 1));
+
+        // 1024 x 4 KiB reads over the already-cached 4 MiB chunk incur zero
+        // additional object reads.
+        uncached_guard.reset();
+        let mut small_out = Vec::with_capacity(CHUNK_SIZE);
+        let page = 4 * 1024;
+        for step in 0..(CHUNK_SIZE / page) {
+            let offset = (step * page) as u64;
+            let part = read_file_range_with_pin_and_cache(
+                &directory,
+                &key,
+                &root,
+                size,
+                offset,
+                page,
+                Some(&pin),
+                Some(&cache),
+            )
+            .unwrap();
+            small_out.extend_from_slice(&part);
+        }
+        let small_counts = uncached_guard.snapshot();
+        assert_eq!(small_out, payload);
+        assert_eq!(small_counts.data, 0);
+        assert_eq!(small_counts.tree, 0);
+        assert_eq!(small_counts.file_root, 0);
+
+        drop(uncached_guard);
+        drop(pin);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_cache_evicts_lru_entries_within_bounded_capacity() {
+        let directory = test_directory("read-cache-lru-eviction");
+        fs::create_dir_all(&directory).unwrap();
+        ensure_layout(&directory).unwrap();
+        let key = test_key();
+        let pin = V2NamespacePin::capture(&directory).unwrap();
+
+        // Populate 6 distinct data chunks in one file (exceeds default 4-chunk cap).
+        let mut root = String::new();
+        let mut size = 0u64;
+        for chunk in 0..6u64 {
+            let marker = [b'A' + chunk as u8; 64];
+            let offset = chunk * CHUNK_SIZE as u64;
+            (root, size) = write_file_range_with_pin(
+                &directory,
+                &key,
+                &root,
+                size,
+                offset,
+                &marker,
+                Some(&pin),
+            )
+            .unwrap();
+        }
+
+        let cache = ReadCache::new();
+        let reads = ObjectReadCounterGuard::start();
+        let read_chunk = |chunk: u64| {
+            read_file_range_with_pin_and_cache(
+                &directory,
+                &key,
+                &root,
+                size,
+                chunk * CHUNK_SIZE as u64,
+                64,
+                Some(&pin),
+                Some(&cache),
+            )
+            .unwrap()
+        };
+
+        // Fill all 4 data-chunk slots with chunks 0..4.
+        for chunk in 0..4u64 {
+            assert_eq!(read_chunk(chunk), vec![b'A' + chunk as u8; 64]);
+        }
+        assert_eq!(cache.counts(), (4, 1, 1));
+        assert_eq!(reads.snapshot().data, 4);
+        assert_eq!(reads.snapshot().tree, 1);
+        assert_eq!(reads.snapshot().file_root, 1);
+
+        // Promote chunk 0 to MRU so chunk 1 is LRU.
+        assert_eq!(read_chunk(0), vec![b'A'; 64]);
+        assert_eq!(reads.snapshot().data, 4);
+
+        // Reading chunk 4 evicts chunk 1 while keeping chunk 0 warm.
+        assert_eq!(read_chunk(4), vec![b'E'; 64]);
+        assert_eq!(cache.counts().0, READ_CACHE_DATA_CHUNKS);
+        assert_eq!(reads.snapshot().data, 5);
+
+        assert_eq!(read_chunk(0), vec![b'A'; 64]);
+        assert_eq!(reads.snapshot().data, 5);
+
+        // Chunk 1 was evicted, so reading it goes back to disk.
+        assert_eq!(read_chunk(1), vec![b'B'; 64]);
+        assert_eq!(reads.snapshot().data, 6);
+        assert_eq!(cache.counts().0, READ_CACHE_DATA_CHUNKS);
+
+        // Verify tight custom capacities bound tree and file-root caches too.
+        let tiny = ReadCache::with_capacities(1, 1, 1);
+        let (root_a, size_a) =
+            write_file_range_with_pin(&directory, &key, "", 0, 0, b"alpha", Some(&pin)).unwrap();
+        let (root_b, size_b) =
+            write_file_range_with_pin(&directory, &key, "", 0, 0, b"beta!", Some(&pin)).unwrap();
+        assert_eq!(
+            read_file_range_with_pin_and_cache(
+                &directory,
+                &key,
+                &root_a,
+                size_a,
+                0,
+                5,
+                Some(&pin),
+                Some(&tiny),
+            )
+            .unwrap(),
+            b"alpha"
+        );
+        assert_eq!(tiny.counts(), (1, 1, 1));
+        assert_eq!(
+            read_file_range_with_pin_and_cache(
+                &directory,
+                &key,
+                &root_b,
+                size_b,
+                0,
+                5,
+                Some(&pin),
+                Some(&tiny),
+            )
+            .unwrap(),
+            b"beta!"
+        );
+        assert_eq!(tiny.counts(), (1, 1, 1));
+
+        drop(reads);
+        drop(pin);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_cache_never_caches_tampered_or_inconsistent_objects() {
+        let directory = test_directory("read-cache-tamper-fail-closed");
+        fs::create_dir_all(&directory).unwrap();
+        ensure_layout(&directory).unwrap();
+        let key = test_key();
+        let pin = V2NamespacePin::capture(&directory).unwrap();
+
+        let (root_encoded, size) = write_file_range_with_pin(
+            &directory,
+            &key,
+            "",
+            0,
+            0,
+            b"authenticated-v2-payload",
+            Some(&pin),
+        )
+        .unwrap();
+        let root_ref = decode_file_root(&root_encoded).unwrap();
+        let parsed_root =
+            load_file_root_with_pin(&directory, &key, &root_encoded, size, Some(&pin)).unwrap();
+        let tree_ref = parsed_root.tree.unwrap();
+        let data_ref = get_chunk_ref(&directory, &key, Some(tree_ref), 0, 0, Some(&pin))
+            .unwrap()
+            .unwrap();
+
+        let objects_dir = selected_object_directory(&directory)
+            .unwrap()
+            .join(OBJECTS_DIRECTORY);
+
+        // 1. Tampered data chunk fails digest verification and is never cached.
+        let data_path = objects_dir.join(object_name(&data_ref.id));
+        let original_data = fs::read(&data_path).unwrap();
+        let mut tampered_data = original_data.clone();
+        tampered_data[0] ^= 0xff;
+        fs::write(&data_path, &tampered_data).unwrap();
+
+        let cache = ReadCache::new();
+        let err = read_file_range_with_pin_and_cache(
+            &directory,
+            &key,
+            &root_encoded,
+            size,
+            0,
+            24,
+            Some(&pin),
+            Some(&cache),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        // FileRoot and TreeNode were valid, but the tampered data chunk was NOT cached.
+        assert_eq!(cache.counts().0, 0);
+        // Repeated read must still fail closed.
+        assert_eq!(
+            read_file_range_with_pin_and_cache(
+                &directory,
+                &key,
+                &root_encoded,
+                size,
+                0,
+                24,
+                Some(&pin),
+                Some(&cache),
+            )
+            .unwrap_err()
+            .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        fs::write(&data_path, &original_data).unwrap();
+
+        // 2. Wrong key fails AEAD authentication and leaves fresh cache empty.
+        let wrong_key = [0x99u8; 32];
+        let wrong_key_cache = ReadCache::new();
+        assert_eq!(
+            read_file_range_with_pin_and_cache(
+                &directory,
+                &wrong_key,
+                &root_encoded,
+                size,
+                0,
+                24,
+                Some(&pin),
+                Some(&wrong_key_cache),
+            )
+            .unwrap_err()
+            .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(wrong_key_cache.counts(), (0, 0, 0));
+
+        // 3. Tampered tree node fails closed and is not cached.
+        let tree_path = objects_dir.join(object_name(&tree_ref.id));
+        let original_tree = fs::read(&tree_path).unwrap();
+        let mut tampered_tree = original_tree.clone();
+        tampered_tree[0] ^= 0xff;
+        fs::write(&tree_path, &tampered_tree).unwrap();
+        let tree_cache = ReadCache::new();
+        assert_eq!(
+            read_file_range_with_pin_and_cache(
+                &directory,
+                &key,
+                &root_encoded,
+                size,
+                0,
+                24,
+                Some(&pin),
+                Some(&tree_cache),
+            )
+            .unwrap_err()
+            .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(tree_cache.counts().1, 0);
+        fs::write(&tree_path, &original_tree).unwrap();
+
+        // 4. Tampered file root fails closed and is not cached.
+        let root_path = objects_dir.join(object_name(&root_ref.id));
+        let original_root = fs::read(&root_path).unwrap();
+        let mut tampered_root = original_root.clone();
+        tampered_root[0] ^= 0xff;
+        fs::write(&root_path, &tampered_root).unwrap();
+        let root_cache = ReadCache::new();
+        assert_eq!(
+            read_file_range_with_pin_and_cache(
+                &directory,
+                &key,
+                &root_encoded,
+                size,
+                0,
+                24,
+                Some(&pin),
+                Some(&root_cache),
+            )
+            .unwrap_err()
+            .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(root_cache.counts(), (0, 0, 0));
+        fs::write(&root_path, &original_root).unwrap();
+
+        // 5. After caching a valid FileRoot, a caller supplying an inconsistent
+        //    file_size must still fail closed on cache hit.
+        let valid_cache = ReadCache::new();
+        assert_eq!(
+            read_file_range_with_pin_and_cache(
+                &directory,
+                &key,
+                &root_encoded,
+                size,
+                0,
+                24,
+                Some(&pin),
+                Some(&valid_cache),
+            )
+            .unwrap(),
+            b"authenticated-v2-payload"
+        );
+        assert_eq!(valid_cache.counts(), (1, 1, 1));
+        assert_eq!(
+            read_file_range_with_pin_and_cache(
+                &directory,
+                &key,
+                &root_encoded,
+                size + 1,
+                0,
+                24,
+                Some(&pin),
+                Some(&valid_cache),
+            )
+            .unwrap_err()
+            .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        drop(pin);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "micro-benchmark for C4 sequential 256 MiB read throughput (run with --release -- --ignored --nocapture)"]
+    fn bench_v2_sequential_read_256mib() {
+        let directory = test_directory("bench-c4-256mib");
+        fs::create_dir_all(&directory).unwrap();
+        ensure_layout(&directory).unwrap();
+        let key = test_key();
+        let pin = V2NamespacePin::capture(&directory).unwrap();
+
+        const CHUNKS: usize = 64; // 64 x 4 MiB = 256 MiB
+        let chunk_payload = vec![0x5au8; CHUNK_SIZE];
+        let mut updates = Vec::with_capacity(CHUNKS);
+        for idx in 0..CHUNKS {
+            updates.push(DirtyChunkUpdate {
+                chunk_index: idx as u64,
+                bytes: &chunk_payload,
+                base_canonical_digest: None,
+            });
+        }
+        let total_size = (CHUNKS * CHUNK_SIZE) as u64;
+        let (root, size) = write_file_chunks_with_pin(
+            &directory,
+            &key,
+            "",
+            0,
+            total_size,
+            None,
+            updates,
+            ObjectDurability::Deferred,
+            Some(&pin),
+        )
+        .unwrap();
+        pin.sync_pending_objects(&directory, "bench barrier")
+            .unwrap();
+        assert_eq!(size, total_size);
+
+        let step = 128 * 1024usize;
+        let steps = (total_size as usize) / step;
+
+        let started_uncached = std::time::Instant::now();
+        let mut checksum_uncached = 0u64;
+        for i in 0..steps {
+            let slice = read_file_range_with_pin_and_cache(
+                &directory,
+                &key,
+                &root,
+                size,
+                (i * step) as u64,
+                step,
+                Some(&pin),
+                None,
+            )
+            .unwrap();
+            checksum_uncached = checksum_uncached.wrapping_add(slice[0] as u64);
+        }
+        let uncached_ms = started_uncached.elapsed().as_secs_f64() * 1000.0;
+
+        let cache = ReadCache::new();
+        let started_cached = std::time::Instant::now();
+        let mut checksum_cached = 0u64;
+        for i in 0..steps {
+            let slice = read_file_range_with_pin_and_cache(
+                &directory,
+                &key,
+                &root,
+                size,
+                (i * step) as u64,
+                step,
+                Some(&pin),
+                Some(&cache),
+            )
+            .unwrap();
+            checksum_cached = checksum_cached.wrapping_add(slice[0] as u64);
+        }
+        let cached_ms = started_cached.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(checksum_uncached, checksum_cached);
+        eprintln!(
+            "bench_v2_sequential_read_256mib (128 KiB steps): uncached={uncached_ms:.1} ms, cached={cached_ms:.1} ms, speedup={:.2}x",
+            uncached_ms / cached_ms.max(0.001)
+        );
+
         drop(pin);
         fs::remove_dir_all(directory).unwrap();
     }

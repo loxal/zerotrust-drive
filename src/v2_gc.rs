@@ -3479,6 +3479,7 @@ mod tests {
                     inode: 2,
                 }],
             )]),
+            child_names: HashMap::new(),
         }
     }
 
@@ -3604,6 +3605,7 @@ mod tests {
                     inode: 2,
                 }],
             )]),
+            child_names: HashMap::new(),
         };
         durable_write(
             &directory.join("000001.age"),
