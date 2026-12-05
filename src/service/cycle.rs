@@ -22,6 +22,10 @@ const MAX_RECORD_BYTES: u64 = 64 * 1024;
 /// report the service as failing.
 pub(crate) const FAILURE_ADVICE_THRESHOLD: u32 = 3;
 
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 /// Summary of the last completed or failed plain-sync watch cycle.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CycleRecord {
@@ -34,6 +38,11 @@ pub(crate) struct CycleRecord {
     pub(crate) held_deletions: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) held_reason: Option<String>,
+    /// Remote-removed items whose move to the local trash was held back.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) held_local_removals: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) held_local_reason: Option<String>,
     /// Per-item errors in the last finished cycle (count only, no file names).
     #[serde(default)]
     pub(crate) item_errors: u64,
@@ -55,13 +64,19 @@ impl CycleRecord {
         self.ok == other.ok
             && self.held_deletions == other.held_deletions
             && self.held_reason == other.held_reason
+            && self.held_local_removals == other.held_local_removals
+            && self.held_local_reason == other.held_local_reason
             && self.item_errors == other.item_errors
             && self.consecutive_failures == other.consecutive_failures
             && self.last_error == other.last_error
             && self.rerun == other.rerun
     }
 
-    /// Advice line when deletions are held back for review.
+    pub(crate) fn any_held(&self) -> bool {
+        self.held_deletions > 0 || self.held_local_removals > 0
+    }
+
+    /// Advice line when Drive deletions are held back for review.
     pub(crate) fn held_advice(&self) -> Option<String> {
         if self.held_deletions == 0 {
             return None;
@@ -73,6 +88,22 @@ impl CycleRecord {
         Some(crate::plain::cli::held_warning_parts(
             self.held_deletions,
             self.held_reason.as_deref(),
+            rerun,
+        ))
+    }
+
+    /// Advice line when remote-driven local removals are held back for review.
+    pub(crate) fn held_local_advice(&self) -> Option<String> {
+        if self.held_local_removals == 0 {
+            return None;
+        }
+        let rerun = self
+            .rerun
+            .as_deref()
+            .unwrap_or("zdrive sync --remote NAME --dir DIR");
+        Some(crate::plain::cli::held_local_warning_parts(
+            self.held_local_removals,
+            self.held_local_reason.as_deref(),
             rerun,
         ))
     }
@@ -193,29 +224,36 @@ impl CycleRecorder {
                     ok: true,
                     held_deletions: report.held_deletions,
                     held_reason: report.held_reason.clone(),
+                    held_local_removals: report.held_local_removals,
+                    held_local_reason: report.held_local_reason.clone(),
                     item_errors: report.errors.len() as u64,
                     consecutive_failures: 0,
                     last_error: None,
-                    rerun: (report.held_deletions > 0).then(|| self.rerun.clone()),
+                    rerun: report.any_held().then(|| self.rerun.clone()),
                 }
             }
             Err(message) => {
                 self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-                let (held_deletions, held_reason, rerun) = self.last.as_ref().map_or_else(
-                    || (0, None, None),
-                    |previous| {
-                        (
-                            previous.held_deletions,
-                            previous.held_reason.clone(),
-                            previous.rerun.clone(),
-                        )
-                    },
-                );
+                let (held_deletions, held_reason, held_local_removals, held_local_reason, rerun) =
+                    self.last.as_ref().map_or_else(
+                        || (0, None, 0, None, None),
+                        |previous| {
+                            (
+                                previous.held_deletions,
+                                previous.held_reason.clone(),
+                                previous.held_local_removals,
+                                previous.held_local_reason.clone(),
+                                previous.rerun.clone(),
+                            )
+                        },
+                    );
                 CycleRecord {
                     at: crate::remote::lease::unix_now(),
                     ok: false,
                     held_deletions,
                     held_reason,
+                    held_local_removals,
+                    held_local_reason,
                     item_errors: 0,
                     consecutive_failures: self.consecutive_failures,
                     last_error: Some(one_line(message)),
@@ -306,9 +344,32 @@ mod tests {
         let clean = read(&paths, "photos").unwrap().unwrap();
         assert!(clean.ok);
         assert_eq!(clean.held_deletions, 0);
+        assert_eq!(clean.held_local_removals, 0);
         assert_eq!(clean.consecutive_failures, 0);
         assert_eq!(clean.held_advice(), None);
+        assert_eq!(clean.held_local_advice(), None);
         assert_eq!(clean.failure_advice(), None);
+
+        // Held local removals are recorded, deduplicated, and cleared cleanly.
+        let held_local_report = CycleReport {
+            held_local_removals: 60,
+            held_local_reason: Some(
+                "60 of 100 synced items were removed on Drive at once".to_string(),
+            ),
+            ..CycleReport::default()
+        };
+        assert!(recorder.record(&Ok(held_local_report.clone())).unwrap());
+        assert!(!recorder.record(&Ok(held_local_report)).unwrap());
+        let local_rec = read(&paths, "photos").unwrap().unwrap();
+        assert_eq!(local_rec.held_deletions, 0);
+        assert_eq!(local_rec.held_local_removals, 60);
+        assert_eq!(local_rec.held_advice(), None);
+        assert!(
+            local_rec
+                .held_local_advice()
+                .unwrap()
+                .contains("zdrive sync --remote photos --dir /abs/photos --allow-deletions 60")
+        );
 
         assert!(clear(&paths, "photos").unwrap());
         assert_eq!(read(&paths, "photos").unwrap(), None);

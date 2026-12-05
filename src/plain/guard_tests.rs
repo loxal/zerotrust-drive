@@ -9,7 +9,8 @@ use std::time::Duration;
 use super::engine::watch_with_grace;
 use super::tests::{Env, Replica, assert_converged, assert_quiet, tree};
 use super::{CycleReport, local, sync_once};
-use crate::remote::fake::Op;
+use crate::remote::fake::{Fault, Op, ROOT_ID};
+use crate::remote::gdrive::FOLDER_MIME;
 
 /// `count` synced top-level files `fNNN.txt`.
 fn synced_files(env: &Env, replica: &Replica, count: usize) {
@@ -34,6 +35,10 @@ fn sync_allowing(env: &Env, replica: &Replica, allowed: u64) -> CycleReport {
 
 fn reason(report: &CycleReport) -> &str {
     report.held_reason.as_deref().unwrap_or_default()
+}
+
+fn local_reason(report: &CycleReport) -> &str {
+    report.held_local_reason.as_deref().unwrap_or_default()
 }
 
 #[test]
@@ -464,4 +469,350 @@ fn a_stop_ends_a_long_cycle_after_its_grace_and_keeps_the_work() {
     replica.sync(&env.drive);
     assert_eq!(replica.tree().len(), 30);
     assert_converged(&env.fake, &env.drive, &replica);
+}
+
+#[test]
+fn a_remote_mass_deletion_holds_local_removals_until_allowed_and_surfaces_in_doctor() {
+    use crate::remote::config::{ClientKind, Issuer, Paths, RemoteConfig, RemoteName};
+
+    let env = Env::new();
+    let mut replica = env.replica("remote-mass");
+    let base = replica
+        .options
+        .state_file
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let paths = Paths {
+        config: base.join("config/zerotrust-drive"),
+        state: base.join("state/zerotrust-drive"),
+        data: base.join("data/zerotrust-drive"),
+    };
+    let remote_name = RemoteName::parse("photos").unwrap();
+    RemoteConfig::plain(
+        &remote_name,
+        "owner@example.com",
+        &env.folder,
+        "My Drive/Plain",
+        &Issuer::bundled(ClientKind::BundledDesktop),
+    )
+    .save(&paths)
+    .unwrap();
+    crate::remote::write_private_file(&paths.remote_token(&remote_name), b"refresh-token").unwrap();
+    replica.options.state_file = crate::plain::cli::state_file(&paths, &remote_name);
+
+    synced_files(&env, &replica, 100);
+    // A small remote deletion (5 of 100) proceeds directly to the local trash.
+    for n in 0..5 {
+        let id = env.id(&format!("f{n:03}.txt"));
+        env.fake.delete_foreign(&id);
+    }
+    let report = replica.sync(&env.drive);
+    assert_eq!((report.held_local_removals, report.local_trashed), (0, 5));
+    assert_eq!(replica.tree().len(), 95);
+    assert_eq!(replica.trash().len(), 5);
+
+    // Deleting 60 of the remaining 95 files on Drive triggers the pull guard.
+    let mut deleted_ids = Vec::new();
+    for n in 5..65 {
+        let id = env.id(&format!("f{n:03}.txt"));
+        env.fake.delete_foreign(&id);
+        deleted_ids.push(id);
+    }
+
+    let read_state = || -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(&replica.options.state_file).expect("read the state"))
+            .expect("json")
+    };
+
+    let report = replica.sync(&env.drive);
+    assert_eq!(
+        (
+            report.held_local_removals,
+            report.local_trashed,
+            report.held_deletions
+        ),
+        (60, 0, 0),
+        "{report:?}"
+    );
+    assert!(
+        local_reason(&report).contains("60 of 95 synced items were removed on Drive at once"),
+        "{report:?}"
+    );
+    assert_eq!(replica.tree().len(), 95, "all local files must remain");
+    assert_eq!(replica.trash().len(), 5, "no held file moved to trash");
+
+    let held_state = read_state();
+    assert_eq!(held_state["held"]["count"], 0);
+    assert_eq!(held_state["held"]["local_removals"], 60);
+    assert!(
+        held_state["held"]["local_reason"]
+            .as_str()
+            .unwrap()
+            .contains("60 of 95 synced items were removed on Drive at once")
+    );
+    let since = held_state["held"]["since"].as_i64().unwrap();
+    assert!(since > 0);
+    let retry: Vec<String> = held_state["retry"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    for id in &deleted_ids {
+        assert!(retry.contains(id), "missing held id {id} from state.retry");
+    }
+
+    // Visible in `zdrive doctor` text, JSON, and advice note.
+    let (doc_text, doc_json) = crate::doctor::plain_report_for_tests(&paths);
+    assert!(
+        doc_text.contains("60 local removal(s) held since "),
+        "{doc_text}"
+    );
+    assert!(
+        doc_text.contains("removed on Drive were NOT moved to the local trash")
+            && doc_text.contains("--allow-deletions 60"),
+        "{doc_text}"
+    );
+    assert_eq!(doc_json["remotes"][0]["held_local_removals"], 60);
+    assert!(doc_json["remotes"][0].get("held_deletions").is_none());
+
+    // Held on every subsequent cycle until allowed, preserving `since`.
+    let again = replica.sync(&env.drive);
+    assert_eq!((again.held_local_removals, again.local_trashed), (60, 0));
+    assert_eq!(replica.tree().len(), 95);
+    assert_eq!(read_state()["held"]["since"].as_i64(), Some(since));
+
+    // Fewer than the held count does not release them.
+    let too_low = sync_allowing(&env, &replica, 59);
+    assert_eq!(
+        (too_low.held_local_removals, too_low.local_trashed),
+        (60, 0)
+    );
+    assert_eq!(replica.tree().len(), 95);
+
+    // Passing `--allow-deletions 60` applies them to the local trash and clears `held`.
+    let released = sync_allowing(&env, &replica, 60);
+    assert_eq!(
+        (released.held_local_removals, released.local_trashed),
+        (0, 60)
+    );
+    assert_eq!(replica.tree().len(), 35);
+    assert_eq!(replica.trash().len(), 65);
+    let after_state = read_state();
+    assert!(
+        after_state.get("held").is_none(),
+        "held is cleared once local removals are applied"
+    );
+    assert!(after_state["retry"].as_array().unwrap().is_empty());
+
+    let (doc_text_after, doc_json_after) = crate::doctor::plain_report_for_tests(&paths);
+    assert!(!doc_text_after.contains("local removal(s) held"));
+    assert!(
+        doc_json_after["remotes"][0]
+            .get("held_local_removals")
+            .is_none()
+    );
+    assert_converged(&env.fake, &env.drive, &replica);
+}
+
+#[test]
+fn a_remote_folder_moved_outside_holds_its_subtree_and_clears_if_restored() {
+    let env = Env::new();
+    let replica = env.replica("remote-folder-move");
+    for n in 0..60 {
+        replica.write(&format!("shared/s{n:02}.txt"), format!("s{n}").as_bytes());
+    }
+    synced_files(&env, &replica, 10);
+    let shared_id = env.id("shared");
+
+    // Moving `shared` out of the synced folder on Drive emits a single change
+    // for the folder, which would otherwise trash all 60 local files inside it.
+    env.fake.move_foreign(&shared_id, ROOT_ID);
+    let report = replica.sync(&env.drive);
+    assert_eq!((report.held_local_removals, report.local_trashed), (61, 0));
+    assert!(
+        local_reason(&report).contains("61 of 71 synced items were removed on Drive at once"),
+        "{report:?}"
+    );
+    assert_eq!(replica.tree().len(), 71);
+    assert!(replica.trash().is_empty());
+
+    // Still held on the next cycle without `--allow-deletions`.
+    assert_eq!(replica.sync(&env.drive).held_local_removals, 61);
+
+    // Moving the folder back clears the hold automatically without trashing anything.
+    env.fake.move_foreign(&shared_id, &env.folder);
+    let restored = replica.sync(&env.drive);
+    assert_eq!(
+        (restored.held_local_removals, restored.local_trashed),
+        (0, 0)
+    );
+    assert_eq!(replica.tree().len(), 71);
+    assert!(replica.trash().is_empty());
+    assert_converged(&env.fake, &env.drive, &replica);
+
+    // Trashing the folder on Drive holds again, then `--allow-deletions 61` applies it.
+    env.fake.trash_foreign(&shared_id, true);
+    let held = replica.sync(&env.drive);
+    assert_eq!((held.held_local_removals, held.local_trashed), (61, 0));
+    let applied = sync_allowing(&env, &replica, 61);
+    assert_eq!(
+        (applied.held_local_removals, applied.local_trashed),
+        (0, 61)
+    );
+    assert!(!replica.path("shared").exists());
+    assert_eq!(replica.trash().len(), 60);
+    assert_converged(&env.fake, &env.drive, &replica);
+}
+
+#[test]
+fn an_expired_token_empty_relisting_and_small_index_ratio_hold_local_removals() {
+    let env = Env::new();
+    let replica = env.replica("expired-relist");
+    synced_files(&env, &replica, 12);
+
+    // Emptying Drive + refusing the saved changes token forces a full
+    // relisting that returns empty, turning every indexed item into a removal.
+    for n in 0..12 {
+        let id = env.id(&format!("f{n:03}.txt"));
+        env.fake.delete_foreign(&id);
+    }
+    env.fake.fault(Op::Changes, Fault::Status(410, "invalid"));
+
+    let report = replica.try_sync(&env.drive).expect("sync");
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|error| error.contains("listing the whole folder again")),
+        "{report:?}"
+    );
+    assert_eq!((report.held_local_removals, report.local_trashed), (12, 0));
+    assert!(
+        local_reason(&report).contains("every synced item is gone on Drive"),
+        "{report:?}"
+    );
+    assert_eq!(replica.tree().len(), 12);
+    assert!(replica.trash().is_empty());
+
+    let state_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&replica.options.state_file).unwrap()).unwrap();
+    assert_eq!(state_json["held"]["local_removals"], 12);
+
+    // Next cycle retries the queued ids over a valid changes token and keeps holding.
+    let next = replica.sync(&env.drive);
+    assert_eq!((next.held_local_removals, next.local_trashed), (12, 0));
+    assert_eq!(replica.tree().len(), 12);
+
+    // Allowing 12 moves all 12 files to the local trash and clears `held`.
+    let applied = sync_allowing(&env, &replica, 12);
+    assert_eq!(
+        (applied.held_local_removals, applied.local_trashed),
+        (0, 12)
+    );
+    assert_eq!(replica.tree(), tree(&[]));
+    assert_eq!(replica.trash().len(), 12);
+    assert_converged(&env.fake, &env.drive, &replica);
+
+    // Boundary at ALL_GONE_MIN (10): 8 of 10 (80%) proceeds, 9 of 10 (90%) holds.
+    let env_small = Env::new();
+    let small = env_small.replica("remote-small-boundary");
+    synced_files(&env_small, &small, 10);
+    for n in 0..8 {
+        let id = env_small.id(&format!("f{n:03}.txt"));
+        env_small.fake.delete_foreign(&id);
+    }
+    let report = small.sync(&env_small.drive);
+    assert_eq!((report.held_local_removals, report.local_trashed), (0, 8));
+
+    let env_ninety = Env::new();
+    let ninety = env_ninety.replica("remote-ninety-boundary");
+    synced_files(&env_ninety, &ninety, 10);
+    for n in 0..9 {
+        let id = env_ninety.id(&format!("f{n:03}.txt"));
+        env_ninety.fake.delete_foreign(&id);
+    }
+    let report = ninety.sync(&env_ninety.drive);
+    assert_eq!((report.held_local_removals, report.local_trashed), (9, 0));
+    assert!(local_reason(&report).contains("9 of 10"), "{report:?}");
+
+    // A big remote folder that is under 10% of the index proceeds unheld.
+    let env_big = Env::new();
+    let big = env_big.replica("remote-big-folder");
+    for n in 0..60 {
+        big.write(&format!("big/b{n:02}.txt"), b"big");
+    }
+    synced_files(&env_big, &big, 600);
+    let big_id = env_big.id("big");
+    env_big.fake.trash_foreign(&big_id, true);
+    let report = big.sync(&env_big.drive);
+    assert_eq!((report.held_local_removals, report.local_trashed), (0, 61));
+    assert_eq!(big.tree().len(), 600);
+}
+
+#[test]
+fn mirror_excluded_store_and_ignored_removals_are_never_held() {
+    let env = Env::mirror();
+    let fake = &env.fake;
+    for n in 0..5 {
+        fake.insert(ROOT_ID, &format!("keep{n}.txt"), None, b"keep");
+    }
+    let later = fake.insert(ROOT_ID, "Later", Some(FOLDER_MIME), b"");
+    for n in 0..60 {
+        fake.insert(&later, &format!("f{n:02}.zpk"), None, b"blob");
+    }
+    let replica = env.mirror_replica("mirror-excl");
+    replica.sync(&env.drive);
+    assert_eq!(replica.tree().len(), 66);
+
+    // Turning `Later` into an encrypted store excludes 61 of 66 items (> 50
+    // and > 90%), yet must never trigger the mass-removal hold.
+    fake.insert(&later, "zdrive-remote.json", None, b"{}");
+    let report = replica.sync(&env.drive);
+    assert_eq!((report.held_local_removals, report.local_trashed), (0, 61));
+    assert!(!replica.path("Later").exists());
+    assert_eq!(replica.tree().len(), 5);
+    assert_eq!(replica.trash().len(), 60);
+    let state_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&replica.options.state_file).unwrap()).unwrap();
+    assert!(state_json.get("held").is_none());
+    assert_quiet(&replica.sync(&env.drive));
+
+    // Same exclusion during an expired-token full relisting must not hold either.
+    let later_full = fake.insert(ROOT_ID, "LaterFull", Some(FOLDER_MIME), b"");
+    for n in 0..60 {
+        fake.insert(&later_full, &format!("g{n:02}.zpk"), None, b"blob");
+    }
+    replica.sync(&env.drive);
+    assert_eq!(replica.tree().len(), 66);
+    fake.insert(&later_full, "zdrive-remote.json", None, b"{}");
+    fake.fault(Op::Changes, Fault::Status(410, "invalid"));
+    let report = replica.try_sync(&env.drive).expect("sync");
+    assert_eq!((report.held_local_removals, report.local_trashed), (0, 61));
+    assert!(!replica.path("LaterFull").exists());
+    assert_eq!(replica.tree().len(), 5);
+    let state_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&replica.options.state_file).unwrap()).unwrap();
+    assert!(state_json.get("held").is_none());
+
+    // Plain sync: renaming a large folder on Drive to an ignored name during a
+    // full relisting is also an ignored-item removal, not a mass remote deletion.
+    let plain_env = Env::new();
+    let plain = plain_env.replica("ignored-folder-relist");
+    for n in 0..60 {
+        plain.write(&format!("docs/d{n:02}.txt"), b"doc");
+    }
+    synced_files(&plain_env, &plain, 5);
+    let docs_id = plain_env.id("docs");
+    plain_env.fake.rename_foreign(&docs_id, ".DS_Store");
+    plain_env
+        .fake
+        .fault(Op::Changes, Fault::Status(410, "invalid"));
+    let report = plain.try_sync(&plain_env.drive).expect("sync");
+    assert_eq!((report.held_local_removals, report.local_trashed), (0, 61));
+    assert!(!plain.path("docs").exists());
+    assert_eq!(plain.tree().len(), 5);
 }

@@ -30,8 +30,10 @@
 //!   synced items that are also more than a tenth of the index, when at
 //!   least 90% (including all) of ten or more synced items are missing, or
 //!   when the local folder lost its `.zdrive-root-id`: an emptied, replaced
-//!   or unmounted folder must not empty Drive. `allow_deletions` releases
-//!   one reviewed batch.
+//!   or unmounted folder must not empty Drive. The pull side applies the
+//!   same count and ratio thresholds before moving remote-removed files to
+//!   the local trash (leaving mirror excluded-store and ignored-item
+//!   removals unguarded). `allow_deletions` releases one reviewed batch.
 //! - A Drive folder is binned in one step only while everything below it is
 //!   synced and unchanged; otherwise its synced contents are binned one by
 //!   one and the folder stays.
@@ -103,7 +105,8 @@ pub(crate) struct PlainOptions {
     /// names that cannot be local names are mapped instead of skipped, and
     /// nothing is ever renamed on Drive to resolve a name clash.
     pub mirror: bool,
-    /// Drive deletions this run may apply although the mass-deletion guard
+    /// Deletions (missing locally to the Drive bin, or removed on Drive to
+    /// the local trash) this run may apply although the mass-deletion guard
     /// holds them (`zdrive sync --allow-deletions N`); a service never sets
     /// it.
     pub allow_deletions: Option<u64>,
@@ -167,6 +170,10 @@ pub(crate) struct CycleReport {
     /// by the mass-deletion guard, and why; nothing was moved to the bin.
     pub held_deletions: u64,
     pub held_reason: Option<String>,
+    /// Indexed items removed on Drive whose move to the local trash was held
+    /// back by the mass-deletion guard, and why; local copies remain.
+    pub held_local_removals: u64,
+    pub held_local_reason: Option<String>,
     /// Items set aside because Drive refuses this account the step (not
     /// the owner, no download or edit right); retried hours later.
     pub parked: u64,
@@ -181,6 +188,13 @@ pub(crate) struct CycleReport {
     /// Time spent reading the Drive changes.
     pub remote: Duration,
     pub total: Duration,
+}
+
+impl CycleReport {
+    /// Whether this cycle held back either Drive deletions or local removals.
+    pub(crate) fn any_held(&self) -> bool {
+        self.held_deletions > 0 || self.held_local_removals > 0
+    }
 }
 
 /// What a mirror of My Drive brings to this computer, as setup shows it

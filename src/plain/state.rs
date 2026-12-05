@@ -26,6 +26,10 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 /// One synced file or folder. The stat fields describe the local copy the
 /// index last saw in sync with Drive's `md5`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,14 +57,28 @@ pub(crate) struct Entry {
     pub(crate) remote_name: Option<String>,
 }
 
-/// Missing items whose deletion on Drive was held back by the mass-deletion
-/// guard on the last finished cycle.
+/// Deletions or local removals held back by the mass-deletion guard on the
+/// last finished cycle.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Held {
+    /// Local deletions whose move to the Drive bin was held back.
+    #[serde(default)]
     pub(crate) count: u64,
+    #[serde(default)]
     pub(crate) reason: String,
+    /// Remote-driven removals whose move to the local trash was held back.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) local_removals: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) local_reason: Option<String>,
     /// Unix seconds when the current non-zero hold began.
     pub(crate) since: i64,
+}
+
+impl Held {
+    pub(crate) fn any(&self) -> bool {
+        self.count > 0 || self.local_removals > 0
+    }
 }
 
 /// One resumable Drive upload session in flight for a local file, bound to

@@ -47,9 +47,10 @@ pub(crate) struct SyncArgs {
     )]
     pub(crate) interval: u64,
 
-    /// Move up to N items that are missing locally to the Drive bin,
-    /// although the mass-deletion guard holds them back: after checking
-    /// that they were deleted on purpose. One cycle, not with --watch
+    /// Apply up to N held deletions (missing locally to the Drive bin, or
+    /// removed on Drive to the local trash), although the mass-deletion guard
+    /// holds them back: after checking that they were deleted on purpose. One
+    /// cycle, not with --watch
     #[arg(long, value_name = "N", conflicts_with = "watch")]
     pub(crate) allow_deletions: Option<u64>,
 
@@ -105,12 +106,12 @@ fn sync(args: &SyncArgs) -> Result<(usize, bool), Failure> {
         record(&result);
         let report = result.map_err(Failure::from)?;
         print_report(&report, &rerun);
-        return Ok((report.errors.len(), report.held_deletions > 0));
+        return Ok((report.errors.len(), report.any_held()));
     }
 
     let mut ready = false;
     let mut last_errors = 0;
-    let mut last_held = 0;
+    let mut last_held = (0u64, 0u64);
     let service_mode = args.run.service;
     let mut cycle_recorder = args
         .run
@@ -135,14 +136,12 @@ fn sync(args: &SyncArgs) -> Result<(usize, bool), Failure> {
                 Ok(report) => {
                     // Quiet cycles every few seconds would only grow the
                     // log; repeated failures of the same items as well.
-                    if report.changed()
-                        || report.errors.len() != last_errors
-                        || report.held_deletions != last_held
-                    {
+                    let held = (report.held_deletions, report.held_local_removals);
+                    if report.changed() || report.errors.len() != last_errors || held != last_held {
                         print_report(report, &rerun);
                     }
                     last_errors = report.errors.len();
-                    last_held = report.held_deletions;
+                    last_held = held;
                 }
                 Err(message) => {
                     eprintln!("zerotrust-drive: sync cycle did not finish: {message}");
@@ -157,7 +156,7 @@ fn sync(args: &SyncArgs) -> Result<(usize, bool), Failure> {
             }
         },
     )?;
-    Ok((last_errors, last_held > 0))
+    Ok((last_errors, last_held.0 > 0 || last_held.1 > 0))
 }
 
 /// The Drive client of plain remote `name` and the options syncing `dir`
@@ -232,9 +231,7 @@ pub(crate) fn initial_sync(
     record(&result);
     let report = result?;
     let mut lines = vec![summary(&report)];
-    if let Some(held) = held_warning(&report, &rerun_command(name.as_str(), dir)) {
-        lines.push(held);
-    }
+    lines.extend(held_warnings(&report, &rerun_command(name.as_str(), dir)));
     if !report.errors.is_empty() {
         lines.push(format!(
             "{} item(s) were not synced; the next sync retries them:",
@@ -387,6 +384,7 @@ fn record(result: &Result<CycleReport, String>) {
         ("plain.skipped_unstable", report.skipped_unstable),
         ("plain.skipped_special", report.skipped_special),
         ("plain.held_deletions", report.held_deletions),
+        ("plain.held_local_removals", report.held_local_removals),
         ("plain.parked", report.parked),
         ("plain.kept_folders", report.kept_folders),
         ("plain.item_errors", report.errors.len() as u64),
@@ -416,6 +414,10 @@ fn record(result: &Result<CycleReport, String>) {
             ("skipped_unstable", Field::U64(report.skipped_unstable)),
             ("skipped_special", Field::U64(report.skipped_special)),
             ("held_deletions", Field::U64(report.held_deletions)),
+            (
+                "held_local_removals",
+                Field::U64(report.held_local_removals),
+            ),
             ("parked", Field::U64(report.parked)),
             ("errors", Field::U64(report.errors.len() as u64)),
             ("scan_ms", Field::U64(millis(report.scan))),
@@ -504,8 +506,8 @@ pub(crate) fn rerun_command(remote: &str, local_dir: &Path) -> String {
     )
 }
 
-/// Human-readable explanation of held deletions and the command that applies
-/// them after review.
+/// Human-readable explanation of held Drive deletions and the command that
+/// applies them after review.
 pub(crate) fn held_warning_parts(count: u64, reason: Option<&str>, rerun: &str) -> String {
     format!(
         "{count} item(s) missing locally were NOT moved to the Drive bin: {}. Restore them, or if you deleted them on purpose, run: {rerun} --allow-deletions {count}",
@@ -513,16 +515,38 @@ pub(crate) fn held_warning_parts(count: u64, reason: Option<&str>, rerun: &str) 
     )
 }
 
-/// Why missing items were not binned on Drive, and the command that bins
-/// them after a review.
-fn held_warning(report: &CycleReport, rerun: &str) -> Option<String> {
-    (report.held_deletions > 0)
-        .then(|| held_warning_parts(report.held_deletions, report.held_reason.as_deref(), rerun))
+/// Human-readable explanation of held local removals and the command that
+/// applies them after review.
+pub(crate) fn held_local_warning_parts(count: u64, reason: Option<&str>, rerun: &str) -> String {
+    format!(
+        "{count} item(s) removed on Drive were NOT moved to the local trash: {}. Check Drive, or if they were deleted on purpose, run: {rerun} --allow-deletions {count}",
+        reason.unwrap_or("too many at once"),
+    )
+}
+
+/// Warnings for any Drive deletions or local removals held back in `report`.
+fn held_warnings(report: &CycleReport, rerun: &str) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if report.held_deletions > 0 {
+        warnings.push(held_warning_parts(
+            report.held_deletions,
+            report.held_reason.as_deref(),
+            rerun,
+        ));
+    }
+    if report.held_local_removals > 0 {
+        warnings.push(held_local_warning_parts(
+            report.held_local_removals,
+            report.held_local_reason.as_deref(),
+            rerun,
+        ));
+    }
+    warnings
 }
 
 fn print_report(report: &CycleReport, rerun: &str) {
     println!("{}", summary(report));
-    if let Some(held) = held_warning(report, rerun) {
+    for held in held_warnings(report, rerun) {
         eprintln!("zerotrust-drive: warning: {held}");
     }
     for error in &report.errors {
@@ -532,11 +556,23 @@ fn print_report(report: &CycleReport, rerun: &str) {
 
 fn status_line(result: &Result<CycleReport, String>) -> String {
     match result {
-        Ok(report) if report.held_deletions > 0 => one_line(&format!(
-            "{}; {} deletion(s) held for review, see the log",
-            summary(report),
-            report.held_deletions
-        )),
+        Ok(report) if report.any_held() => {
+            let mut held = Vec::new();
+            if report.held_deletions > 0 {
+                held.push(format!("{} deletion(s) held", report.held_deletions));
+            }
+            if report.held_local_removals > 0 {
+                held.push(format!(
+                    "{} local removal(s) held",
+                    report.held_local_removals
+                ));
+            }
+            one_line(&format!(
+                "{}; {} for review, see the log",
+                summary(report),
+                held.join(", ")
+            ))
+        }
         Ok(report) if report.errors.is_empty() => one_line(&summary(report)),
         Ok(report) => one_line(&format!(
             "{}; {} item(s) failed",

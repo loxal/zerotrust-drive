@@ -8,13 +8,13 @@
 //! a removed file goes to the local trash, a replaced file is set aside
 //! and trashed only once its successor is in place.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::engine::{Cycle, Fatal};
+use super::engine::{ALL_GONE_MIN, Cycle, Fatal, exceeds_mass_deletion};
 use super::local::{self, ASIDE_PREFIX, Kind, Stat, TEMP_PREFIX, join_rel, split_rel};
 use super::prefetch::{Prefetch, Staged};
 use super::state::Entry;
@@ -110,7 +110,8 @@ impl Cycle<'_> {
         bootstrap: bool,
     ) -> Result<(), Fatal> {
         let overlay: HashMap<String, Option<DriveFile>> = items.into_iter().collect();
-        let mut gone: Vec<String> = Vec::new();
+        let mut gone_excluded: BTreeSet<String> = BTreeSet::new();
+        let mut gone_remote: BTreeSet<String> = BTreeSet::new();
         let mut upserts = Vec::new();
         for (id, file) in &overlay {
             // A parked item is released once Drive reports a new version.
@@ -134,14 +135,14 @@ impl Cycle<'_> {
                     && self.state.excluded.insert(parent.clone())
                     && let Some(rel) = self.state.path_of(parent)
                 {
-                    gone.push(rel.to_string());
+                    gone_excluded.insert(rel.to_string());
                 }
             }
         }
         for (id, file) in &overlay {
             let known = self.state.path_of(id).map(str::to_string);
             let Some(file) = file else {
-                gone.extend(known);
+                gone_remote.extend(known);
                 continue;
             };
             match self.locate(file, &overlay, None) {
@@ -158,7 +159,8 @@ impl Cycle<'_> {
                         known: known.is_some(),
                     });
                 }
-                Place::Outside | Place::Ignored => gone.extend(known),
+                Place::Outside => gone_remote.extend(known),
+                Place::Ignored => gone_excluded.extend(known),
                 Place::Invalid { own } => {
                     if own {
                         self.report.errors.push(format!(
@@ -172,11 +174,29 @@ impl Cycle<'_> {
                 }
             }
         }
+        // Items below an excluded or ignored folder that went unlisted on a
+        // full relisting belong to the intentional exclusion, not an
+        // unexpected remote deletion.
+        if !gone_excluded.is_empty() {
+            gone_remote.retain(|rel| {
+                !gone_excluded
+                    .iter()
+                    .any(|excluded| local::within(rel, excluded))
+            });
+        }
         let keep: HashSet<String> = upserts.iter().map(|up| up.file.id.clone()).collect();
-        gone.sort_by(|a, b| depth(b).cmp(&depth(a)).then_with(|| b.cmp(a)));
         let mut gone_dirs = Vec::new();
-        for rel in gone {
+        let mut excluded_list: Vec<String> = gone_excluded.into_iter().collect();
+        excluded_list.sort_by(|a, b| depth(b).cmp(&depth(a)).then_with(|| b.cmp(a)));
+        for rel in excluded_list {
             self.remove_gone(&rel, &keep, &mut gone_dirs)?;
+        }
+        if !self.hold_local_removals(&gone_remote, &keep) {
+            let mut remote_list: Vec<String> = gone_remote.into_iter().collect();
+            remote_list.sort_by(|a, b| depth(b).cmp(&depth(a)).then_with(|| b.cmp(a)));
+            for rel in remote_list {
+                self.remove_gone(&rel, &keep, &mut gone_dirs)?;
+            }
         }
         // New files to download, in the order settle installs them.
         let mut fresh: Vec<&Upsert> = upserts
@@ -306,6 +326,64 @@ impl Cycle<'_> {
     fn remote_name_for(&self, rel: &str, file: &DriveFile) -> Option<String> {
         let (_, name) = split_rel(rel);
         (self.options.mirror && name != file.name).then(|| file.name.clone())
+    }
+
+    /// Whether to hold this cycle's remote-driven local removals for review:
+    /// more than [`super::engine::MASS_DELETION`] items that are also more
+    /// than a tenth of the index, or at least 90% (including all) of
+    /// [`ALL_GONE_MIN`] or more items. Held items remain indexed and untouched
+    /// locally, and their Drive ids are queued in `retry` so the next cycle
+    /// (or one with `--allow-deletions N`) sees them again.
+    fn hold_local_removals(&mut self, gone: &BTreeSet<String>, keep: &HashSet<String>) -> bool {
+        if gone.is_empty() {
+            return false;
+        }
+        let mut affected: BTreeSet<String> = BTreeSet::new();
+        for rel in gone {
+            let Some(entry) = self.state.entry(rel) else {
+                continue;
+            };
+            if keep.contains(&entry.id) {
+                continue;
+            }
+            affected.insert(rel.clone());
+            if entry.dir {
+                for below in self.state.below(rel) {
+                    if let Some(child) = self.state.entry(&below)
+                        && !keep.contains(&child.id)
+                    {
+                        affected.insert(below);
+                    }
+                }
+            }
+        }
+        let count = affected.len() as u64;
+        if count == 0 {
+            return false;
+        }
+        let total = self.state.len() as u64;
+        let reason = if total >= ALL_GONE_MIN && count == total {
+            "every synced item is gone on Drive, as when the Drive folder was emptied or a listing came back empty".to_string()
+        } else if exceeds_mass_deletion(count, total) {
+            format!("{count} of {total} synced items were removed on Drive at once")
+        } else {
+            return false;
+        };
+        if self
+            .options
+            .allow_deletions
+            .is_some_and(|allowed| count <= allowed)
+        {
+            return false;
+        }
+        for rel in gone {
+            if let Some(entry) = self.state.entry(rel) {
+                self.retry.insert(entry.id.clone());
+            }
+        }
+        self.report.held_local_removals = count;
+        self.report.held_local_reason = Some(reason);
+        true
     }
 
     /// The indexed item at `rel` left the synced folder on Drive. A folder

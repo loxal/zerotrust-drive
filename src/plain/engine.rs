@@ -33,6 +33,19 @@ const PARKED_RETENTION: i64 = 7 * 24 * 3600;
 const PROGRESS_EVERY: Duration = Duration::from_secs(10);
 /// Periodic full local scan backstop while event-driven watching is active.
 const FULL_SCAN_BACKSTOP: Duration = Duration::from_secs(300);
+/// Above this many synced items gone at once (that are also more than a tenth
+/// of the index), deletions are held for review.
+pub(super) const MASS_DELETION: u64 = 50;
+/// With at least this many synced items, losing all or nearly all of them
+/// (at least 90%) at once is held as well.
+pub(super) const ALL_GONE_MIN: u64 = 10;
+
+/// Whether removing `count` of `total` synced items in a single cycle exceeds
+/// the mass-deletion thresholds shared by push and pull.
+pub(super) fn exceeds_mass_deletion(count: u64, total: u64) -> bool {
+    (total >= ALL_GONE_MIN && count.saturating_mul(10) >= total.saturating_mul(9))
+        || (count > MASS_DELETION && count.saturating_mul(10) > total)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LocalScan {
@@ -575,20 +588,32 @@ impl<'a> Session<'a> {
         }
         cycle.state.start_page_token = Some(token);
         cycle.state.retry = std::mem::take(&mut cycle.retry);
-        cycle.state.held = if cycle.report.held_deletions > 0 {
+        cycle.state.held = if cycle.report.any_held() {
             let since = cycle
                 .state
                 .held
                 .as_ref()
-                .filter(|previous| previous.count > 0)
+                .filter(|previous| previous.any())
                 .map_or(cycle.now, |previous| previous.since);
             Some(state::Held {
                 count: cycle.report.held_deletions,
-                reason: cycle
-                    .report
-                    .held_reason
-                    .clone()
-                    .unwrap_or_else(|| "too many at once".to_string()),
+                reason: if cycle.report.held_deletions > 0 {
+                    cycle
+                        .report
+                        .held_reason
+                        .clone()
+                        .unwrap_or_else(|| "too many at once".to_string())
+                } else {
+                    String::new()
+                },
+                local_removals: cycle.report.held_local_removals,
+                local_reason: (cycle.report.held_local_removals > 0).then(|| {
+                    cycle
+                        .report
+                        .held_local_reason
+                        .clone()
+                        .unwrap_or_else(|| "too many at once".to_string())
+                }),
                 since,
             })
         } else {
@@ -829,9 +854,8 @@ pub(super) fn watch_loop(
                     last_full_scan = Instant::now();
                 }
                 skipped_unstable = report.skipped_unstable;
-                needs_full_scan = report.skipped_unstable > 0
-                    || report.held_deletions > 0
-                    || !report.errors.is_empty();
+                needs_full_scan =
+                    report.skipped_unstable > 0 || report.any_held() || !report.errors.is_empty();
             }
             Err(_) => {
                 needs_full_scan = true;

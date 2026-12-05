@@ -428,6 +428,9 @@ impl ServiceStatus {
                 if let Some(held) = record.held_advice() {
                     lines.push(held);
                 }
+                if let Some(held_local) = record.held_local_advice() {
+                    lines.push(held_local);
+                }
                 if let Some(failure) = record.failure_advice() {
                     lines.push(failure);
                 }
@@ -463,6 +466,12 @@ impl ServiceStatus {
         if let Some(Ok(record)) = &self.cycle {
             if record.held_deletions > 0 {
                 parts.push(format!("{} deletion(s) held", record.held_deletions));
+            }
+            if record.held_local_removals > 0 {
+                parts.push(format!(
+                    "{} local removal(s) held",
+                    record.held_local_removals
+                ));
             }
             if !record.ok && record.consecutive_failures >= cycle::FAILURE_ADVICE_THRESHOLD {
                 parts.push(format!(
@@ -584,7 +593,7 @@ pub(crate) fn status_on(
     status.refusal = crate::refusal::read(&host.paths, name).transpose();
     let mut cycle = cycle::read(&host.paths, name).transpose();
     if let Some(Ok(record)) = cycle.as_mut()
-        && record.held_deletions > 0
+        && record.any_held()
         && record.rerun.is_none()
         && let Ok(Definition {
             instance: definition::Instance::Plain { remote, local_dir },
