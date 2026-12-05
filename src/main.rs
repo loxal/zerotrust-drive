@@ -1467,12 +1467,32 @@ fn main() {
     exit_process(status);
 }
 
+const LOCAL_VOLUME_NAME: &str = "ZeroTrust Drive";
+const REMOTE_VOLUME_NAME: &str = "ZeroTrust Drive - Google Drive";
+
+/// fuser 0.19 rejects commas, backslashes, and NUL bytes in `MountOption::CUSTOM`
+/// (and non-Linux `FSName`) because mount helpers split on commas and decode escapes.
+const fn contains_disallowed_mount_option_char(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if matches!(bytes[i], b',' | b'\\' | b'\0') {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+const _: () = assert!(!contains_disallowed_mount_option_char(LOCAL_VOLUME_NAME));
+const _: () = assert!(!contains_disallowed_mount_option_char(REMOTE_VOLUME_NAME));
+
 /// Finder name of the mounted volume.
 fn volume_name(remote: bool) -> &'static str {
     if remote {
-        "ZeroTrust Drive - Google Drive"
+        REMOTE_VOLUME_NAME
     } else {
-        "ZeroTrust Drive"
+        LOCAL_VOLUME_NAME
     }
 }
 
@@ -1615,14 +1635,38 @@ mod main_tests {
                 ]
             );
             let volname = format!("volname={}", volume_name(remote));
-            // A comma would split the value into another mount option.
-            assert!(!volname.contains(','));
+            // fuser 0.19 rejects commas, backslashes, and NULs in CUSTOM mount options.
+            assert!(!contains_disallowed_mount_option_char(&volname));
             let expected = cfg!(target_os = "macos").then(|| MountOption::CUSTOM(volname));
             assert_eq!(options.get(2), expected.as_ref());
             assert_eq!(options.len(), 2 + usize::from(expected.is_some()));
         }
         assert_eq!(volume_name(false), "ZeroTrust Drive");
         assert_eq!(volume_name(true), "ZeroTrust Drive - Google Drive");
+    }
+
+    #[test]
+    fn volume_name_and_mount_options_contain_no_fuser_delimiters() {
+        for remote in [false, true] {
+            let name = volume_name(remote);
+            assert!(!name.is_empty());
+            assert!(!contains_disallowed_mount_option_char(name));
+            for option in mount_options(remote) {
+                if let MountOption::FSName(value)
+                | MountOption::Subtype(value)
+                | MountOption::CUSTOM(value) = option
+                {
+                    assert!(
+                        !contains_disallowed_mount_option_char(&value),
+                        "mount option {value:?} contains a character fuser 0.19 rejects"
+                    );
+                }
+            }
+        }
+        assert!(contains_disallowed_mount_option_char("bad,name"));
+        assert!(contains_disallowed_mount_option_char(r"bad\name"));
+        assert!(contains_disallowed_mount_option_char("bad\0name"));
+        assert!(!contains_disallowed_mount_option_char("ZeroTrust Drive"));
     }
 
     #[test]

@@ -1748,17 +1748,26 @@ impl FsInner {
     }
 }
 
+/// Minimum `max_write` accepted by fuser 0.19 and honored by the FUSE kernel
+/// ABI (`FUSE_MIN_MAX_WRITE` = 4 KiB).
+const FUSE_MIN_MAX_WRITE: u32 = 4096;
+const _: () = assert!(v2::CHUNK_SIZE >= FUSE_MIN_MAX_WRITE as usize);
+
 /// The `max_write` and `max_readahead` to negotiate at FUSE init: v2's chunk
-/// and read bounds, each capped by the transport's `limit`. A v1 store keeps
-/// the kernel defaults unless a limit applies.
+/// and read bounds, each capped by the transport's `limit` and floored to the
+/// kernel minimums (`max_write >= 4096`, `max_readahead >= 1`). A v1 store
+/// keeps the kernel defaults unless a limit applies.
 fn transfer_bounds(format: StoreFormat, limit: Option<u32>) -> Option<(u32, u32)> {
     let cap = |size: usize| {
         let size = u32::try_from(size).unwrap_or(u32::MAX);
         limit.map_or(size, |limit| size.min(limit))
     };
     match (format, limit) {
-        (StoreFormat::V2, _) => Some((cap(v2::CHUNK_SIZE), cap(v2::MAX_FUSE_READ_SIZE))),
-        (StoreFormat::V1, Some(limit)) => Some((limit, limit)),
+        (StoreFormat::V2, _) => Some((
+            cap(v2::CHUNK_SIZE).max(FUSE_MIN_MAX_WRITE),
+            cap(v2::MAX_FUSE_READ_SIZE).max(1),
+        )),
+        (StoreFormat::V1, Some(limit)) => Some((limit.max(FUSE_MIN_MAX_WRITE), limit.max(1))),
         (StoreFormat::V1, None) => None,
     }
 }
@@ -3645,12 +3654,8 @@ impl ZeroTrustFs {
         Ok(())
     }
 
-    /// Perform the no-flags rename core without a FUSE reply dependency. A
-    /// replacement is committed immediately even when its old file root is
-    /// empty, so no acknowledged overwrite depends only on debounce timing.
-    /// Overwriting a clean read-only open v2 file moves the replaced inode into
-    /// `orphan_inodes` so open readers keep seeing its immutable snapshot until
-    /// their last `release`.
+    /// Rename a directory entry without special flags.
+    #[cfg(test)]
     fn rename_name(
         &self,
         parent: u64,
@@ -3658,6 +3663,34 @@ impl ZeroTrustFs {
         newparent: u64,
         newname: &str,
     ) -> Result<(), std::io::Error> {
+        self.rename_name_with_flags(
+            parent,
+            name,
+            newparent,
+            newname,
+            fuser::RenameFlags::empty(),
+        )
+    }
+
+    /// Perform the rename core without a FUSE reply dependency, supporting
+    /// `RENAME_NOREPLACE` (Linux) / `RENAME_EXCL` (macOS) and rejecting any
+    /// other non-empty flag with `EINVAL`. A replacement is committed
+    /// immediately even when its old file root is empty, so no acknowledged
+    /// overwrite depends only on debounce timing. Overwriting a clean read-only
+    /// open v2 file moves the replaced inode into `orphan_inodes` so open
+    /// readers keep seeing its immutable snapshot until their last `release`.
+    fn rename_name_with_flags(
+        &self,
+        parent: u64,
+        name: &str,
+        newparent: u64,
+        newname: &str,
+        flags: fuser::RenameFlags,
+    ) -> Result<(), std::io::Error> {
+        if has_unsupported_rename_flags(flags) {
+            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        let no_replace = (flags.bits() & RENAME_NO_REPLACE_FLAG.bits()) != 0;
         let _persistence = self.inner.persistence_mutex.lock().unwrap();
         self.inner.ensure_writable()?;
         let (ino, disk_file_to_remove, overwritten_ino, previous_state, orphan_overwritten) = {
@@ -3686,6 +3719,9 @@ impl ZeroTrustFs {
             let mut overwritten = None;
             let mut orphan_existing = false;
             if let Some(existing) = Self::find_child(&state, newparent, newname) {
+                if no_replace {
+                    return Err(std::io::Error::from_raw_os_error(libc::EEXIST));
+                }
                 if existing == ino {
                     return Ok(());
                 }
@@ -4082,6 +4118,17 @@ fn check_access(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+const RENAME_NO_REPLACE_FLAG: fuser::RenameFlags = fuser::RenameFlags::RENAME_NOREPLACE;
+#[cfg(target_os = "macos")]
+const RENAME_NO_REPLACE_FLAG: fuser::RenameFlags = fuser::RenameFlags::RENAME_EXCL;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const RENAME_NO_REPLACE_FLAG: fuser::RenameFlags = fuser::RenameFlags::empty();
+
+fn has_unsupported_rename_flags(flags: fuser::RenameFlags) -> bool {
+    (flags.bits() & !RENAME_NO_REPLACE_FLAG.bits()) != 0
+}
+
 fn io_to_errno(e: &std::io::Error) -> fuser::Errno {
     fuser::Errno::from_i32(e.raw_os_error().unwrap_or(libc::EIO))
 }
@@ -4092,9 +4139,9 @@ impl Filesystem for ZeroTrustFs {
         if let Some((max_write, max_readahead)) =
             transfer_bounds(self.inner.format, self.transfer_limit)
         {
-            config.set_max_write(max_write).map_err(|maximum| {
+            config.set_max_write(max_write).map_err(|allowed| {
                 std::io::Error::other(format!(
-                    "kernel rejected bounded write size {max_write} (maximum {maximum})"
+                    "kernel rejected bounded write size {max_write} (allowed {allowed})"
                 ))
             })?;
             if let Err(maximum) = config.set_max_readahead(max_readahead) {
@@ -4189,6 +4236,8 @@ impl Filesystem for ZeroTrustFs {
         _chgtime: Option<SystemTime>,
         _bkuptime: Option<SystemTime>,
         _flags: Option<fuser::BsdFileFlags>,
+        // FUSE_HANDLE_KILLPRIV_V2 is not negotiated, so the kernel clears suid/sgid itself.
+        _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
         let call = crate::telemetry::FuseCall::begin(crate::telemetry::FuseOp::Setattr);
@@ -4202,7 +4251,15 @@ impl Filesystem for ZeroTrustFs {
         }
     }
 
-    fn open(&self, _req: &Request, ino: INodeNo, flags: fuser::OpenFlags, reply: ReplyOpen) {
+    fn open(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        flags: fuser::OpenFlags,
+        // FUSE_HANDLE_KILLPRIV_V2 is not negotiated, so the kernel clears suid/sgid itself.
+        _kill_suid_gid: bool,
+        reply: ReplyOpen,
+    ) {
         let call = crate::telemetry::FuseCall::begin(crate::telemetry::FuseOp::Open);
         let writable = flags.acc_mode() != fuser::OpenAccMode::O_RDONLY;
         match self.open_inode_with_mode(ino.0, writable) {
@@ -4366,12 +4423,13 @@ impl Filesystem for ZeroTrustFs {
 
     fn mknod(
         &self,
-        req: &Request,
+        _req: &Request,
         parent: INodeNo,
         name: &OsStr,
         mode: u32,
         _umask: u32,
         _rdev: u32,
+        owner: fuser::Owner,
         reply: ReplyEntry,
     ) {
         let call = crate::telemetry::FuseCall::begin(crate::telemetry::FuseOp::Mknod);
@@ -4439,8 +4497,10 @@ impl Filesystem for ZeroTrustFs {
                 disk_filename: disk_filename.clone(),
                 size: 0,
                 perm: (mode & 0o7777) as u16,
-                uid: req.uid(),
-                gid: req.gid(),
+                // fuser 0.19 passes the kernel-chosen Owner directly for inode
+                // creation (matching the caller on non-idmapped single-user mounts).
+                uid: owner.uid,
+                gid: owner.gid,
                 atime_secs: now,
                 mtime_secs: now,
                 ctime_secs: now,
@@ -4463,12 +4523,15 @@ impl Filesystem for ZeroTrustFs {
 
     fn create(
         &self,
-        req: &Request,
+        _req: &Request,
         parent: INodeNo,
         name: &OsStr,
         mode: u32,
         _umask: u32,
         flags: i32,
+        // FUSE_HANDLE_KILLPRIV_V2 is not negotiated, so the kernel clears suid/sgid itself.
+        _kill_suid_gid: bool,
+        owner: fuser::Owner,
         reply: ReplyCreate,
     ) {
         let call = crate::telemetry::FuseCall::begin(crate::telemetry::FuseOp::Create);
@@ -4528,8 +4591,10 @@ impl Filesystem for ZeroTrustFs {
                 disk_filename: disk_filename.clone(),
                 size: 0,
                 perm: (mode & 0o7777) as u16,
-                uid: req.uid(),
-                gid: req.gid(),
+                // fuser 0.19 passes the kernel-chosen Owner directly for inode
+                // creation (matching the caller on non-idmapped single-user mounts).
+                uid: owner.uid,
+                gid: owner.gid,
                 atime_secs: now,
                 mtime_secs: now,
                 ctime_secs: now,
@@ -4579,11 +4644,12 @@ impl Filesystem for ZeroTrustFs {
 
     fn mkdir(
         &self,
-        req: &Request,
+        _req: &Request,
         parent: INodeNo,
         name: &OsStr,
         mode: u32,
         _umask: u32,
+        owner: fuser::Owner,
         reply: ReplyEntry,
     ) {
         let call = crate::telemetry::FuseCall::begin(crate::telemetry::FuseOp::Mkdir);
@@ -4629,8 +4695,10 @@ impl Filesystem for ZeroTrustFs {
                 disk_filename: String::new(),
                 size: 0,
                 perm: (mode & 0o7777) as u16,
-                uid: req.uid(),
-                gid: req.gid(),
+                // fuser 0.19 passes the kernel-chosen Owner directly for inode
+                // creation (matching the caller on non-idmapped single-user mounts).
+                uid: owner.uid,
+                gid: owner.gid,
                 atime_secs: now,
                 mtime_secs: now,
                 ctime_secs: now,
@@ -4748,6 +4816,8 @@ impl Filesystem for ZeroTrustFs {
         newparent: INodeNo,
         newname: &OsStr,
         flags: fuser::RenameFlags,
+        // Only populated for RENAME_WHITEOUT, which we reject below with EINVAL.
+        _owner: Option<fuser::Owner>,
         reply: ReplyEmpty,
     ) {
         let call = crate::telemetry::FuseCall::begin(crate::telemetry::FuseOp::Rename);
@@ -4755,9 +4825,11 @@ impl Filesystem for ZeroTrustFs {
             reply.error(call.fail(fuser::Errno::EROFS));
             return;
         }
-        if !flags.is_empty() {
-            // Silently ignoring RENAME_NOREPLACE/EXCHANGE can destroy data.
-            reply.error(call.fail(fuser::Errno::ENOSYS));
+        if has_unsupported_rename_flags(flags) {
+            // fuser 0.19 forwards macOS renamex_np flags and requires EINVAL for
+            // unsupported rename flags; silently ignoring RENAME_EXCHANGE/SWAP
+            // or RENAME_WHITEOUT could destroy data.
+            reply.error(call.fail(fuser::Errno::EINVAL));
             return;
         }
         let name_str = match name.to_str() {
@@ -4778,7 +4850,7 @@ impl Filesystem for ZeroTrustFs {
             reply.error(call.fail(fuser::Errno::ENAMETOOLONG));
             return;
         }
-        match self.rename_name(parent.0, name_str, newparent.0, newname_str) {
+        match self.rename_name_with_flags(parent.0, name_str, newparent.0, newname_str, flags) {
             Ok(()) => reply.ok(),
             Err(error) => {
                 if !matches!(
@@ -4790,6 +4862,7 @@ impl Filesystem for ZeroTrustFs {
                             | libc::EINVAL
                             | libc::ENOTEMPTY
                             | libc::EBUSY
+                            | libc::EEXIST
                     )
                 ) {
                     eprintln!(
@@ -4912,6 +4985,17 @@ mod tests {
             transfer_bounds(StoreFormat::V1, Some(4 << 20)),
             Some((4 << 20, 4 << 20))
         );
+        // fuser 0.19 rejects set_max_write(< 4096) and set_max_readahead(0).
+        assert_eq!(
+            transfer_bounds(StoreFormat::V2, Some(512)),
+            Some((4096, 512))
+        );
+        assert_eq!(transfer_bounds(StoreFormat::V2, Some(0)), Some((4096, 1)));
+        assert_eq!(
+            transfer_bounds(StoreFormat::V1, Some(512)),
+            Some((4096, 512))
+        );
+        assert_eq!(transfer_bounds(StoreFormat::V1, Some(0)), Some((4096, 1)));
     }
 
     /// Derive a key with a fixed cheap test salt+params. Keeps the
@@ -9558,5 +9642,93 @@ mod tests {
         assert_eq!(reopened.getattr_inode(source).unwrap().nlink, 0);
         assert!(reopened.release_inode(source).is_err());
         assert!(reopened.inner.orphan_inodes.read().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rename_flags_support_noreplace_and_reject_unsupported_with_einval() {
+        let dir = crate::remote::TestDir::new("rename-flags");
+        let mut ztfs = ZeroTrustFs::new_v2("pw", dir.path().to_path_buf());
+        ztfs.stop_debounce_thread_for_test();
+
+        let source = add_v2_file(&ztfs, "source.txt");
+        let target = add_v2_file(&ztfs, "target.txt");
+        ztfs.open_inode(source).unwrap();
+        ztfs.write_inode_content(source, 0, b"source-data").unwrap();
+        ztfs.open_inode(target).unwrap();
+        ztfs.write_inode_content(target, 0, b"target-data").unwrap();
+        ztfs.flush_state().unwrap();
+        ztfs.release_inode(source).unwrap();
+        ztfs.release_inode(target).unwrap();
+
+        #[cfg(target_os = "macos")]
+        let unsupported_flags = [
+            fuser::RenameFlags::RENAME_SWAP,
+            fuser::RenameFlags::RENAME_EXCL | fuser::RenameFlags::RENAME_SWAP,
+            fuser::RenameFlags::from_bits_retain(1 << 31),
+        ];
+        #[cfg(target_os = "linux")]
+        let unsupported_flags = [
+            fuser::RenameFlags::RENAME_EXCHANGE,
+            fuser::RenameFlags::RENAME_WHITEOUT,
+            fuser::RenameFlags::RENAME_NOREPLACE | fuser::RenameFlags::RENAME_EXCHANGE,
+            fuser::RenameFlags::from_bits_retain(1 << 31),
+        ];
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let unsupported_flags = [fuser::RenameFlags::from_bits_retain(1 << 31)];
+
+        for flags in unsupported_flags {
+            let err = ztfs
+                .rename_name_with_flags(1, "source.txt", 1, "target.txt", flags)
+                .unwrap_err();
+            assert_eq!(
+                err.raw_os_error(),
+                Some(libc::EINVAL),
+                "unsupported rename flags {flags:?} must return EINVAL"
+            );
+        }
+
+        if !RENAME_NO_REPLACE_FLAG.is_empty() {
+            // Overwriting an existing target must fail with EEXIST.
+            let err = ztfs
+                .rename_name_with_flags(1, "source.txt", 1, "target.txt", RENAME_NO_REPLACE_FLAG)
+                .unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(libc::EEXIST));
+
+            // Self-rename with NOREPLACE/EXCL also fails with EEXIST.
+            let self_err = ztfs
+                .rename_name_with_flags(1, "source.txt", 1, "source.txt", RENAME_NO_REPLACE_FLAG)
+                .unwrap_err();
+            assert_eq!(self_err.raw_os_error(), Some(libc::EEXIST));
+
+            // Both files stay intact after refused renames.
+            assert_eq!(
+                ztfs.read_v2_inode_range(source, 0, 64).unwrap(),
+                b"source-data"
+            );
+            assert_eq!(
+                ztfs.read_v2_inode_range(target, 0, 64).unwrap(),
+                b"target-data"
+            );
+
+            // Moving to an absent name succeeds with NOREPLACE/EXCL.
+            ztfs.rename_name_with_flags(1, "source.txt", 1, "fresh.txt", RENAME_NO_REPLACE_FLAG)
+                .unwrap();
+            {
+                let state = ztfs.inner.state.read().unwrap();
+                assert!(ZeroTrustFs::find_child(&state, 1, "source.txt").is_none());
+                assert_eq!(
+                    ZeroTrustFs::find_child(&state, 1, "fresh.txt"),
+                    Some(source)
+                );
+                assert_eq!(
+                    ZeroTrustFs::find_child(&state, 1, "target.txt"),
+                    Some(target)
+                );
+            }
+            assert_eq!(
+                ztfs.read_v2_inode_range(source, 0, 64).unwrap(),
+                b"source-data"
+            );
+        }
     }
 }
