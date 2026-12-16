@@ -103,9 +103,9 @@ state" (Lifub `agent/prompts/agent-instructions.md`); update every copy in the
 same change set.
 
 Before concluding a task, apply the gist of Lifub's
-`agent/public.skills/finalize-finish-closeout-address-open-topics-issues.skill.md`
-unless that is beyond reasonable: finish the worthwhile open topics the task
-left, and leave its Git state reconciled. In every repository the task
+`agent/public.skills/closeout-finalize-and-finish-and-address-open-topics-and-issues.skill.md`
+unless that is beyond reasonable: finish the actionable in-scope open topics the
+task left, and leave its Git state reconciled. In every repository the task
 touched, inventory the registered worktrees, local and remote branches, stashes and
 uncommitted changes. Integrate each completed, authorized unit against the
 current upstream, commit and push it under that repository's rules, and prove
