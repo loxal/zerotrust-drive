@@ -25,7 +25,7 @@ use super::format::{MARKER_NAME, valid_gdrive_id};
 pub(crate) use super::provider::{
     ProviderCapabilities, RemoteFile, RemoteProvider, RetryPolicy, UploadCheckpoint,
 };
-use super::{RemoteError, hex, md5_file, unhex};
+use super::{RemoteError, hex, md5_file, md5_open, unhex};
 use crate::telemetry::{self, RequestClass};
 
 pub(crate) const GOOGLE_API: &str = "https://www.googleapis.com";
@@ -438,24 +438,6 @@ fn read_source(
         )));
     }
     Ok(bytes)
-}
-
-/// MD5 and length of an open file from its start.
-fn md5_open(file: &mut File) -> std::io::Result<([u8; 16], u64)> {
-    use md5::Digest;
-    file.seek(SeekFrom::Start(0))?;
-    let mut hasher = md5::Md5::new();
-    let mut buffer = vec![0u8; 1 << 20];
-    let mut total = 0u64;
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-        total += read as u64;
-    }
-    Ok((hasher.finalize().into(), total))
 }
 
 /// Persistent identity of one resumable upload session tied to a mutable

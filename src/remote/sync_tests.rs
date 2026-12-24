@@ -1135,6 +1135,124 @@ fn verify_walks_the_complete_remote_closure() {
     assert!(report.objects >= 6, "{report:?}");
 }
 
+pub(crate) fn check_fresh_verification(
+    remote: &Remote<'_>,
+    origin: &Store,
+    id: &str,
+    bytes: &[u8],
+    take_reads: impl Fn() -> Vec<usize>,
+    corrupt: impl Fn(),
+) {
+    let state = origin.state(remote.folder_id);
+    let incoming = state.incoming_dir();
+    let path = incoming_pack_path(&incoming, id);
+    assert!(bytes.len() > HEADER_PROBE as usize);
+    let interrupted = incoming.join(format!("{VERIFY_PREFIX}{}", hex(&[42; 16])));
+    std::fs::write(&interrupted, bytes).unwrap();
+    let report = verify(remote, &origin.local(), &state, false).unwrap();
+    assert!(report.problems.is_empty(), "{report:?}");
+    assert!(interrupted.exists());
+    take_reads();
+    for saved in [None, Some(bytes), Some(&bytes[..123])] {
+        if let Some(prefix) = saved {
+            std::fs::write(&path, prefix).unwrap();
+        }
+        let report = verify(remote, &origin.local(), &state, true).unwrap();
+        assert!(report.problems.is_empty(), "{report:?}");
+        assert_eq!(take_reads(), [HEADER_PROBE as usize, bytes.len()]);
+        assert_eq!(
+            std::fs::read_dir(&incoming).unwrap().count(),
+            usize::from(saved.is_some())
+        );
+        if let Some(prefix) = saved {
+            assert_eq!(std::fs::read(&path).unwrap(), prefix);
+        }
+    }
+    std::fs::write(&path, bytes).unwrap();
+    corrupt();
+    let report = verify(remote, &origin.local(), &state, true).unwrap();
+    assert!(
+        report.problems.iter().any(|issue| issue.contains("md5")),
+        "{report:?}"
+    );
+    assert_eq!(take_reads(), [HEADER_PROBE as usize, bytes.len()]);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(std::fs::read_dir(incoming).unwrap().count(), 1);
+}
+
+#[test]
+fn google_full_verify_fetches_fresh_bytes_and_preserves_pull_progress() {
+    let env = Env::new();
+    let origin = Store::origin("verify-google");
+    env.push(&origin).unwrap();
+    let pack = only_pack(&env);
+    check_fresh_verification(
+        &env.remote(),
+        &origin,
+        &pack.id,
+        &pack.content,
+        || {
+            env.fake
+                .take_pack_reads()
+                .into_iter()
+                .map(|(id, len)| {
+                    assert_eq!(id, pack.id);
+                    len
+                })
+                .collect()
+        },
+        || env.fake.corrupt_pack_download(&pack.id),
+    );
+}
+
+#[test]
+fn yandex_bootstrap_uses_only_the_admitted_suffix() {
+    use crate::remote::provider::RemoteProvider;
+    use crate::remote::yandex_fake::FakeYandexDisk;
+
+    let fake = FakeYandexDisk::start();
+    let client = fake.client();
+    let folder = "disk:/resume";
+    client.resolve_folder_path(folder).unwrap();
+    let remote = Remote {
+        provider: &client,
+        folder_id: folder,
+        log: &quiet,
+    };
+    let origin = Store::origin("yandex-resume");
+    push(&remote, &origin.local(), &mut origin.state(folder)).unwrap();
+    let pack = client
+        .list(&format!("{folder}/packs"))
+        .unwrap()
+        .pop()
+        .unwrap();
+    let bytes = client.download_bytes(&pack, pack.size.unwrap()).unwrap();
+    let dir = TestDir::new("yandex-admission");
+    let base = dir.path().join("store");
+    std::fs::create_dir(&base).unwrap();
+    let kdf = remote_kdf(&remote).unwrap();
+    let mut state = RemoteState::open(&dir.path().join("state"), folder).unwrap();
+    let path = incoming_pack_path(&state.incoming_dir(), &pack.id);
+    let prefix = bytes.len() / 2;
+    std::fs::write(&path, &bytes[..prefix]).unwrap();
+    let needed = INCOMING_FREE_RESERVE + (bytes.len() - prefix) as u64;
+    {
+        let _low = FreeBytesGuard::new(needed - 1);
+        let result = bootstrap(&remote, &base, "replica", &origin.key, &kdf, &mut state);
+        assert!(matches!(result, Err(RemoteError::Local(_))), "{result:?}");
+        assert!(!base.join(v2::ROOT_FILE).exists());
+        assert_eq!(std::fs::read(&path).unwrap(), &bytes[..prefix]);
+    }
+    fake.take_downloads(&pack.id);
+    let _exact = FreeBytesGuard::new(needed);
+    bootstrap(&remote, &base, "replica", &origin.key, &kdf, &mut state).unwrap();
+    assert_eq!(
+        fake.take_downloads(&pack.id),
+        [(Some(format!("bytes={prefix}-")), bytes.len() - prefix)]
+    );
+    assert_eq!(Store::open(dir, origin.key).contents(), origin.contents());
+}
+
 /// Requests `action` sends, by endpoint, without token refreshes.
 fn requests<T>(env: &Env, action: impl FnOnce() -> T) -> (T, HashMap<Op, usize>) {
     const OPS: [Op; 11] = [

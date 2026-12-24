@@ -148,6 +148,8 @@ struct State {
     /// [`REFRESH_TOKEN`]'s grant was revoked.
     refresh_revoked: bool,
     counts: HashMap<Op, usize>,
+    pack_reads: Vec<(String, usize)>,
+    corrupt_pack: Option<String>,
     in_flight: HashMap<Op, usize>,
     peak_in_flight: HashMap<Op, usize>,
     next_id: u64,
@@ -676,6 +678,14 @@ impl FakeDrive {
 
     pub(crate) fn count(&self, op: Op) -> usize {
         self.lock().counts.get(&op).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn take_pack_reads(&self) -> Vec<(String, usize)> {
+        std::mem::take(&mut self.lock().pack_reads)
+    }
+
+    pub(crate) fn corrupt_pack_download(&self, id: &str) {
+        self.lock().corrupt_pack = Some(id.to_owned());
     }
 
     pub(crate) fn peak_in_flight(&self, op: Op) -> usize {
@@ -1251,6 +1261,19 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>, base: &str) {
         base,
         chunk_limit,
     );
+    if op == Op::Media
+        && let Some(id) = target.as_ref()
+        && let Some(file) = guard.files.get(id)
+        && file.name.ends_with(".zpk")
+    {
+        if guard.corrupt_pack.as_ref() == Some(id)
+            && reply.body.len() == file.content.len()
+            && let Some(last) = reply.body.last_mut()
+        {
+            *last ^= 1;
+        }
+        guard.pack_reads.push((id.clone(), reply.body.len()));
+    }
     if op == Op::List
         && matches!(fault, Some(Fault::ListLag))
         && let Some(latest) = guard.creation_order.last().cloned()

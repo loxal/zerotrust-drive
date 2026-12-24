@@ -203,13 +203,26 @@ pub(crate) fn md5_bytes(bytes: &[u8]) -> [u8; 16] {
 
 /// MD5 and length of a whole local file, streamed.
 pub(crate) fn md5_file(path: &std::path::Path) -> std::io::Result<([u8; 16], u64)> {
+    md5_open(&mut std::fs::File::open(path)?)
+}
+
+/// Hash the opened file, not a second lookup of its name.
+fn md5_open(file: &mut std::fs::File) -> std::io::Result<([u8; 16], u64)> {
+    md5_open_checked(file, || Ok(()))
+}
+
+fn md5_open_checked<E: From<std::io::Error>>(
+    file: &mut std::fs::File,
+    check: impl Fn() -> Result<(), E>,
+) -> Result<([u8; 16], u64), E> {
     use md5::Digest;
-    use std::io::Read;
-    let mut file = std::fs::File::open(path)?;
+    use std::io::{Read, Seek};
+    file.rewind()?;
     let mut hasher = md5::Md5::new();
     let mut buffer = vec![0u8; 1 << 20];
     let mut total = 0u64;
     loop {
+        check()?;
         let read = file.read(&mut buffer)?;
         if read == 0 {
             break;

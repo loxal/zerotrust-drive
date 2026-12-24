@@ -430,6 +430,12 @@ every upload's size and MD5 (including after HTTP `202 Accepted`), and delete ad
 permanently on unmount. Keep Yandex's 30-day upload allowance (twice account capacity) in mind for
 write-heavy stores.
 
+If a pull stops partway through a pack, run it again with the same remote and local store.
+On Yandex Disk, `zdrive` requests only the missing bytes and checks the entire pack before
+using it. If the server ignores the range, the full response replaces the partial copy.
+If a resumed pack fails its checksum, `zdrive` can retry once from the beginning within the
+existing retry and time limits. A complete, valid staged pack needs no further download.
+
 #### Mounting with automatic sync
 
 Keep the store out of synced folders, then mount it with `--remote`:
@@ -469,6 +475,11 @@ Keep the store out of synced folders, then mount it with `--remote`:
 (pull), no remote store, remote store without a generation, a different store (other key
 material), DIVERGED or FORKED, and exits with status 1 for the last three. A push resumes
 interrupted uploads, including a resumable upload session that a killed process had begun.
+
+On both providers, `remote verify --full` downloads every pack afresh, even if a local copy
+is complete. It uses separate temporary files, so an audit does not consume an interrupted
+pull's progress. Allow space for the packs being checked in parallel in addition to any saved
+downloads. Omit `--full` to check the metadata, pack headers and object coverage only.
 
 `zdrive remote gc` runs in read-only dry-run preview mode by default (with or without a local
 `--encrypted-dir` metadata cache). Applying reclamation requires
@@ -669,7 +680,7 @@ complete local copy, nothing is streamed on demand, and changes on either side r
 **The files are not encrypted** - they are your existing Drive files, which Google can read. On
 Ubuntu:
 
-    sudo apt install ./zerotrust-drive_0.25.0_amd64.deb      # or _arm64.deb
+    sudo apt install ./zerotrust-drive_0.26.0_amd64.deb      # or _arm64.deb
     zdrive setup --mirror --account you@gmail.com
 
 Setup explains the plan and asks before it changes anything. It signs in with full Drive access:
@@ -879,14 +890,14 @@ Ubuntu 22.04 and newer, and other distributions with glibc 2.34 or newer. On Deb
 download the `.deb` from the [releases page](https://github.com/loxal/zerotrust-drive/releases)
 and install it with apt, which also pulls in `fuse3`:
 
-    sudo apt install ./zerotrust-drive_0.25.0_amd64.deb    # or zerotrust-drive_0.25.0_arm64.deb
+    sudo apt install ./zerotrust-drive_0.26.0_amd64.deb    # or zerotrust-drive_0.26.0_arm64.deb
     zdrive --version
 
 On other distributions, install `fuse3` with the package manager (it provides `fusermount3`,
 which mounts the drive for a regular user) and unpack the tarball instead:
 
-    tar -xzf zdrive-0.25.0-linux-x86_64.tar.gz             # or zdrive-0.25.0-linux-aarch64.tar.gz
-    sudo install -m 0755 zdrive-0.25.0-linux-x86_64/zdrive /usr/local/bin/zdrive
+    tar -xzf zdrive-0.26.0-linux-x86_64.tar.gz             # or zdrive-0.26.0-linux-aarch64.tar.gz
+    sudo install -m 0755 zdrive-0.26.0-linux-x86_64/zdrive /usr/local/bin/zdrive
 
 Each release also lists `SHA256SUMS`; check the downloads with
 `sha256sum --check --ignore-missing SHA256SUMS`. Building from source (see

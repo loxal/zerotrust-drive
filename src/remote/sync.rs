@@ -3589,13 +3589,24 @@ pub(crate) fn verify(
     }
     if full {
         let incoming = state.incoming_dir();
+        // The state lock excludes other audits. Reap only our interrupted
+        // scratch files, never the resumable .zpk files next to them.
+        for entry in std::fs::read_dir(&incoming)? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix(VERIFY_PREFIX))
+                .and_then(unhex::<16>)
+                .is_some()
+                && entry.file_type()?.is_file()
+            {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
         let packs: Vec<&RemotePack> = index.packs.iter().collect();
         let results = parallel_map(&packs, DOWNLOAD_PARALLELISM, &|pack| {
-            verify_pack(
-                remote.provider,
-                pack,
-                &incoming_pack_path(&incoming, &pack.file.id),
-            )
+            verify_pack(remote.provider, pack, &incoming)
         });
         first_fatal(&results)?;
         for result in results.into_iter().flatten() {
@@ -3621,15 +3632,27 @@ pub(crate) fn incoming_pack_path(incoming: &Path, file_id: &str) -> PathBuf {
     }
 }
 
+const VERIFY_PREFIX: &str = ".verify-";
+
 /// Downloads one pack, checks every entry's digest, and deletes the copy.
 fn verify_pack(
     provider: &dyn RemoteProvider,
     pack: &RemotePack,
-    path: &Path,
+    incoming: &Path,
 ) -> Result<Vec<String>, RemoteError> {
+    // Both providers resume from an existing file. Never audit a prior
+    // download or consume the prefix saved by an interrupted pull.
+    let mut nonce = [0; 16];
+    crate::crypto::fill_random(&mut nonce);
+    let path = incoming.join(format!("{VERIFY_PREFIX}{}", hex(&nonce)));
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
     let result = (|| -> Result<Vec<String>, RemoteError> {
-        provider.download_to(&pack.file, path)?;
-        let file = File::open(path)?;
+        provider.download_to(&pack.file, &path)?;
+        let file = File::open(&path)?;
         let mut problems = Vec::new();
         for entry in &pack.entries {
             let mut bytes = vec![0u8; entry.len as usize];

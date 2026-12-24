@@ -43,6 +43,9 @@ pub(crate) enum YandexFault {
     CommitThenDrop,
     TruncateBody(usize),
     CorruptBody,
+    IgnoreRange,
+    ContentRange(Option<&'static str>),
+    ExtraByte,
     /// Accept upload PUT with HTTP 202 and withhold the resource from `GET`
     /// for this many checks before materializing it.
     Accept202Delayed(usize),
@@ -79,6 +82,8 @@ struct State {
     operations: HashMap<String, AsyncOp>,
     faults: VecDeque<(YandexOp, YandexFault)>,
     counts: HashMap<YandexOp, usize>,
+    downloads: Vec<(String, Option<String>, usize)>,
+    corrupt_pack: Option<String>,
     next_ticket: u64,
     oauth_headers: Vec<String>,
     transfer_received_auth: bool,
@@ -108,6 +113,8 @@ impl Default for State {
             operations: HashMap::new(),
             faults: VecDeque::new(),
             counts: HashMap::new(),
+            downloads: Vec::new(),
+            corrupt_pack: None,
             next_ticket: 1,
             oauth_headers: Vec::new(),
             transfer_received_auth: false,
@@ -214,6 +221,14 @@ impl FakeYandexDisk {
 
     pub(crate) fn count(&self, op: YandexOp) -> usize {
         self.lock().counts.get(&op).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn take_downloads(&self, path: &str) -> Vec<(Option<String>, usize)> {
+        self.lock()
+            .downloads
+            .extract_if(.., |(id, _, _)| id == path)
+            .map(|(_, range, len)| (range, len))
+            .collect()
     }
 
     pub(crate) fn saw_oauth_header(&self, token: &str) -> bool {
@@ -650,7 +665,10 @@ fn handle(mut stream: TcpStream, state: Arc<Mutex<State>>, base_url: &str) {
         };
         let mut data = item.content;
         let total = data.len();
-        let (status, headers, mut slice) = if let Some(range) = req.headers.get("range") {
+        let range = req.headers.get("range");
+        let (status, mut headers, mut slice) = if let Some(range) = range
+            && !matches!(remaining_fault, Some(YandexFault::IgnoreRange))
+        {
             let Some(spec) = range.strip_prefix("bytes=") else {
                 send_error(&mut stream, 416, "InvalidRange", None);
                 return;
@@ -687,11 +705,31 @@ fn handle(mut stream: TcpStream, state: Arc<Mutex<State>>, base_url: &str) {
         } else {
             (200, Vec::new(), std::mem::take(&mut data))
         };
-        match remaining_fault {
-            Some(YandexFault::CorruptBody) if !slice.is_empty() => {
-                slice[0] ^= 0xff;
-                send(&mut stream, status, &headers, &slice);
+        if let Some(YandexFault::ContentRange(value)) = remaining_fault {
+            headers.clear();
+            if let Some(value) = value {
+                headers.push(("Content-Range", value.to_owned()));
             }
+        }
+        if matches!(remaining_fault, Some(YandexFault::ExtraByte)) {
+            slice.push(42);
+        }
+        let served = match remaining_fault {
+            Some(YandexFault::TruncateBody(keep)) => keep.min(slice.len()),
+            _ => slice.len(),
+        };
+        {
+            let mut guard = state.lock().unwrap();
+            if ((guard.corrupt_pack.as_ref() == Some(&item.path)
+                && range.is_none_or(|value| value.ends_with('-')))
+                || matches!(remaining_fault, Some(YandexFault::CorruptBody)))
+                && let Some(last) = slice.last_mut()
+            {
+                *last ^= 1;
+            }
+            guard.downloads.push((item.path, range.cloned(), served));
+        }
+        match remaining_fault {
             Some(YandexFault::TruncateBody(keep)) => {
                 let advertised = slice.len();
                 let mut head = format!(
@@ -1041,6 +1079,40 @@ mod tests {
     use crate::remote::{RemoteError, TestDir, md5_bytes};
 
     #[test]
+    fn yandex_full_verify_fetches_fresh_bytes_and_preserves_pull_progress() {
+        let fake = FakeYandexDisk::start();
+        let folder = "disk:/verify";
+        let client = fake.client();
+        client.resolve_folder_path(folder).unwrap();
+        let remote = Remote {
+            provider: &client,
+            folder_id: folder,
+            log: &quiet,
+        };
+        let origin = Store::origin("verify-yandex");
+        sync::push(&remote, &origin.local(), &mut origin.state(folder)).unwrap();
+        let pack = client
+            .list(&format!("{folder}/packs"))
+            .unwrap()
+            .pop()
+            .unwrap();
+        let bytes = client.download_bytes(&pack, pack.size.unwrap()).unwrap();
+        sync::tests::check_fresh_verification(
+            &remote,
+            &origin,
+            &pack.id,
+            &bytes,
+            || {
+                fake.take_downloads(&pack.id)
+                    .into_iter()
+                    .map(|(_, len)| len)
+                    .collect()
+            },
+            || fake.lock().corrupt_pack = Some(pack.id.clone()),
+        );
+    }
+
+    #[test]
     fn yandex_disk_end_to_end_push_bootstrap_pull_verify_fork_and_leases() {
         let fake = FakeYandexDisk::start();
         let folder = "disk:/ZeroTrust Drive";
@@ -1083,6 +1155,8 @@ mod tests {
         assert_eq!(replica.contents(), origin.contents());
 
         // 3. Second edit + push, then status + pull + verify --full on replica.
+        let packs = format!("{folder}/packs");
+        let before = fake.child_names(&packs);
         origin.write("second.bin", content(17, 48 * 1024));
         let second = sync::push(&remote, &origin.local(), &mut origin.state(folder)).unwrap();
         assert_eq!(second.number, origin.head.number);
@@ -1090,6 +1164,27 @@ mod tests {
         let st = sync::status(&remote, &replica.local(), &mut replica.state(folder)).unwrap();
         assert_eq!(st.relation, Relation::RemoteAhead);
 
+        // A bad suffix followed by a bad full copy must not advance the replica.
+        let name = fake
+            .child_names(&packs)
+            .into_iter()
+            .find(|n| !before.contains(n))
+            .unwrap();
+        let id = format!("{packs}/{name}");
+        let root = replica.base.join(crate::v2::ROOT_FILE);
+        let previous = std::fs::read(&root).unwrap();
+        let incoming = replica.state(folder).incoming_dir();
+        let path = sync::incoming_pack_path(&incoming, &id);
+        std::fs::write(&path, &fake.lock().items[&id].content[..32]).unwrap();
+        fake.lock().corrupt_pack = Some(id.clone());
+        let failed = sync::pull(&remote, &replica.local(), &mut replica.state(folder));
+        assert!(
+            matches!(failed, Err(RemoteError::Integrity(_))),
+            "{failed:?}"
+        );
+        assert_eq!(std::fs::read(&root).unwrap(), previous);
+        assert_eq!(path.metadata().unwrap().len(), 0);
+        fake.lock().corrupt_pack = None;
         let pulled = sync::pull(&remote, &replica.local(), &mut replica.state(folder)).unwrap();
         assert_eq!(pulled.outcome, PullOutcome::Advanced);
         replica.reload();
