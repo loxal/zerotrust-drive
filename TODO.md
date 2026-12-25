@@ -5,9 +5,10 @@
   passphrase change seen by a second computer, an upgraded store pushed to a new folder, and 0.27.0
   against such a folder, which it must refuse. They need one Google sign-in. Then update the
   product page, which still describes 0.25.0.
-* Mount once on macOS 27 through `--fuse-backend auto` with macFUSE's FSKit module enabled. Only
-  the refusal path was tested with 0.28.0; the same module mounted fine with an explicit
-  `--fuse-backend fskit` before the test Mac lost its approval for it.
+* Before 0.30.0 is released: mount on macOS 27 with macFUSE 5.5.0 and its FSKit module enabled. The
+  test Mac had 5.4.0, so only the refusal was tested. Check a write and read back, an unmount with
+  an open file by signal and by `umount`, a killed drive restarted as a service, and a first mount
+  while the module is disabled.
 * Google brand verification of the bundled "ZeroTrust Drive" OAuth client: unverified, the consent
   screen may show a generic name and the privacy link stays hidden. Needs a domain-verified
   homepage and privacy page (github.com cannot be verified by us). Since 0.19.0 a mirror requests
@@ -27,8 +28,6 @@
   and 5% (`full`) margins. Same arms, workloads and pairing; more repeats if the spread stays wide.
 * macOS volume icon for the mount: macFUSE's `volicon` is a high-level libfuse module that fuser's
   low-level mount never runs. Serving a virtual `/.VolumeIcon.icns` plus the root FinderInfo xattr
-  from `ZeroTrustFs` would need xattr support and a live macOS kernel-mount check.
-* FSKit backend performance: 0.19.0 mounts through macFUSE's FSKit module when the kernel
-  extension is absent (`--fuse-backend auto`), but W2/W3 were not measured against the kext. The
-  macFUSE wiki lists missing features and lower performance; measure, then decide whether `auto`
-  should ever prefer FSKit while the kext is loaded.
+  from `ZeroTrustFs` would need xattr support and a live macOS mount check.
+* FUSE performance with fuser 0.23: measure W2/W3 through macFUSE's FSKit module, and on both
+  platforms whether more than one request thread (`FUSE_THREADS` in `src/main.rs`) helps.

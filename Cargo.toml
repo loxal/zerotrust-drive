@@ -5,10 +5,10 @@ name = "zerotrust-drive"
 version = "0.30.0"
 license = "AGPL-3.0-only"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.101"
 
 [dependencies]
-fuser = "0.19"
+fuser = "0.23"
 # AES-256-GCM, HKDF and SHA-256 for the store. rustls uses the same library.
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "alloc"] }
 # AEAD: XChaCha20-Poly1305 (24-byte nonce).
@@ -38,7 +38,7 @@ sha2 = "0.11"
 md-5 = "0.11"
 
 [target.'cfg(target_os = "macos")'.build-dependencies]
-cc = "1"
+cc = "1.16"
 
 [profile.release]
 lto = "thin"

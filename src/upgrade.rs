@@ -230,7 +230,6 @@ mod tests {
                     encrypted_dir,
                     mount_dir: dir.path().join("mounts").join(name),
                     custody: Custody::File(dir.path().join("secret")),
-                    fuse_backend: Default::default(),
                 },
                 final_push_wait_secs: 0,
             }

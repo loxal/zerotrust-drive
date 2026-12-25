@@ -105,19 +105,16 @@ pub(crate) fn find_entry<'a>(
         .find(|entry| entry.mount_point == mount_point)
 }
 
-/// FSKit replaces the `fsname` with a per-volume `macfuse://<UUID>` source, so
-/// on macOS any FSKit macFUSE volume at the drive's own mount directory counts
-/// as the drive's.
+/// macFUSE replaces the `fsname` with a per-volume `macfuse://<UUID>` source, so
+/// on macOS any macFUSE volume at the drive's own mount directory counts as the
+/// drive's.
 pub(crate) const FSKIT_SOURCE_PREFIX: &str = "macfuse://";
 
 fn is_ours(entry: &MountEntry, platform: Platform) -> bool {
     match platform {
         Platform::Linux => entry.source == FS_NAME && entry.fstype.starts_with("fuse"),
         Platform::MacOs => {
-            (entry.source == FS_NAME
-                && (entry.fstype.starts_with("macfuse") || entry.fstype.starts_with("osxfuse")))
-                || (entry.source.starts_with(FSKIT_SOURCE_PREFIX)
-                    && entry.fstype.starts_with("macfuse"))
+            entry.source.starts_with(FSKIT_SOURCE_PREFIX) && entry.fstype.starts_with("macfuse")
         }
     }
 }
@@ -224,14 +221,9 @@ pub(crate) fn recover_with(
                         super::shell_path(&key)
                     )
                 }
-                // `umount -f` blocks on an FSKit volume whose server was
-                // killed until macFUSE 5.5.0; ending the volume's module
-                // process releases it.
-                Platform::MacOs => format!(
-                    "unmount it with `umount -f {}`; if that hangs too, the volume uses FSKit with macFUSE older than 5.5.0: end its process (`pgrep -lf {}`) or log out, then update macFUSE",
-                    super::shell_path(&key),
-                    crate::fskit::MODULE_ID
-                ),
+                Platform::MacOs => {
+                    format!("unmount it with `umount -f {}`", super::shell_path(&key))
+                }
             }
         )),
         MountCheck::Foreign { fstype, source } => Err(format!(
@@ -346,6 +338,7 @@ mod tests {
     use crate::service::testing::{FakeRunner, exit, ok};
     use std::cell::RefCell;
 
+    const FSKIT_VOLUME: &str = "macfuse://8DB7589E-2E50-4257-ACC7-E2542742DA6B";
     const MOUNTINFO: &str = "\
 22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw
 40 22 0:35 / /home/alex/my\\040drive rw,nosuid,nodev,relatime shared:20 - fuse zerotrust-drive rw,user_id=1000,group_id=1000
@@ -426,7 +419,7 @@ garbage line without separator
         );
 
         let mac = Platform::MacOs;
-        let macfuse = entry("/Users/alex/Drive", "macfuse", "zerotrust-drive");
+        let macfuse = entry("/Users/alex/Drive", "macfuse", FSKIT_VOLUME);
         for errno in [libc::ENXIO, libc::EIO, libc::ENOTCONN] {
             assert_eq!(
                 classify(Some(&macfuse), Reach::Errno(errno), mac),
@@ -434,24 +427,12 @@ garbage line without separator
             );
         }
         assert_eq!(classify(Some(&macfuse), Reach::Ok, mac), MountCheck::Live);
-        let osxfuse = entry("/Users/alex/Drive", "osxfuse", "zerotrust-drive");
-        assert_eq!(classify(Some(&osxfuse), Reach::Ok, mac), MountCheck::Live);
-        let fskit = entry(
-            "/Users/alex/Drive",
-            "macfuse",
-            "macfuse://8DB7589E-2E50-4257-ACC7-E2542742DA6B",
-        );
-        assert_eq!(classify(Some(&fskit), Reach::Ok, mac), MountCheck::Live);
         assert_eq!(
-            classify(Some(&fskit), Reach::Errno(libc::ENXIO), mac),
-            MountCheck::Stale
-        );
-        assert_eq!(
-            classify(Some(&fskit), Reach::TimedOut, mac),
+            classify(Some(&macfuse), Reach::TimedOut, mac),
             MountCheck::Unresponsive
         );
         assert!(matches!(
-            classify(Some(&fskit), Reach::Ok, linux),
+            classify(Some(&macfuse), Reach::Ok, linux),
             MountCheck::Foreign { .. }
         ));
         let other_macfuse = entry("/Users/alex/Drive", "macfuse", "sshfs@host");
@@ -518,7 +499,7 @@ garbage line without separator
         let dir = TestDir::new("service-recover-macos");
         let mount = dir.path().join("mount");
         let key = std::fs::canonicalize(dir.path()).unwrap().join("mount");
-        let ours = entry(&key.display().to_string(), "macfuse", FS_NAME);
+        let ours = entry(&key.display().to_string(), "macfuse", FSKIT_VOLUME);
         let answers = scripted(vec![
             (Some(ours), Reach::Errno(libc::ENXIO)),
             (None, Reach::Ok),
@@ -552,17 +533,13 @@ garbage line without separator
         assert!(live.contains("already running"), "{live}");
         let hung = run(vec![(Some(ours.clone()), Reach::TimedOut)], &runner).unwrap_err();
         assert!(hung.contains("fusermount3 -uz"), "{hung}");
-        let mac_ours = entry(&key.display().to_string(), "macfuse", FS_NAME);
+        let mac_ours = entry(&key.display().to_string(), "macfuse", FSKIT_VOLUME);
         let answers = scripted(vec![(Some(mac_ours), Reach::TimedOut)]);
         let mac_hung = recover_with(&mount, Platform::MacOs, &runner, &mut |_| {
             Ok(answers.borrow_mut().pop_front().unwrap())
         })
         .unwrap_err();
         assert!(mac_hung.contains("umount -f"), "{mac_hung}");
-        assert!(
-            mac_hung.contains("pgrep -lf io.macfuse.app.fsmodule.macfuse"),
-            "{mac_hung}"
-        );
         let foreign = entry(&key.display().to_string(), "fuse.sshfs", "alex@host:/");
         let error = run(vec![(Some(foreign), Reach::Ok)], &runner).unwrap_err();
         assert!(

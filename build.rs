@@ -19,8 +19,8 @@ fn main() {
     // -target triple. Otherwise the Swift archive silently targets the build
     // host's architecture and OS while the Objective-C guard archive follows
     // TARGET, and a cross-arch macOS build fails at link with every
-    // ztd_mac_* symbol undefined. 11.0 (the first Apple-silicon macOS, above
-    // every API this shim uses) is the deployment floor when unset.
+    // ztd_mac_* symbol undefined. 27.0, which mounts need, is the deployment
+    // floor when unset.
     let target = std::env::var("TARGET").expect("cargo sets TARGET for build scripts");
     let architecture = target.split('-').next().unwrap_or_default();
     let swift_architecture = match architecture {
@@ -29,7 +29,7 @@ fn main() {
         other => panic!("unsupported macOS target architecture for the Swift shim: {other}"),
     };
     let deployment_target =
-        std::env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| String::from("11.0"));
+        std::env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| String::from("27.0"));
 
     // The Swift archive is registered first so classic left-to-right archive
     // resolution can satisfy its ztd_mac_exception_guard reference from the
