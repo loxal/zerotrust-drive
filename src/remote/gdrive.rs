@@ -25,6 +25,7 @@ use super::format::{MARKER_NAME, valid_gdrive_id};
 pub(crate) use super::provider::{
     ProviderCapabilities, RemoteFile, RemoteProvider, RetryPolicy, UploadCheckpoint,
 };
+use super::tls::{self, TlsPolicy};
 use super::{RemoteError, hex, md5_file, md5_open, unhex};
 use crate::telemetry::{self, RequestClass};
 
@@ -597,12 +598,8 @@ impl ureq::middleware::Middleware for DeadlineMiddleware {
 }
 
 fn http_agent_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
-    let tls_config = ureq::tls::TlsConfig::builder()
-        .provider(ureq::tls::TlsProvider::Rustls)
-        .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-        .build();
     ureq::Agent::config_builder()
-        .tls_config(tls_config)
+        .tls_config(TlsPolicy::required().tls_config())
         .http_status_as_error(false)
         // Resumable uploads answer 308 without a Location; never follow it.
         .max_redirects(0)
@@ -613,15 +610,24 @@ fn http_agent_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScop
         .timeout_recv_body(Some(Duration::from_secs(600)))
 }
 
+#[cfg(test)]
 pub(crate) fn http_agent() -> ureq::Agent {
-    http_agent_config().build().new_agent()
+    http_agent_for(&TlsPolicy::required())
+}
+
+pub(crate) fn http_agent_for(tls: &TlsPolicy) -> ureq::Agent {
+    tls.agent(http_agent_config())
 }
 
 pub(crate) fn http_agent_with_deadline(deadline: Arc<Mutex<Option<Instant>>>) -> ureq::Agent {
-    http_agent_config()
-        .middleware(DeadlineMiddleware(deadline))
-        .build()
-        .new_agent()
+    http_agent_with_deadline_for(deadline, &TlsPolicy::required())
+}
+
+pub(crate) fn http_agent_with_deadline_for(
+    deadline: Arc<Mutex<Option<Instant>>>,
+    tls: &TlsPolicy,
+) -> ureq::Agent {
+    tls.agent(http_agent_config().middleware(DeadlineMiddleware(deadline)))
 }
 
 fn origin(url: &str) -> Option<&str> {
@@ -653,7 +659,12 @@ fn classify(op: &str, result: Result<Response<Body>, ureq::Error>) -> Outcome {
                 "{op}: operation deadline exceeded"
             )));
         }
-        Err(error) => return Outcome::Retry(format!("{op}: {error}"), None, "network"),
+        Err(error) => {
+            return match tls::refused(&error) {
+                Some(refusal) => Outcome::Fail(refusal),
+                None => Outcome::Retry(format!("{op}: {error}"), None, "network"),
+            };
+        }
     };
     let status = response.status().as_u16();
     if (200..300).contains(&status) || status == 308 {
@@ -733,11 +744,11 @@ pub(crate) fn request_class(op: &str) -> RequestClass {
 }
 
 /// The token source reports errors rather than statuses: a rejected grant is
-/// a 4xx answer and a transport or availability failure counts as network.
+/// a 4xx answer and a failure without an answer counts as network.
 pub(crate) fn token_status<T>(fetched: &Result<T, RemoteError>) -> Option<u16> {
     match fetched {
         Ok(_) => Some(200),
-        Err(RemoteError::Network(_)) => None,
+        Err(RemoteError::Network(_) | RemoteError::PostQuantum(_)) => None,
         Err(RemoteError::Auth(_)) => Some(401),
         Err(_) => Some(400),
     }
@@ -802,8 +813,14 @@ pub(crate) struct GoogleDrive {
 }
 
 impl GoogleDrive {
-    pub(crate) fn new(tokens: Box<dyn TokenSource>) -> Self {
-        Self::with_endpoint(GOOGLE_API, tokens, RetryPolicy::PRODUCTION)
+    pub(crate) fn new(tokens: Box<dyn TokenSource>, tls: &TlsPolicy) -> Self {
+        Self::with_endpoint(GOOGLE_API, tokens, RetryPolicy::PRODUCTION).with_tls(tls)
+    }
+
+    /// Replaces the default, which requires the post-quantum key exchange.
+    pub(crate) fn with_tls(mut self, tls: &TlsPolicy) -> Self {
+        self.agent = http_agent_with_deadline_for(Arc::clone(&self.deadline), tls);
+        self
     }
 
     pub(crate) fn with_endpoint(

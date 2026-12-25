@@ -55,6 +55,8 @@ pub(crate) enum Class {
     MountPoint,
     /// The selected FUSE backend is unavailable.
     Backend,
+    /// The provider refused the post-quantum key exchange the remote requires.
+    PostQuantum,
 }
 
 impl Class {
@@ -70,6 +72,7 @@ impl Class {
             Self::Store => "store",
             Self::MountPoint => "mount_point",
             Self::Backend => "backend",
+            Self::PostQuantum => "post_quantum",
         }
     }
 }
@@ -119,6 +122,7 @@ pub(crate) fn remote_class(error: &RemoteError) -> Option<Class> {
         RemoteError::Auth(_) => Some(Class::Authorization),
         RemoteError::Diverged(_) => Some(Class::Diverged),
         RemoteError::Format(_) => Some(Class::Remote),
+        RemoteError::PostQuantum(_) => Some(Class::PostQuantum),
         _ => None,
     }
 }

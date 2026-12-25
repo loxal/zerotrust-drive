@@ -20,9 +20,10 @@ use crate::service::definition::{self, Definition, Instance};
 
 use super::RemoteError;
 use super::config::{Paths, RemoteConfig, RemoteMode, RemoteName, RemoteProviderKind};
-use super::gdrive::http_agent;
+use super::gdrive::http_agent_for;
 use super::oauth::{self, Revocation};
 use super::state;
+use super::tls::{TlsPolicy, opt_out_command};
 
 /// Where a Google account lists and revokes the apps it signed in to.
 const PERMISSIONS_URL: &str = "https://myaccount.google.com/permissions";
@@ -115,7 +116,13 @@ pub(crate) fn remove(args: RemoveArgs) -> Result<Vec<String>, String> {
     let paths = Paths::from_env().map_err(|error| error.to_string())?;
     let mut operator =
         TerminalOperator::new(TerminalReader::open(), args.yes, args.passphrase_file)?;
-    let agent = http_agent();
+    // A remote whose configuration is unreadable gets the default.
+    let allow_classical =
+        RemoteConfig::load(&paths, &name).is_ok_and(|config| config.allow_classical_tls);
+    let agent = http_agent_for(&TlsPolicy::new(
+        allow_classical,
+        opt_out_command(name.as_str()),
+    ));
     let revoke = |token: &str| oauth::revoke(&agent, oauth::REVOKE_URL, token);
     remove_with(
         &paths,
@@ -171,6 +178,7 @@ impl Found {
             paths.remote_token(name),
             plain_state,
             plain_lock.clone(),
+            paths.remote_tls(name),
         ]
         .into_iter()
         .filter(|path| exists(path))
@@ -413,7 +421,7 @@ fn sharing_account(paths: &Paths, name: &RemoteName, config: &RemoteConfig) -> V
 }
 
 /// Service instances whose definition uses the remote.
-fn services_using(paths: &Paths, name: &RemoteName) -> Result<Vec<String>, String> {
+pub(super) fn services_using(paths: &Paths, name: &RemoteName) -> Result<Vec<String>, String> {
     let mut users = Vec::new();
     for service in definition::names(paths) {
         let loaded = Definition::load(paths, &service).map_err(|error| {
@@ -546,6 +554,7 @@ mod tests {
     use crate::remote::TestDir;
     use crate::remote::config::{self, ClientKind, Issuer, SealedToken};
     use crate::remote::fake::{self, FakeDrive, Fault, Op};
+    use crate::remote::gdrive::http_agent;
     use crate::remote::state::RemoteState;
     use std::collections::VecDeque;
     use std::io;
@@ -738,6 +747,18 @@ mod tests {
                 .iter()
                 .any(|line| line.contains(&trash.display().to_string()))
         );
+    }
+
+    #[test]
+    fn removal_deletes_the_connection_record() {
+        let fixture = Fixture::new("remove-tls");
+        let name = fixture.plain("notes", "a@example.com");
+        let record = fixture.paths.remote_tls(&name);
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::write(&record, b"{}").unwrap();
+        let (result, _) = fixture.remove(&name, None, &mut Scripted::new(&[true], None));
+        result.unwrap();
+        assert!(!record.exists());
     }
 
     #[test]

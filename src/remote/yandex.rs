@@ -25,12 +25,13 @@ use ureq::{Body, SendBody};
 
 use super::format::valid_yandex_path;
 use super::gdrive::{
-    AccountInfo, Pacer, TokenSource, header, http_agent_with_deadline, request_class, retry_after,
-    token_status,
+    AccountInfo, Pacer, TokenSource, header, http_agent_with_deadline,
+    http_agent_with_deadline_for, request_class, retry_after, token_status,
 };
 use super::provider::{
     ProviderCapabilities, RemoteFile, RemoteProvider, RetryPolicy, UploadCheckpoint,
 };
+use super::tls::{self, TlsPolicy};
 use super::{RemoteError, form_encode, md5_bytes, md5_open, read_private_file, unhex};
 use crate::telemetry::{self, RequestClass};
 
@@ -403,7 +404,9 @@ fn yandex_token_request(
         .header("Content-Type", "application/x-www-form-urlencoded")
         .header("Accept", "application/json")
         .send(body.as_bytes())
-        .map_err(|error| RemoteError::Network(format!("{what}: {error}")))?;
+        .map_err(|error| {
+            tls::refused(&error).unwrap_or_else(|| RemoteError::Network(format!("{what}: {error}")))
+        })?;
     let status = response.status().as_u16();
     let bytes = response
         .body_mut()
@@ -599,7 +602,12 @@ fn classify(op: &str, result: Result<Response<Body>, ureq::Error>) -> Outcome {
                 "{op}: operation deadline exceeded"
             )));
         }
-        Err(error) => return Outcome::Retry(format!("{op}: {error}"), None, "network"),
+        Err(error) => {
+            return match tls::refused(&error) {
+                Some(refusal) => Outcome::Fail(refusal),
+                None => Outcome::Retry(format!("{op}: {error}"), None, "network"),
+            };
+        }
     };
     let status = response.status().as_u16();
     if (200..300).contains(&status) {
@@ -775,8 +783,14 @@ pub(crate) struct YandexDisk {
 }
 
 impl YandexDisk {
-    pub(crate) fn new(tokens: Box<dyn TokenSource>) -> Self {
-        Self::with_endpoint(YANDEX_API, tokens, RetryPolicy::PRODUCTION)
+    pub(crate) fn new(tokens: Box<dyn TokenSource>, tls: &TlsPolicy) -> Self {
+        Self::with_endpoint(YANDEX_API, tokens, RetryPolicy::PRODUCTION).with_tls(tls)
+    }
+
+    /// Replaces the default, which requires the post-quantum key exchange.
+    pub(crate) fn with_tls(mut self, tls: &TlsPolicy) -> Self {
+        self.agent = http_agent_with_deadline_for(Arc::clone(&self.deadline), tls);
+        self
     }
 
     pub(crate) fn with_endpoint(

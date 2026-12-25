@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
-use super::engine::{ALL_GONE_MIN, Cycle, Fatal, exceeds_mass_deletion};
+use super::engine::{ALL_GONE_MIN, Cycle, Fatal, ends_cycle, exceeds_mass_deletion};
 use super::local::{self, Kind, Scan, Stat, split_rel, within};
 use super::state::{Entry, PlainSession};
 use crate::remote::RemoteError;
@@ -751,7 +751,7 @@ impl Cycle<'_> {
                         }
                     }
                     Err(error) => {
-                        if !matches!(error, RemoteError::Network(_) | RemoteError::Auth(_)) {
+                        if !ends_cycle(&error) {
                             self.state.sessions.remove(&rel);
                         }
                         self.fail_on(&format!("upload {rel}"), &remote, error)?;
@@ -800,7 +800,7 @@ impl Cycle<'_> {
                         }
                     }
                     Err(error) => {
-                        if !matches!(error, RemoteError::Network(_) | RemoteError::Auth(_)) {
+                        if !ends_cycle(&error) {
                             self.state.sessions.remove(&rel);
                         }
                         self.fail(&format!("upload {rel}"), error)?;

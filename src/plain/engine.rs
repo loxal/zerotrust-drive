@@ -64,14 +64,27 @@ pub(super) enum Fatal {
     Transient(String),
     /// The Drive folder cannot be synced: gone, in the bin or not marked.
     Refused(String),
+    /// The server lacks the key exchange this remote requires; only a change
+    /// of the remote's settings helps.
+    PostQuantum(String),
     /// A stop request outlasted [`STOP_GRACE`]; the work done is saved.
     Stopped,
 }
 
 impl Fatal {
+    /// A cycle that `error` ended during `what`.
+    fn ended(what: &str, error: &RemoteError) -> Self {
+        match error {
+            RemoteError::PostQuantum(message) => Self::PostQuantum(message.clone()),
+            error => Self::Transient(format!("{what}: {error}")),
+        }
+    }
+
     fn message(self) -> String {
         match self {
-            Self::Transient(message) | Self::Refused(message) => message,
+            Self::Transient(message) | Self::Refused(message) | Self::PostQuantum(message) => {
+                message
+            }
             Self::Stopped => {
                 "stopped before the cycle finished; the next sync continues where it ended"
                     .to_string()
@@ -83,7 +96,10 @@ impl Fatal {
 /// Errors that end a cycle rather than one item: without a connection or
 /// authorisation every further request would fail the same way.
 pub(super) fn ends_cycle(error: &RemoteError) -> bool {
-    matches!(error, RemoteError::Network(_) | RemoteError::Auth(_))
+    matches!(
+        error,
+        RemoteError::Network(_) | RemoteError::Auth(_) | RemoteError::PostQuantum(_)
+    )
 }
 
 /// The latest known state of each changed remote item, in first-seen order:
@@ -153,7 +169,7 @@ impl<'a> Cycle<'a> {
     /// the cycle; anything else is reported and retried next cycle.
     pub(super) fn fail(&mut self, what: &str, error: RemoteError) -> Result<(), Fatal> {
         if ends_cycle(&error) {
-            return Err(Fatal::Transient(format!("{what}: {error}")));
+            return Err(Fatal::ended(what, &error));
         }
         self.report.errors.push(format!("{what}: {error}"));
         Ok(())
@@ -309,7 +325,7 @@ impl<'a> Cycle<'a> {
             Some(token) => match self.changes_since(&token, &mut latest) {
                 Ok(next) => (next, false),
                 Err(error) if ends_cycle(&error) => {
-                    return Err(Fatal::Transient(format!("read the Drive changes: {error}")));
+                    return Err(Fatal::ended("read the Drive changes", &error));
                 }
                 Err(error) => {
                     self.report.errors.push(format!(
@@ -382,12 +398,10 @@ impl<'a> Cycle<'a> {
     /// nothing changed during the listing is missed. A listing must be
     /// complete: anything indexed but not listed counts as removed.
     fn list_tree(&mut self, latest: &mut Latest) -> Result<String, Fatal> {
-        let transient =
-            |what: &str, error: RemoteError| Fatal::Transient(format!("{what}: {error}"));
         let token = self
             .drive
             .changes_start_token()
-            .map_err(|error| transient("read the Drive changes position", error))?;
+            .map_err(|error| Fatal::ended("read the Drive changes position", &error))?;
         let mut listed = HashSet::new();
         if self.options.mirror {
             // The children of many folders per request instead of one
@@ -395,7 +409,7 @@ impl<'a> Cycle<'a> {
             let everything = self
                 .drive
                 .list_below(&self.state.folder_id, &|folder| !super::own_folder(folder))
-                .map_err(|error| transient("list My Drive", error))?;
+                .map_err(|error| Fatal::ended("list My Drive", &error))?;
             for item in everything {
                 listed.insert(item.id.clone());
                 latest.put(item.id.clone(), Some(item));
@@ -408,7 +422,7 @@ impl<'a> Cycle<'a> {
             let children = self
                 .drive
                 .list(&parent, false)
-                .map_err(|error| transient("list the Drive folder", error))?;
+                .map_err(|error| Fatal::ended("list the Drive folder", &error))?;
             for child in children {
                 if child.is_folder()
                     && local::valid_name(&child.name)
@@ -445,6 +459,7 @@ impl<'a> Cycle<'a> {
         self.state.retry.extend(retry);
         match self.save() {
             Ok(()) => fatal,
+            Err(_) if matches!(fatal, Fatal::PostQuantum(_)) => fatal,
             Err(save) => Fatal::Transient(format!("{}; {}", fatal.message(), save.message())),
         }
     }
@@ -672,7 +687,7 @@ fn verify_my_drive(drive: &GoogleDrive, id: &str) -> Result<(), Fatal> {
         RemoteError::NotFound(_) => Fatal::Refused(
             "My Drive is not visible to zdrive: a mirror needs full Drive access; run `zdrive remote auth --mirror` again".to_string(),
         ),
-        other => Fatal::Transient(format!("read My Drive: {other}")),
+        other => Fatal::ended("read My Drive", &other),
     })?;
     if root.id != id {
         return Err(Fatal::Refused(format!(
@@ -690,7 +705,7 @@ fn verify_folder(drive: &GoogleDrive, id: &str) -> Result<(), Fatal> {
         RemoteError::NotFound(_) => Fatal::Refused(format!(
             "the Drive folder {id} no longer exists or is not visible to zdrive"
         )),
-        other => Fatal::Transient(format!("read the Drive folder: {other}")),
+        other => Fatal::ended("read the Drive folder", &other),
     })?;
     if folder.trashed {
         return Err(Fatal::Refused(format!(
@@ -835,6 +850,11 @@ pub(super) fn watch_loop(
             let message = message.clone();
             on_cycle(&Err(message.clone()));
             return Err(Failure::refused(Class::DriveFolder, message));
+        }
+        if let Err(Fatal::PostQuantum(message)) = &result {
+            let message = message.clone();
+            on_cycle(&Err(message.clone()));
+            return Err(Failure::refused(Class::PostQuantum, message));
         }
         synced |= result.is_ok();
         if matches!(result, Err(Fatal::Stopped)) {

@@ -8,6 +8,8 @@ use crate::remote::TestDir;
 use crate::remote::fake::{FakeDrive, Fault, Op};
 use crate::remote::gdrive::{GoogleDrive, TokenSource};
 use crate::remote::sync::tests::{Env, PASSPHRASE, Store, content};
+use crate::remote::tls::{TlsPolicy, opt_out_command};
+use crate::remote::tls_tests::{Supports, TlsServer, refusal_text};
 use crate::store::testing::load;
 
 const FAST: Timing = Timing {
@@ -764,4 +766,75 @@ fn mounted_replicator_retries_automatically_after_gc_epoch_conflict() {
     // Worker::classify MUST return Step::Retry instead of blocking the mount read-only!
     assert!(matches!(worker.classify(conflict, false), Step::Retry(_)));
     assert!(!blocked(&ztfs));
+}
+
+/// A server without the hybrid group in front of the fake Drive, and a client
+/// that requires it.
+fn refusing(env: &Env) -> (TlsServer, GoogleDrive) {
+    let server = TlsServer::start(Supports::ClassicalGroups, Some(env.fake.base_url()));
+    let policy = TlsPolicy::new(false, opt_out_command("test")).trusting(server.root());
+    let drive = server.drive(&env.fake, &policy);
+    (server, drive)
+}
+
+#[test]
+fn a_refused_key_exchange_ends_the_start_instead_of_mounting_offline() {
+    let env = Env::new();
+    let store = Store::origin("mount-tls-start");
+    env.push(&store).unwrap();
+    let state_root = TestDir::new("mount-tls-start-state");
+    let (server, drive) = refusing(&env);
+    let failure = prepare_with(
+        Startup {
+            name: name(),
+            folder_id: env.folder.clone(),
+            folder_hint: "ZeroTrust Drive",
+            kind: StoreKind::Ready,
+            base: &store.base,
+            display: "test-store".to_string(),
+            passphrase: PASSPHRASE.to_string(),
+            state_dir: &state_root.path().join("state"),
+            startup_deadline: LIMIT,
+        },
+        drive,
+        || Ok(()),
+    )
+    .err()
+    .expect("the start must fail");
+    assert_eq!(failure.class, Some(refusal::Class::PostQuantum));
+    assert!(
+        failure
+            .message
+            .contains(&refusal_text("HandshakeFailure", "test")),
+        "{}",
+        failure.message
+    );
+    assert_eq!(server.connections(), 1);
+}
+
+#[test]
+fn a_refused_key_exchange_stops_the_sync_of_a_mounted_drive_but_not_its_writes() {
+    let env = Env::new();
+    let store = Store::origin("mount-tls-running");
+    env.push(&store).unwrap();
+    let ztfs = mount(&store);
+    let (server, drive) = refusing(&env);
+    let mut replicator = prepared_with(&env, &store, drive)
+        .start_with(ztfs.inner.clone(), FAST)
+        .unwrap();
+    wait_until("the end of the replicator", || {
+        replicator.thread.as_ref().unwrap().is_finished()
+    });
+    let connections = server.connections();
+
+    // Neither a new commit nor the unmount tries again.
+    edit(&ztfs, &content(9, 200));
+    std::thread::sleep(FAST.max_retry * 4);
+    edit(&ztfs, &content(10, 200));
+    assert!(!blocked(&ztfs));
+    assert_eq!(
+        replicator.finish(LIMIT),
+        Outcome::Failed(refusal_text("HandshakeFailure", "test"))
+    );
+    assert_eq!(server.connections(), connections);
 }

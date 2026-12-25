@@ -12,7 +12,9 @@ use clap::Args;
 
 use crate::fskit::BackendArg;
 use crate::prompt::{self, PassphraseSource, Prompter, TerminalReader};
-use crate::remote::cli::{self as remote_cli, Action, AuthArgs, RemoteStore, StoreArgs, StoreKind};
+use crate::remote::cli::{
+    self as remote_cli, Action, AuthArgs, RemoteStore, StoreArgs, StoreKind, TlsFlag,
+};
 use crate::remote::config::{Paths, RemoteMode, RemoteName};
 use crate::service::{self, cli as service_cli};
 use crate::telemetry;
@@ -98,6 +100,9 @@ pub(crate) struct SetupArgs {
     /// folder, without asking; required without a terminal
     #[arg(long)]
     yes: bool,
+
+    #[command(flatten)]
+    tls: TlsFlag,
 }
 
 /// What setup will do, resolved before anything changes.
@@ -222,6 +227,7 @@ fn setup(args: SetupArgs) -> Result<Vec<String>, String> {
             device_code: args.device_code,
             no_browser: args.no_browser,
             yes: args.yes,
+            tls: args.tls,
             ..AuthArgs::default()
         },
         passphrase
