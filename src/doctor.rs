@@ -11,7 +11,10 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::remote::config::{ClientKind, Paths, RemoteConfig, RemoteMode, RemoteName};
+use crate::remote::config::{
+    ClientKind, Paths, RemoteConfig, RemoteMode, RemoteName, RemoteProviderKind,
+};
+use crate::remote::tls::{self, Connection};
 use crate::service::{self, Runner};
 
 #[derive(clap::Args, Debug)]
@@ -99,7 +102,21 @@ struct Remote {
     held_local_removals: Option<u64>,
     #[serde(skip)]
     held: Option<HeldRemote>,
+    /// Absent for a remote whose configuration is unreadable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tls: Option<Tls>,
     error: Option<String>,
+}
+
+#[derive(Debug, Serialize, PartialEq)]
+struct Tls {
+    /// `"required"`, or `"preferred"` with `--allow-classical-tls`.
+    post_quantum: &'static str,
+    #[serde(skip)]
+    allow_classical: bool,
+    /// The last handshake with each host: the group that produced its shared
+    /// secret, and the TLS version.
+    connections: Vec<Connection>,
 }
 
 #[derive(Debug, Serialize)]
@@ -600,6 +617,11 @@ fn remotes(paths: &Paths) -> Vec<Remote> {
                         }),
                         client: Some(client_name(config.client)),
                         scope: Some(config.scope),
+                        tls: Some(Tls {
+                            post_quantum: tls::setting(config.allow_classical_tls),
+                            allow_classical: config.allow_classical_tls,
+                            connections: tls::recorded(paths, &parsed),
+                        }),
                         error: None,
                     }
                 }
@@ -613,6 +635,7 @@ fn remotes(paths: &Paths) -> Vec<Remote> {
                     held_deletions: None,
                     held_local_removals: None,
                     held: None,
+                    tls: None,
                     error: Some(error.to_string()),
                 },
             }
@@ -654,14 +677,23 @@ fn remote_problem(remote: &Remote, desktop: bool, device: bool) -> Option<String
 }
 
 fn remote_notes(remote: &Remote) -> Vec<String> {
+    let mut notes = Vec::new();
+    if remote.provider == Some(RemoteProviderKind::YandexDisk.as_str())
+        && remote.tls.as_ref().is_some_and(|tls| !tls.allow_classical)
+    {
+        notes.push(format!(
+            "remote {}: Yandex Disk did not support the required post-quantum key exchange when this version was released; if it still refuses, run: {}",
+            remote.name,
+            tls::opt_out_command(&remote.name)
+        ));
+    }
     let Some(held) = remote.held.as_ref() else {
-        return Vec::new();
+        return notes;
     };
     let rerun = match &held.local_dir {
         Some(dir) => crate::plain::cli::rerun_command(&remote.name, dir),
         None => format!("zdrive sync --remote {} --dir DIR", remote.name),
     };
-    let mut notes = Vec::new();
     if held.count > 0 {
         notes.push(format!(
             "remote {}: {}",
@@ -746,6 +778,11 @@ impl Report {
                             remote.scope.as_deref().unwrap_or("?"),
                             yes(remote.signed_in)
                         ));
+                        if let Some(tls) = &remote.tls {
+                            for line in tls::describe(tls.allow_classical, &tls.connections) {
+                                out.push_str(&format!("    {line}\n"));
+                            }
+                        }
                     }
                 }
             }
@@ -1619,5 +1656,91 @@ mod tests {
         assert!(!json.contains("yandex-user@yandex.ru"));
         assert!(!json.contains("y0_super_secret_token"));
         assert!(!json.contains("ZeroTrust Drive"));
+    }
+    #[test]
+    fn remotes_show_the_key_exchange_setting_and_what_was_negotiated() {
+        let dir = TestDir::new("doctor-tls");
+        let paths = paths(&dir);
+        let name = RemoteName::parse("yd").unwrap();
+        let token = crate::remote::config::SealedToken::seal(
+            &name,
+            "strong-passphrase",
+            "y0_token",
+            crate::remote::config::test_kdf(),
+        )
+        .unwrap();
+        RemoteConfig::yandex_encrypted(
+            &name,
+            "user@example.com",
+            "disk:/Z",
+            "disk:/Z",
+            &Issuer::yandex_token(false),
+            token,
+        )
+        .save(&paths)
+        .unwrap();
+
+        let required = &remotes(&paths)[0];
+        let notes = remote_notes(required);
+        assert_eq!(notes.len(), 1);
+        assert!(
+            notes[0].ends_with("run: zdrive remote tls --remote yd --allow-classical-tls"),
+            "{notes:?}"
+        );
+        assert_eq!(
+            serde_json::to_value(required).unwrap()["tls"],
+            serde_json::json!({"post_quantum": "required", "connections": []})
+        );
+
+        crate::remote::cli::apply_tls(&paths, &name, Some(true)).unwrap();
+        let record = paths.remote_tls(&name);
+        let connection = serde_json::json!(
+            {"host": "h.example", "group": "X25519", "version": "TLS 1.2", "at": 0}
+        );
+        crate::remote::ensure_private_dir(record.parent().unwrap()).unwrap();
+        crate::remote::write_private_file(
+            &record,
+            &serde_json::to_vec(&serde_json::json!({"connections": [connection]})).unwrap(),
+        )
+        .unwrap();
+
+        let listed = remotes(&paths);
+        assert!(remote_notes(&listed[0]).is_empty());
+        assert_eq!(
+            serde_json::to_value(&listed[0]).unwrap()["tls"],
+            serde_json::json!({"post_quantum": "preferred", "connections": [connection]})
+        );
+        let report = Report {
+            version: "0.0.0",
+            os: "linux",
+            arch: "x86_64",
+            kernel: String::new(),
+            fuse: Fuse {
+                flavour: "fusermount3",
+                ready: true,
+                unconfirmed: false,
+                detail: String::new(),
+                backend: None,
+                version: None,
+            },
+            bundled_client: Bundled {
+                desktop: true,
+                device: false,
+            },
+            remotes: listed,
+            services: Vec::new(),
+            systemd: None,
+            telemetry: None,
+            problems: Vec::new(),
+            notes: Vec::new(),
+        };
+        let text = report.to_text();
+        assert!(
+            text.contains(concat!(
+                "    TLS key exchange: post-quantum preferred, classical allowed (--allow-classical-tls)\n",
+                "    last negotiated: X25519 over TLS 1.2 with h.example (1970-01-01 00:00 UTC)\n"
+            )),
+            "{text}"
+        );
     }
 }
