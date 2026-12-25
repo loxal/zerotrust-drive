@@ -1282,6 +1282,114 @@ fn garbage_collection_keeps_a_retention_window_usable() {
     fs::remove_dir_all(directory).unwrap();
 }
 
+fn require_window(directory: &Path, key: &StoreKey, head: &CommitState, floor: &CommitState) {
+    let window = ledger::RetainedPriorWindow {
+        head_generation: head.generation,
+        head_number: head.number(),
+        floor_generation: floor.generation,
+        floor_number: floor.number(),
+    };
+    with_objects(directory, key, |objects| {
+        require_complete_window(objects, &window)
+    })
+    .unwrap();
+}
+
+/// A remote may still need the window, so garbage collection must know it even
+/// if the compaction stopped halfway and nobody ran it again.
+#[test]
+fn an_interrupted_compaction_keeps_the_generations_it_was_asked_to_keep() {
+    let (base, key, _) = create_store("interrupted-compaction");
+    commit_history(&base, &key, 4);
+    assert_eq!(
+        compact_keeping(&base, 2).retained_prior_window,
+        Some((3, 4))
+    );
+    let mut states = vec![load(&base, &key).unwrap().1];
+    for name in ["six", "seven", "eight"] {
+        let index = index_with_file(name);
+        states.push(commit_index(&base, &key, &index, states.last()).unwrap());
+    }
+
+    for keep_generations in [0, 3] {
+        let options = ledger::CompactOptions {
+            keep_generations,
+            evidence_only: false,
+            allow_behind_remote: false,
+        };
+        let probe = test_directory("interrupted-compaction-probe");
+        copy_directory(&base, &probe);
+        let recorder = FaultInjectionGuard::record();
+        ledger::compact(&probe, PASSPHRASE, options).unwrap();
+        let checkpoints = recorder.checkpoints();
+        drop(recorder);
+        fs::remove_dir_all(probe).unwrap();
+
+        let renames = checkpoints.iter().enumerate().filter(|(_, checkpoint)| {
+            checkpoint.event == DurabilityEvent::Rename
+                && checkpoint.context != "archive folded evidence file"
+        });
+        for (position, checkpoint) in renames {
+            let trial = test_directory("interrupted-compaction-trial");
+            copy_directory(&base, &trial);
+            let guard = FaultInjectionGuard::fail_at(position + 1);
+            ledger::compact(&trial, PASSPHRASE, options).unwrap_err();
+            drop(guard);
+
+            assert_store_works(&trial, &key);
+            while gc_preview(&trial, PASSPHRASE)
+                .unwrap_or_else(|error| panic!("{keep_generations}, {checkpoint:?}: {error}"))
+                .candidate_objects
+                > 0
+            {
+                collect_once(&trial);
+            }
+            if keep_generations == 3 {
+                require_window(&trial, &key, &states[3], &states[1]);
+            }
+            fs::remove_dir_all(trial).unwrap();
+        }
+    }
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn a_window_grows_only_while_its_generations_are_complete() {
+    let (directory, key, _) = create_store("growing-window");
+    commit_history(&directory, &key, 4);
+    assert_eq!(
+        compact_keeping(&directory, 2).retained_prior_window,
+        Some((3, 4))
+    );
+    let untouched = test_directory("growing-window-untouched");
+    copy_directory(&directory, &untouched);
+    assert_eq!(
+        compact_keeping(&untouched, 3).retained_prior_window,
+        Some((2, 4))
+    );
+    fs::remove_dir_all(untouched).unwrap();
+
+    assert!(collect_once(&directory).candidate_objects > 0);
+    for keep_generations in [3, 4] {
+        let options = ledger::CompactOptions {
+            keep_generations,
+            evidence_only: false,
+            allow_behind_remote: false,
+        };
+        let error = ledger::compact(&directory, PASSPHRASE, options).unwrap_err();
+        assert!(error.contains("a smaller --keep-generations"), "{error}");
+    }
+
+    let next = gc_preview(&directory, PASSPHRASE).unwrap();
+    assert_eq!(next.total_candidate_objects, 0);
+    assert_eq!(
+        compact_keeping(&directory, 2).retained_prior_window,
+        Some((3, 4))
+    );
+    assert_store_works(&directory, &key);
+    fs::remove_dir_all(directory).unwrap();
+}
+
 #[test]
 fn a_restored_plan_does_not_block_plans_that_move_its_objects_again() {
     let (directory, key, _, first) = quarantined_store("restored-again");

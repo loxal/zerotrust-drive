@@ -329,7 +329,9 @@ Both are offline commands. They take the store's lock and need
 - `--compact` publishes a checkpoint generation that reuses the current index.
   Generations before it are no longer needed. `--keep-generations N` protects
   the last `N` of them, together with their objects and the records of their
-  commits. It refuses to give up a generation that a remote of this store still
+  commits. This window is stored in `ledger/_tip.age` before the checkpoint is
+  published, so an interrupted run protects it too. A later run can widen it only
+  while every object of the added generations still exists. It refuses to give up a generation that a remote of this store still
   needs, whether it is newly replaced or was protected by an earlier compaction,
   unless `--allow-behind-remote` is given.
 - `--gc` lists the objects that nothing reaches, and changes nothing. The plan

@@ -1547,6 +1547,72 @@ fn active_origin_info(
     Ok((origin, objects.read_generation(origin)?.link.number))
 }
 
+/// Stores `window` and the origin of `current` in `_tip.age`, unless the tip
+/// says the same already.
+fn record_window(
+    objects: Objects,
+    current: &CommitState,
+    window: Option<RetainedPriorWindow>,
+) -> std::io::Result<()> {
+    let Objects {
+        base_path,
+        key,
+        pin,
+    } = objects;
+    if window.is_none() && !ledger_exists(pin)? {
+        return Ok(());
+    }
+    let (active_origin, active_origin_number) = active_origin_info(objects, current)?;
+    let ledger = ensure_ledger_layout(base_path, pin)?;
+    let (old_fingerprint, tip) = match read_tip_if_present(&ledger, key)? {
+        Some((tip, _)) if tip.lineage_id != current.link.lineage_id => {
+            return Err(io_invalid(
+                "existing ledger tip belongs to a different lineage",
+            ));
+        }
+        Some((tip, _))
+            if tip.retained_prior_window == window
+                && tip.active_origin == active_origin
+                && tip.active_origin_number == active_origin_number =>
+        {
+            return Ok(());
+        }
+        Some((tip, fingerprint)) => {
+            let tip_sequence = tip
+                .tip_sequence
+                .checked_add(1)
+                .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EOVERFLOW))?;
+            let tip = EvidenceLedgerTip {
+                tip_sequence,
+                active_origin,
+                active_origin_number,
+                retained_prior_window: window,
+                ..tip
+            };
+            (Some(fingerprint), tip)
+        }
+        None if window.is_none() => return Ok(()),
+        None => (
+            None,
+            EvidenceLedgerTip {
+                format_version: FORMAT_VERSION,
+                tip_sequence: 1,
+                store_id: key.store_id,
+                lineage_id: current.link.lineage_id,
+                tip_segment: None,
+                chain_digest: [0u8; 32],
+                total_folded_transactions: 0,
+                folded_through_generation: 0,
+                active_origin,
+                active_origin_number,
+                retained_prior_window: window,
+            },
+        ),
+    };
+    publish_ledger_tip_update(objects, &ledger, old_fingerprint, &tip, None)?;
+    Ok(())
+}
+
 /// Folds completed `normal-<tx>-*` evidence from `<ns>/evidence/` into one or
 /// more hash-chained, AEAD-authenticated ledger segments under `<ns>/ledger/`,
 /// moves the folded files into `<ns>/ledger/archive/seg-*/` without unlinking,
@@ -1595,87 +1661,12 @@ pub(super) fn fold_completed_evidence(
     let (active_origin, active_origin_number) = active_origin_info(objects, current)?;
 
     if selected.is_empty() {
-        // Check if we still need a tip-only update to change retained_prior_window
-        // or active_origin.
-        let need_tip_update = match &retained_window_override {
-            None => false,
-            Some(desired_window) => {
-                if !ledger_exists(namespace_pin)? {
-                    desired_window.is_some()
-                } else {
-                    let ledger = ensure_ledger_layout(base_path, namespace_pin)?;
-                    match read_tip_if_present(&ledger, key)? {
-                        None => desired_window.is_some(),
-                        Some((tip, _)) => {
-                            tip.retained_prior_window != *desired_window
-                                || tip.active_origin != active_origin
-                                || tip.active_origin_number != active_origin_number
-                        }
-                    }
-                }
-            }
-        };
-        if !need_tip_update {
-            return Ok(FoldOutcome {
-                folded_transactions: 0,
-                archived_files: 0,
-                segments_created: 0,
-                remaining_evidence_entries: total_evidence_entries,
-            });
+        if let Some(window) = retained_window_override {
+            record_window(objects, current, window)?;
         }
-        let ledger = ensure_ledger_layout(base_path, namespace_pin)?;
-        let existing = read_tip_if_present(&ledger, key)?;
-        let (old_tip_fp, new_tip) = match existing {
-            Some((old_tip, old_fp)) => {
-                if old_tip.lineage_id != current.link.lineage_id {
-                    return Err(io_invalid(
-                        "existing ledger tip belongs to a different lineage",
-                    ));
-                }
-                let tip_sequence = old_tip
-                    .tip_sequence
-                    .checked_add(1)
-                    .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EOVERFLOW))?;
-                (
-                    Some(old_fp),
-                    EvidenceLedgerTip {
-                        format_version: FORMAT_VERSION,
-                        tip_sequence,
-                        store_id: key.store_id,
-                        lineage_id: current.link.lineage_id,
-                        tip_segment: old_tip.tip_segment,
-                        chain_digest: old_tip.chain_digest,
-                        total_folded_transactions: old_tip.total_folded_transactions,
-                        folded_through_generation: old_tip.folded_through_generation,
-                        active_origin,
-                        active_origin_number,
-                        retained_prior_window: retained_window_override.flatten(),
-                    },
-                )
-            }
-            None => (
-                None,
-                EvidenceLedgerTip {
-                    format_version: FORMAT_VERSION,
-                    tip_sequence: 1,
-                    store_id: key.store_id,
-                    lineage_id: current.link.lineage_id,
-                    tip_segment: None,
-                    chain_digest: [0u8; 32],
-                    total_folded_transactions: 0,
-                    folded_through_generation: 0,
-                    active_origin,
-                    active_origin_number,
-                    retained_prior_window: retained_window_override.flatten(),
-                },
-            ),
-        };
-        publish_ledger_tip_update(objects, &ledger, old_tip_fp, &new_tip, None)?;
         return Ok(FoldOutcome {
-            folded_transactions: 0,
-            archived_files: 0,
-            segments_created: 0,
             remaining_evidence_entries: total_evidence_entries,
+            ..FoldOutcome::default()
         });
     }
 
@@ -2575,24 +2566,40 @@ fn ensure_checkpoint(
     let window = if keep_generations == 0 {
         None
     } else {
-        if !objects.pin.object_exists(&checkpoint.prior_head)? {
-            return Err(io_invalid(format!(
-                "cannot retain {keep_generations} prior generations: prior head generation {} is no longer present in local objects",
-                checkpoint.prior_head_number
-            )));
-        }
         let window = walk_retention_floor(
             objects,
             checkpoint.prior_head,
             checkpoint.prior_head_number,
             checkpoint.prior_origin_number,
             keep_generations,
-        )?;
+        )
+        .and_then(|window| {
+            // The compaction that made this checkpoint may have kept fewer
+            // generations, and garbage collection may have run since. Another
+            // computer's checkpoint arrives without any of them.
+            if !created {
+                gc::require_complete_window(objects, &window)?;
+            }
+            Ok(window)
+        })
+        .map_err(|error| {
+            if created {
+                return error;
+            }
+            io_invalid(format!(
+                "cannot keep {keep_generations} generations before the checkpoint: this computer no longer has all of them ({error}); use a smaller --keep-generations"
+            ))
+        })?;
         check_window_covers_remotes(current.number(), &window, synced_remotes)?;
         Some(window)
     };
     if !created {
         return Ok((current, false, window));
+    }
+    // Before the checkpoint exists, so that garbage collection knows the window
+    // even if this compaction stops halfway.
+    if window.is_some() {
+        record_window(objects, &current, window.clone())?;
     }
     let link = GenerationLink {
         number: current
@@ -2629,9 +2636,9 @@ fn ensure_checkpoint(
 ///    evidence scan so stores exceeding `MAX_EVIDENCE_ENTRIES` can be rescued).
 /// 2. Verifies no active unrestored GC quarantine exists and checks locally
 ///    tracked remote sync state unless `--evidence-only` or `--allow-behind-remote`.
-/// 3. Phase 1 (unless `--evidence-only`): publishes an authenticated
-///    `OriginCheckpoint` generation reusing the current index pages (skipped if
-///    head is already an origin checkpoint).
+/// 3. Phase 1 (unless `--evidence-only`): records the generations to keep, then
+///    publishes an authenticated `OriginCheckpoint` generation reusing the
+///    current index pages (skipped if head is already an origin checkpoint).
 /// 4. Phase 2: folds all completed `normal-<tx>-*` evidence into the hash-chained
 ///    authenticated evidence ledger and moves retired files into
 ///    `<ns>/ledger/archive/seg-*/` without unlinking.

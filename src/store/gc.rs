@@ -1102,8 +1102,8 @@ fn collect_live_walk_with_budget(
     for generation in generation_roots {
         walker.walk_live(generation, NodeKind::Generation)?;
     }
-    // Verify ledger tip lineage matches the canonical store root and honor
-    // any replica-local retention window from `_tip.age`.
+    // The window need not end at the newest checkpoint: a compaction may have
+    // stopped before it, and another computer may have compacted since.
     if let Some(tip) = ledger_tip {
         if tip.lineage_id != current.link.lineage_id {
             return Err(io_invalid(
@@ -1111,18 +1111,6 @@ fn collect_live_walk_with_budget(
             ));
         }
         if let Some(window) = tip.retained_prior_window {
-            let active_ckpt = active_origin_checkpoint(objects, &current)?.ok_or_else(|| {
-                io_invalid(
-                    "ledger retained_prior_window exists without an active origin checkpoint",
-                )
-            })?;
-            if window.head_generation != active_ckpt.prior_head
-                || window.head_number != active_ckpt.prior_head_number
-            {
-                return Err(io_invalid(
-                    "ledger retained_prior_window head disagrees with active origin checkpoint",
-                ));
-            }
             walker.walk_generation_chain_until(
                 window.head_generation,
                 true,
@@ -1143,6 +1131,18 @@ fn collect_live_walk_with_budget(
         protected,
         given_up,
     })
+}
+
+/// Fails if anything that a generation in `window` needs is missing.
+pub(super) fn require_complete_window(
+    objects: Objects<'_>,
+    window: &ledger::RetainedPriorWindow,
+) -> std::io::Result<()> {
+    GraphWalker::new(objects).walk_generation_chain_until(
+        window.head_generation,
+        true,
+        Some((window.floor_generation, window.floor_number)),
+    )
 }
 
 fn scan_with_context(objects: Objects<'_>, resume_plan_id: Option<&str>) -> std::io::Result<Scan> {

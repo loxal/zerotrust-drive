@@ -2216,6 +2216,68 @@ fn pull_and_bootstrap_refuse_early_on_low_free_space_and_account_for_resumed_byt
     assert_eq!(older.contents(), origin.contents());
 }
 
+/// The checkpoint that arrives has no window, while this computer still keeps
+/// the generations of its own last compaction.
+#[test]
+fn a_compaction_elsewhere_does_not_stop_garbage_collection_here() {
+    let compact = |store: &Store, keep_generations| {
+        let options = crate::store::CompactOptions {
+            keep_generations,
+            evidence_only: false,
+            allow_behind_remote: false,
+        };
+        crate::store::compact(&store.base, PASSPHRASE, options)
+    };
+    let collect = |store: &Store| {
+        let plan = crate::store::gc_preview(&store.base, PASSPHRASE).unwrap();
+        if plan.candidate_objects > 0 {
+            crate::store::gc_quarantine(&store.base, PASSPHRASE, &plan.plan_id).unwrap();
+        }
+        plan.candidate_objects
+    };
+    let env = Env::new();
+    let mut here = Store::create("compact-here", &[("shared.txt", content(1, 2048))]);
+    here.write("shared.txt", content(2, 2048));
+    here.write("shared.txt", content(3, 2048));
+    assert_eq!(
+        compact(&here, 2).unwrap().retained_prior_window,
+        Some((2, 3))
+    );
+    here.reload();
+    env.push(&here).unwrap();
+
+    let mut elsewhere = env
+        .bootstrap_into(TestDir::new("compact-elsewhere"), PASSPHRASE)
+        .unwrap_or_else(|(_, error)| panic!("{error}"));
+    elsewhere.write("shared.txt", content(5, 2048));
+    env.push(&elsewhere).unwrap();
+    compact(&elsewhere, 0).unwrap();
+    elsewhere.reload();
+    assert_eq!(env.push(&elsewhere).unwrap().number, 6);
+
+    env.pull(&mut here).unwrap();
+    assert_eq!(here.head.number(), 6);
+    assert!(collect(&here) > 0);
+    assert_eq!(collect(&here), 0);
+
+    here.write("shared.txt", content(7, 2048));
+    env.push(&here).unwrap();
+    assert_eq!(
+        compact(&here, 1).unwrap().retained_prior_window,
+        Some((7, 7))
+    );
+    assert!(collect(&here) > 0);
+
+    // A new computer has nothing from before the checkpoint.
+    here.reload();
+    env.push(&here).unwrap();
+    let fresh = env
+        .bootstrap_into(TestDir::new("compact-fresh"), PASSPHRASE)
+        .unwrap_or_else(|(_, error)| panic!("{error}"));
+    let error = compact(&fresh, 3).unwrap_err();
+    assert!(error.contains("a smaller --keep-generations"), "{error}");
+}
+
 #[test]
 fn compacted_lineage_push_pull_bootstrap_verify_and_behind_preflight() {
     let env = Env::new();
