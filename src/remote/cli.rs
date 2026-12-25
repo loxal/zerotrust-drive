@@ -448,8 +448,9 @@ pub(crate) fn choose_client(choice: ClientChoice<'_>) -> Result<(Issuer, Flow), 
 
 /// Where the remote lives in Drive.
 enum FolderChoice {
-    /// The folder zdrive marked, created on first use.
-    Marked { marker: &'static str, name: String },
+    /// The folder zdrive marked, created on first use; `chosen` when the user
+    /// named it.
+    Marked { name: String, chosen: bool },
     /// `path` below the folder `parent`.
     Path { parent: String, path: String },
     /// My Drive itself, for a mirror.
@@ -577,10 +578,6 @@ pub(crate) fn authorize(
         full_scope: mirror,
     })?;
     let client = oauth::client_for(&issuer).map_err(|error| error.to_string())?;
-    let marker = match mode {
-        RemoteMode::Encrypted => gdrive::STORE_MARKER,
-        RemoteMode::Plain => gdrive::PLAIN_MARKER,
-    };
     let folder_choice = match (args.folder_id, args.folder_path, &existing) {
         _ if mirror => FolderChoice::MyDrive,
         (None, None, Some(config)) => FolderChoice::Path {
@@ -588,7 +585,7 @@ pub(crate) fn authorize(
             path: String::new(),
         },
         (None, None, None) => FolderChoice::Marked {
-            marker,
+            chosen: args.folder_name.is_some(),
             name: args.folder_name.unwrap_or_else(|| {
                 match mode {
                     RemoteMode::Encrypted => "ZeroTrust Drive",
@@ -723,6 +720,14 @@ pub(crate) fn authorize(
         issuer.client.bundled() && issuer.scope != SCOPE_DRIVE,
         &mut confirm_join,
     )?;
+    let store = match mode {
+        RemoteMode::Plain => None,
+        RemoteMode::Encrypted => Some(inspect_folder(&Remote {
+            provider: &drive,
+            folder_id: &folder.id,
+            log: &note,
+        })?),
+    };
     if let Some(config) = &existing
         && config.folder_id != folder.id
     {
@@ -766,23 +771,7 @@ pub(crate) fn authorize(
     if let (Some(limit), Some(usage)) = (account.limit, account.usage) {
         lines.push(format!("storage: {} used of {}", size(usage), size(limit)));
     }
-    if mode == RemoteMode::Plain {
-        return Ok(Authorized { lines, store: None });
-    }
-    let remote = Remote {
-        provider: &drive,
-        folder_id: &folder.id,
-        log: &note,
-    };
-    let store = match sync::remote_kdf(&remote) {
-        Ok(_) => RemoteStore::Present,
-        Err(RemoteError::NotFound(_)) => RemoteStore::Absent,
-        Err(error) => RemoteStore::Unknown(error.to_string()),
-    };
-    Ok(Authorized {
-        lines,
-        store: Some(store),
-    })
+    Ok(Authorized { lines, store })
 }
 
 const DECLINED_JOIN: &str = "not joining that folder; nothing was saved. Move it to the Drive bin to start a new one, or name another with `zdrive remote auth --remote NAME --plain --folder-path PATH`";
@@ -811,13 +800,18 @@ fn choose_folder(
             return Ok((root, "My Drive".to_string()));
         }
         FolderChoice::Marked {
-            marker,
             name: folder_name,
+            chosen,
         } => {
             let (folder, created) = match mode {
-                RemoteMode::Encrypted => drive
-                    .find_or_create_marked_folder(marker, &folder_name)
-                    .map_err(|error| error.to_string())?,
+                RemoteMode::Encrypted => {
+                    if !chosen {
+                        refuse_old_store_folder(drive)?;
+                    }
+                    drive
+                        .find_or_create_marked_folder(gdrive::STORE_MARKER, &folder_name)
+                        .map_err(|error| error.to_string())?
+                }
                 RemoteMode::Plain => plain_folder(crate::plain::find_or_create_folder(
                     drive,
                     gdrive::MY_DRIVE,
@@ -893,6 +887,36 @@ fn choose_folder(
         })?;
     }
     Ok((folder, hint))
+}
+
+/// Refuses a Drive account whose only encrypted folder belongs to an older
+/// version, instead of starting an empty second drive beside it.
+fn refuse_old_store_folder(drive: &GoogleDrive) -> Result<(), String> {
+    let marked = |marker| {
+        drive
+            .find_marked_folders(marker)
+            .map_err(|error| error.to_string())
+    };
+    if !marked(gdrive::STORE_MARKER)?.is_empty() {
+        return Ok(());
+    }
+    match marked(gdrive::OLD_STORE_MARKER)?.first() {
+        None => Ok(()),
+        Some(old) => Err(crate::upgrade::old_folder_advice(
+            &drive.describe_folder(old),
+        )),
+    }
+}
+
+/// What the folder of an encrypted remote holds, asked before the remote is
+/// saved: one with a store that this version cannot read is refused.
+fn inspect_folder(remote: &Remote<'_>) -> Result<RemoteStore, String> {
+    match sync::store_exists(remote) {
+        Ok(true) => Ok(RemoteStore::Present),
+        Ok(false) => Ok(RemoteStore::Absent),
+        Err(error @ RemoteError::Format(_)) => Err(error.to_string()),
+        Err(error) => Ok(RemoteStore::Unknown(error.to_string())),
+    }
 }
 
 /// The plain-marked folder chosen by `lookup`; true when it was created.
@@ -1128,6 +1152,11 @@ fn authorize_yandex(
     let folder = yandex_client
         .resolve_folder_path(&folder_path)
         .map_err(|error| error.to_string())?;
+    let store = inspect_folder(&Remote {
+        provider: &yandex_client,
+        folder_id: &folder.id,
+        log: &note,
+    })?;
     if let Some(config) = existing
         && config.folder_id != folder.id
     {
@@ -1160,16 +1189,6 @@ fn authorize_yandex(
     if let (Some(limit), Some(usage)) = (account.limit, account.usage) {
         lines.push(format!("storage: {} used of {}", size(usage), size(limit)));
     }
-    let remote = Remote {
-        provider: &yandex_client,
-        folder_id: &folder.id,
-        log: &note,
-    };
-    let store = match sync::remote_kdf(&remote) {
-        Ok(_) => RemoteStore::Present,
-        Err(RemoteError::NotFound(_)) => RemoteStore::Absent,
-        Err(error) => RemoteStore::Unknown(error.to_string()),
-    };
     Ok(Authorized {
         lines,
         store: Some(store),
@@ -1323,12 +1342,12 @@ pub(crate) fn replica_state(
 /// Refuses every directory a remote command must not touch, before any
 /// passphrase is read. The local guards match those of offline GC.
 pub(crate) fn inspect_store(base: &Path, display: &str) -> Result<StoreKind, String> {
+    crate::upgrade::ensure_current_store(base, display)?;
     // A half-filled first pull holds objects but no head; the store guards
     // below would misjudge it.
     if sync::bootstrap_pending(base).map_err(|error| error.to_string())? {
         return Ok(StoreKind::PendingBootstrap);
     }
-    crate::upgrade::ensure_current_store(base, display)?;
     crate::fs::ensure_no_head_siblings(base).map_err(|error| error.to_string())?;
     crate::fs::ensure_controls_have_kdf(base)?;
     let has_root = crate::fs::backing_entry_exists(&base.join(store::ROOT_FILE))
@@ -1434,9 +1453,9 @@ pub(crate) fn execute(
     };
     let mut state = RemoteState::open(state_dir, remote.folder_id)?;
     Ok(match action {
-        Action::Push => push_summary(&sync::push(remote, &local, &mut state)?),
-        Action::Pull => pull_summary(&sync::pull(remote, &local, &mut state)?),
-        Action::Status => status_summary(&sync::status(remote, &local, &mut state)?),
+        Action::Push => push_summary(&sync::push(remote, &local, &mut state)?, display),
+        Action::Pull => pull_summary(&sync::pull(remote, &local, &mut state)?, display),
+        Action::Status => status_summary(&sync::status(remote, &local, &mut state)?, display),
         Action::Verify { full } => verify_summary(&sync::verify(remote, &local, &state, full)?),
     })
 }
@@ -1450,11 +1469,11 @@ fn bootstrap(
     passphrase: &str,
     state_dir: &Path,
 ) -> Result<Summary, RemoteError> {
-    let remote_kdf = sync::remote_kdf(remote)?;
-    let key = unlock_remote(&remote_kdf.bytes, passphrase)?;
+    let remote_key = sync::remote_key(remote)?;
+    let key = unlock_remote(&remote_key.bytes, passphrase)?;
     let mut state = RemoteState::open(state_dir, remote.folder_id)?;
-    let report = sync::bootstrap(remote, base, display, &key, &remote_kdf, &mut state)?;
-    Ok(pull_summary(&report))
+    let report = sync::bootstrap(remote, base, display, &key, &remote_key, &mut state)?;
+    Ok(pull_summary(&report, display))
 }
 
 pub(crate) fn size(bytes: u64) -> String {
@@ -1480,7 +1499,7 @@ fn generation(number: Option<u64>) -> String {
     number.map_or_else(|| "none".to_string(), |number| number.to_string())
 }
 
-pub(crate) fn push_summary(report: &PushReport) -> Summary {
+pub(crate) fn push_summary(report: &PushReport, display: &str) -> Summary {
     let line = if report.up_to_date {
         format!(
             "up to date: the remote already holds generation {}",
@@ -1500,12 +1519,14 @@ pub(crate) fn push_summary(report: &PushReport) -> Summary {
         )
     };
     Summary {
-        lines: vec![line],
+        lines: std::iter::once(line)
+            .chain(report.key.line(display))
+            .collect(),
         healthy: true,
     }
 }
 
-pub(crate) fn pull_summary(report: &PullReport) -> Summary {
+pub(crate) fn pull_summary(report: &PullReport, display: &str) -> Summary {
     let moved = transfer(
         report.generations,
         report.objects,
@@ -1533,18 +1554,17 @@ pub(crate) fn pull_summary(report: &PullReport) -> Summary {
         ),
     };
     Summary {
-        lines: vec![line],
+        lines: std::iter::once(line)
+            .chain(report.key.line(display))
+            .collect(),
         healthy: true,
     }
 }
 
-pub(crate) fn status_summary(report: &StatusReport) -> Summary {
+pub(crate) fn status_summary(report: &StatusReport, display: &str) -> Summary {
     let (relation, healthy) = match report.relation {
         Relation::NoRemoteStore => ("the remote folder holds no store; push creates it", true),
-        Relation::DifferentStore => (
-            "the remote folder holds a different store (other key material)",
-            false,
-        ),
+        Relation::DifferentStore => ("the remote folder holds a different store", false),
         Relation::RemoteEmpty => ("the remote store holds no generation yet; push", true),
         Relation::Equal => ("in sync", true),
         Relation::LocalAhead => ("local is ahead; push", true),
@@ -1592,6 +1612,7 @@ pub(crate) fn status_summary(report: &StatusReport) -> Summary {
             synced.number, synced.unix_seconds
         ));
     }
+    lines.extend(report.key.line(display));
     Summary { lines, healthy }
 }
 
@@ -1725,11 +1746,9 @@ pub(crate) fn execute_gc(
     let report = if let Some((base, display, state_dir)) = local_store {
         let opened = OpenedStore::open(base, display, passphrase)?;
         let mut replica_state = RemoteState::open(state_dir, remote.folder_id)?;
-        let expected_kdf_md5 = super::md5_bytes(&opened.kdf_bytes);
         gc::run(
             remote,
             &opened.key,
-            &expected_kdf_md5,
             remote_dir,
             Some(LocalHint {
                 base,
@@ -1739,18 +1758,8 @@ pub(crate) fn execute_gc(
             options,
         )?
     } else {
-        let remote_kdf = sync::remote_kdf(remote)?;
-        let key = unlock_remote(&remote_kdf.bytes, passphrase)?;
-        let expected_kdf_md5 = super::md5_bytes(&remote_kdf.bytes);
-        gc::run(
-            remote,
-            &key,
-            &expected_kdf_md5,
-            remote_dir,
-            None,
-            None,
-            options,
-        )?
+        let key = unlock_remote(&sync::remote_key(remote)?.bytes, passphrase)?;
+        gc::run(remote, &key, remote_dir, None, None, options)?
     };
     Ok(gc_summary(remote_name, &report, options))
 }

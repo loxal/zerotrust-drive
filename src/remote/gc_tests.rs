@@ -238,9 +238,10 @@ impl GcEnv {
         let dir = TestDir::new(label);
         let base = dir.path().join("store");
         std::fs::create_dir(&base).unwrap();
-        let kdf = sync::remote_kdf(&self.remote()).unwrap();
+        let found = sync::remote_key(&self.remote()).unwrap();
         let mut state = RemoteState::open(&dir.path().join("state"), &self.folder).unwrap();
-        let pulled = sync::bootstrap(&self.remote(), &base, label, key, &kdf, &mut state).unwrap();
+        let pulled =
+            sync::bootstrap(&self.remote(), &base, label, key, &found, &mut state).unwrap();
         assert_eq!(pulled.outcome, PullOutcome::Bootstrapped);
         drop(state);
         Store::open(dir, key)
@@ -291,7 +292,7 @@ impl GcEnv {
     /// Files the sync state of `store` where this computer keeps the states
     /// of its replicas, next to the GC state.
     fn remember(&self, store: &Store) -> PathBuf {
-        let dir = self.remote_dir_root.path().join("00112233aabbccdd");
+        let dir = self.remote_dir_root.path().join("v3-00112233aabbccdd");
         let mut sibling = RemoteState::open(&dir, &self.folder).unwrap();
         sibling.record = store.state(&self.folder).record.clone();
         sibling.save().unwrap();
@@ -320,7 +321,7 @@ impl GcEnv {
             epoch,
             record_id: [epoch as u8; 16],
             previous_epoch: epoch - 1,
-            kdf_md5: md5_bytes(&store.kdf_bytes),
+            store_id: store.key.store_id,
             actor_id: [0xa0; 16],
             created_unix_seconds: lease::unix_now(),
             head_number: Some(1),
@@ -385,13 +386,11 @@ impl GcEnv {
         with_local_hint: bool,
         options: GcOptions,
     ) -> Result<GcReport, RemoteError> {
-        let kdf_md5 = md5_bytes(&store.kdf_bytes);
         if with_local_hint {
             let mut state = store.state(&self.folder);
             run(
                 &self.remote(),
                 &store.key,
-                &kdf_md5,
                 &self.remote_dir(),
                 Some(LocalHint {
                     base: &store.base,
@@ -404,7 +403,6 @@ impl GcEnv {
             run(
                 &self.remote(),
                 &store.key,
-                &kdf_md5,
                 &self.remote_dir(),
                 None,
                 None,
@@ -789,7 +787,6 @@ fn concurrent_pusher_pre_publish_epoch_fence_aborts_and_retries_cleanly() {
         let provider_clone = Arc::clone(&env.provider);
         let folder_clone = env.folder.clone();
         let key_copy = store.key.clone();
-        let kdf_md5 = md5_bytes(&store.kdf_bytes);
         let remote_dir = env.remote_dir();
         sync::set_before_pre_publish_hook(move || {
             let remote = Remote {
@@ -797,16 +794,7 @@ fn concurrent_pusher_pre_publish_epoch_fence_aborts_and_retries_cleanly() {
                 folder_id: &folder_clone,
                 log: &quiet,
             };
-            let report = run(
-                &remote,
-                &key_copy,
-                &kdf_md5,
-                &remote_dir,
-                None,
-                None,
-                apply_opts(),
-            )
-            .unwrap();
+            let report = run(&remote, &key_copy, &remote_dir, None, None, apply_opts()).unwrap();
             assert_eq!(report.published_epoch, Some(1));
             // Reclaims both the pre-existing orphan pack AND the pusher's newly
             // uploaded, still-unreferenced gen 2 pack — proving why the pusher
@@ -851,7 +839,7 @@ fn concurrent_pusher_post_publish_epoch_fence_retracts_root_and_retries() {
         let provider_clone = Arc::clone(&env.provider);
         let folder_clone = env.folder.clone();
         let key_copy = store.key.clone();
-        let kdf_md5 = md5_bytes(&store.kdf_bytes);
+        let store_id = store.key.store_id;
         sync::set_after_publish_before_confirm_hook(move || {
             let epochs_id = provider_clone.reserve_ids(1).unwrap().remove(0);
             let epochs_folder = provider_clone
@@ -864,7 +852,7 @@ fn concurrent_pusher_post_publish_epoch_fence_retracts_root_and_retries() {
                 epoch: 1,
                 record_id,
                 previous_epoch: 0,
-                kdf_md5,
+                store_id,
                 actor_id: [0x88u8; 16],
                 created_unix_seconds: lease::unix_now(),
                 head_number: Some(1),
@@ -1076,7 +1064,7 @@ fn self_heals(
             .provider
             .create_folder(&env.folder, EPOCHS_DIR, &epochs_id)
             .unwrap();
-        let kdf_md5 = md5_bytes(&store.kdf_bytes);
+        let store_id = store.key.store_id;
         let record_id = [0x91u8; 16];
         let rec = EpochRecord {
             format: EPOCH_RECORD_FORMAT.to_string(),
@@ -1084,7 +1072,7 @@ fn self_heals(
             epoch: 1,
             record_id,
             previous_epoch: 0,
-            kdf_md5,
+            store_id,
             actor_id: [0x92u8; 16],
             created_unix_seconds: lease::unix_now(),
             head_number: Some(1),
@@ -1194,7 +1182,7 @@ fn gc_post_fence_barrier_aborts_on_root_arrival_and_concurrent_gc_race() {
         let provider_clone = Arc::clone(&env.provider);
         let folder_clone = env.folder.clone();
         let key_copy = store.key.clone();
-        let kdf_md5 = md5_bytes(&store.kdf_bytes);
+        let store_id = store.key.store_id;
         set_after_epoch_upload_hook(move || {
             let listing = provider_clone.list(&folder_clone).unwrap();
             let epochs_folder = epochs_folders(&listing).remove(0);
@@ -1205,7 +1193,7 @@ fn gc_post_fence_barrier_aborts_on_root_arrival_and_concurrent_gc_race() {
                 epoch: 2,
                 record_id: rival_id,
                 previous_epoch: 1,
-                kdf_md5,
+                store_id,
                 actor_id: [0xefu8; 16],
                 created_unix_seconds: lease::unix_now(),
                 head_number: Some(2),
@@ -1311,7 +1299,7 @@ fn duplicate_google_drive_epochs_folders_are_unioned_and_converge_on_smallest_id
     };
 
     // Put an authenticated epoch 5 record inside the LARGER-id duplicate folder.
-    let kdf_md5 = md5_bytes(&store.kdf_bytes);
+    let store_id = store.key.store_id;
     let rec_id = [0x44u8; 16];
     let rec = EpochRecord {
         format: EPOCH_RECORD_FORMAT.to_string(),
@@ -1319,7 +1307,7 @@ fn duplicate_google_drive_epochs_folders_are_unioned_and_converge_on_smallest_id
         epoch: 5,
         record_id: rec_id,
         previous_epoch: 4,
-        kdf_md5,
+        store_id,
         actor_id: [0x45u8; 16],
         created_unix_seconds: lease::unix_now(),
         head_number: Some(1),
@@ -1623,7 +1611,7 @@ fn a_root_synced_while_gc_fences_stops_it_when_the_listing_omits_it() {
     both_backends(|env, label| {
         let store = with_newest_root_unlisted(&env, &format!("gc-lag-fence-{label}"));
         let packs = env.list_packs().len();
-        let dir = env.remote_dir_root.path().join("00112233aabbccdd");
+        let dir = env.remote_dir_root.path().join("v3-00112233aabbccdd");
         let folder = env.folder.clone();
         let record = store.state(&env.folder).record.clone();
         set_after_epoch_upload_hook(move || {
@@ -1901,7 +1889,7 @@ fn only_readable_states_of_the_same_store_speak_for_the_remote() {
         matches!(&error, RemoteError::Conflict(detail) if detail.contains("generation 99")),
         "{error}"
     );
-    newer(&|state| state["layout"]["kdf_md5"] = "0".repeat(32).into());
+    newer(&|state| state["layout"]["store_id"] = "0".repeat(32).into());
     assert!(env.run_gc(&store, false, apply_opts()).unwrap().healthy);
     newer(&|state| state["folder_id"] = "another-folder".into());
     assert!(env.run_gc(&store, false, apply_opts()).unwrap().healthy);

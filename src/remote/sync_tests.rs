@@ -129,20 +129,13 @@ impl Env {
     ) -> Result<Store, (TestDir, RemoteError)> {
         let base = dir.path().join("store");
         std::fs::create_dir_all(&base).unwrap();
-        let remote_kdf = remote_kdf(&self.remote()).unwrap();
-        let key = match unlock_remote(&remote_kdf.bytes, passphrase) {
+        let found = remote_key(&self.remote()).unwrap();
+        let key = match unlock_remote(&found.bytes, passphrase) {
             Ok(key) => key,
             Err(error) => return Err((dir, error)),
         };
         let mut state = RemoteState::open(&dir.path().join("state"), &self.folder).unwrap();
-        match bootstrap(
-            &self.remote(),
-            &base,
-            "replica",
-            &key,
-            &remote_kdf,
-            &mut state,
-        ) {
+        match bootstrap(&self.remote(), &base, "replica", &key, &found, &mut state) {
             Ok(report) => {
                 assert_eq!(report.outcome, PullOutcome::Bootstrapped);
                 drop(state);
@@ -321,7 +314,7 @@ fn bench_first_pull_of_many_small_files() {
     let dir = TestDir::new("bench-pull");
     let base = dir.path().join("store");
     std::fs::create_dir_all(&base).unwrap();
-    let remote_kdf = remote_kdf(&env.remote()).unwrap();
+    let found = remote_key(&env.remote()).unwrap();
     let mut state = RemoteState::open(&dir.path().join("state"), &env.folder).unwrap();
     let mut load = [0f64; 3];
     // SAFETY: getloadavg writes at most three values into the array.
@@ -332,7 +325,7 @@ fn bench_first_pull_of_many_small_files() {
         &base,
         "replica",
         &origin.key,
-        &remote_kdf,
+        &found,
         &mut state,
     )
     .unwrap();
@@ -1174,7 +1167,7 @@ fn yandex_bootstrap_uses_only_the_admitted_suffix() {
     let dir = TestDir::new("yandex-admission");
     let base = dir.path().join("store");
     std::fs::create_dir(&base).unwrap();
-    let kdf = remote_kdf(&remote).unwrap();
+    let found = remote_key(&remote).unwrap();
     let mut state = RemoteState::open(&dir.path().join("state"), folder).unwrap();
     let path = incoming_pack_path(&state.incoming_dir(), &pack.id);
     let prefix = bytes.len() / 2;
@@ -1182,14 +1175,14 @@ fn yandex_bootstrap_uses_only_the_admitted_suffix() {
     let needed = INCOMING_FREE_RESERVE + (bytes.len() - prefix) as u64;
     {
         let _low = FreeBytesGuard::new(needed - 1);
-        let result = bootstrap(&remote, &base, "replica", &origin.key, &kdf, &mut state);
+        let result = bootstrap(&remote, &base, "replica", &origin.key, &found, &mut state);
         assert!(matches!(result, Err(RemoteError::Local(_))), "{result:?}");
         assert!(!base.join(store::ROOT_FILE).exists());
         assert_eq!(std::fs::read(&path).unwrap(), &bytes[..prefix]);
     }
     fake.take_downloads(&pack.id);
     let _exact = FreeBytesGuard::new(needed);
-    bootstrap(&remote, &base, "replica", &origin.key, &kdf, &mut state).unwrap();
+    bootstrap(&remote, &base, "replica", &origin.key, &found, &mut state).unwrap();
     assert_eq!(
         fake.take_downloads(&pack.id),
         [(Some(format!("bytes={prefix}-")), bytes.len() - prefix)]
@@ -1229,7 +1222,8 @@ fn steady_state_sync_reads_neither_the_layout_nor_known_records_again() {
     let mut origin = Store::origin("steady-origin");
     let (_, sent) = requests(&env, || env.push(&origin).unwrap());
     assert_eq!(sent[&Op::CreateFolder], 3);
-    assert_eq!(sent[&Op::GenerateIds], 2);
+    // For the folders and marker, the key record, and the packs and root.
+    assert_eq!(sent[&Op::GenerateIds], 3);
 
     origin.write("b.txt", content(20, 10));
     let (report, sent) = requests(&env, || env.push(&origin).unwrap());
@@ -1270,12 +1264,12 @@ fn verify_authenticates_every_record_again() {
     env.push(&origin).unwrap();
     let (report, sent) = requests(&env, || env.verify(&origin, false));
     assert!(report.problems.is_empty(), "{:?}", report.problems);
-    // The marker, the root record and the pack header, read again.
-    assert_eq!(sent[&Op::Media], 3, "{sent:?}");
+    // The marker, the key record, the root record and the pack header.
+    assert_eq!(sent[&Op::Media], 4, "{sent:?}");
 }
 
 #[test]
-fn a_new_marker_or_changed_key_material_replaces_the_cached_layout() {
+fn a_new_marker_replaces_the_cached_layout() {
     let env = Env::new();
     let mut origin = Store::origin("relayout-origin");
     env.push(&origin).unwrap();
@@ -1298,21 +1292,20 @@ fn a_new_marker_or_changed_key_material_replaces_the_cached_layout() {
     env.fake.overwrite(&theirs, &ours.content);
     assert!(env.push(&origin).unwrap().up_to_date);
 
-    // Key material changed under the cached layout is refused as well.
-    let kdf = env.named("_kdf.json").remove(0);
-    env.fake.overwrite(&kdf.id, b"{}");
-    assert!(matches!(
-        status(
-            &env.remote(),
-            &origin.local(),
-            &mut origin.state(&env.folder)
-        ),
-        Err(RemoteError::Integrity(_))
-    ));
-    assert!(matches!(env.push(&origin), Err(RemoteError::Integrity(_))));
+    // The winning marker of another store is refused as well.
+    let mut other = ours.content.clone();
+    let at = String::from_utf8(other.clone())
+        .unwrap()
+        .find(&hex(&origin.key.store_id))
+        .unwrap();
+    other[at] = if other[at] == b'0' { b'1' } else { b'0' };
+    env.fake.overwrite(&theirs, &other);
+    let relation = env.status(&origin).relation;
+    assert_eq!(relation, Relation::DifferentStore);
+    assert!(matches!(env.push(&origin), Err(RemoteError::Diverged(_))));
     assert!(matches!(
         env.pull(&mut origin),
-        Err(RemoteError::Integrity(_))
+        Err(RemoteError::Diverged(_))
     ));
 }
 
@@ -1684,10 +1677,10 @@ fn bootstrap_under_low_nofile_child() {
     };
     let base = Path::new(store);
     std::fs::create_dir_all(base).expect("create replica store dir");
-    let kdf_remote = remote_kdf(&remote).expect("fetch remote kdf");
-    let key = unlock_remote(&kdf_remote.bytes, PASSPHRASE).expect("unlock the store key");
+    let found = remote_key(&remote).expect("fetch remote kdf");
+    let key = unlock_remote(&found.bytes, PASSPHRASE).expect("unlock the store key");
     let mut state = RemoteState::open(Path::new(state), folder).expect("open state");
-    let report = bootstrap(&remote, base, "replica", &key, &kdf_remote, &mut state)
+    let report = bootstrap(&remote, base, "replica", &key, &found, &mut state)
         .expect("bootstrap under low RLIMIT_NOFILE");
     assert_eq!(report.outcome, PullOutcome::Bootstrapped);
 }
@@ -1836,19 +1829,12 @@ fn unauthenticatable_top_root_record_is_skipped_and_reported() {
     let fresh_dir = TestDir::new("r8-bootstrap-ok");
     let fresh_base = fresh_dir.path().join("store");
     std::fs::create_dir_all(&fresh_base).unwrap();
-    let kdf_remote = remote_kdf(&env.remote()).unwrap();
-    let key = unlock_remote(&kdf_remote.bytes, PASSPHRASE).unwrap();
+    let found = remote_key(&env.remote()).unwrap();
+    let key = unlock_remote(&found.bytes, PASSPHRASE).unwrap();
     let mut fresh_state = RemoteState::open(&fresh_dir.path().join("state"), &env.folder).unwrap();
     let notes = capture(&mut |remote| {
-        let report = bootstrap(
-            remote,
-            &fresh_base,
-            "fresh",
-            &key,
-            &kdf_remote,
-            &mut fresh_state,
-        )
-        .unwrap();
+        let report =
+            bootstrap(remote, &fresh_base, "fresh", &key, &found, &mut fresh_state).unwrap();
         assert_eq!(report.outcome, PullOutcome::Bootstrapped);
         assert_eq!(report.number, origin.head.number());
     });
@@ -1931,7 +1917,7 @@ fn bootstrap_with_wrong_passphrase_still_fails_with_auth_when_no_root_authentica
     let dir = TestDir::new("r8-wrong-pass-replica");
     let base = dir.path().join("store");
     std::fs::create_dir_all(&base).unwrap();
-    let kdf_remote = remote_kdf(&env.remote()).unwrap();
+    let found = remote_key(&env.remote()).unwrap();
     let wrong_key = StoreKey::random();
     let mut state = RemoteState::open(&dir.path().join("state"), &env.folder).unwrap();
     let notes: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -1941,15 +1927,7 @@ fn bootstrap_with_wrong_passphrase_still_fails_with_auth_when_no_root_authentica
         folder_id: &env.folder,
         log: &log,
     };
-    let error = bootstrap(
-        &remote,
-        &base,
-        "replica",
-        &wrong_key,
-        &kdf_remote,
-        &mut state,
-    )
-    .unwrap_err();
+    let error = bootstrap(&remote, &base, "replica", &wrong_key, &found, &mut state).unwrap_err();
     assert!(
         matches!(&error, RemoteError::Auth(message) if message.contains("check the passphrase")),
         "expected Auth with passphrase hint, got {error}"
@@ -2120,20 +2098,12 @@ fn pull_and_bootstrap_refuse_early_on_low_free_space_and_account_for_resumed_byt
     let dir = TestDir::new("r3-low-space-bootstrap");
     let base = dir.path().join("store");
     std::fs::create_dir_all(&base).unwrap();
-    let kdf_remote = remote_kdf(&env.remote()).unwrap();
-    let key = unlock_remote(&kdf_remote.bytes, PASSPHRASE).unwrap();
+    let found = remote_key(&env.remote()).unwrap();
+    let key = unlock_remote(&found.bytes, PASSPHRASE).unwrap();
     let mut state = RemoteState::open(&dir.path().join("state"), &env.folder).unwrap();
 
     let low = FreeBytesGuard::new(1024);
-    let err = bootstrap(
-        &env.remote(),
-        &base,
-        "replica",
-        &key,
-        &kdf_remote,
-        &mut state,
-    )
-    .unwrap_err();
+    let err = bootstrap(&env.remote(), &base, "replica", &key, &found, &mut state).unwrap_err();
     let expected_required = total_pack_bytes + INCOMING_FREE_RESERVE;
     match &err {
         RemoteError::Local(message) => {
@@ -2156,15 +2126,7 @@ fn pull_and_bootstrap_refuse_early_on_low_free_space_and_account_for_resumed_byt
 
     // Retry with pack headers now cached: zero pack bodies are fetched.
     let media_before = env.fake.count(Op::Media);
-    let err = bootstrap(
-        &env.remote(),
-        &base,
-        "replica",
-        &key,
-        &kdf_remote,
-        &mut state,
-    )
-    .unwrap_err();
+    let err = bootstrap(&env.remote(), &base, "replica", &key, &found, &mut state).unwrap_err();
     assert!(matches!(err, RemoteError::Local(_)), "{err:?}");
     let media_delta = env.fake.count(Op::Media) - media_before;
     assert!(
@@ -2189,15 +2151,7 @@ fn pull_and_bootstrap_refuse_early_on_low_free_space_and_account_for_resumed_byt
     let resume_required = remaining_bytes + INCOMING_FREE_RESERVE;
 
     let just_short = FreeBytesGuard::new(resume_required - 1);
-    let err = bootstrap(
-        &env.remote(),
-        &base,
-        "replica",
-        &key,
-        &kdf_remote,
-        &mut state,
-    )
-    .unwrap_err();
+    let err = bootstrap(&env.remote(), &base, "replica", &key, &found, &mut state).unwrap_err();
     match &err {
         RemoteError::Local(message) => {
             assert!(
@@ -2213,15 +2167,7 @@ fn pull_and_bootstrap_refuse_early_on_low_free_space_and_account_for_resumed_byt
 
     // Exactly enough for the remaining bytes plus reserve (less than full total + reserve) succeeds.
     let exact_fit = FreeBytesGuard::new(resume_required);
-    let report = bootstrap(
-        &env.remote(),
-        &base,
-        "replica",
-        &key,
-        &kdf_remote,
-        &mut state,
-    )
-    .unwrap();
+    let report = bootstrap(&env.remote(), &base, "replica", &key, &found, &mut state).unwrap();
     drop(exact_fit);
     drop(state);
     assert_eq!(report.outcome, PullOutcome::Bootstrapped);
@@ -2354,7 +2300,7 @@ fn compacted_lineage_push_pull_bootstrap_verify_and_behind_preflight() {
     // when local head is ahead of synced remote head.
     let state_root = replica_a.dir.path().join("state_preflight");
     let remotes_root = state_root.join("remotes");
-    let main_remote_dir = remotes_root.join("origin").join("0123456789abcdef");
+    let main_remote_dir = remotes_root.join("origin").join("v3-0123456789abcdef");
     let mut tracked = RemoteState::open(&main_remote_dir, &env.folder).unwrap();
     let canonical_a = std::fs::canonicalize(&replica_a.base).unwrap();
     tracked.record.synced = Some(SyncedHead {

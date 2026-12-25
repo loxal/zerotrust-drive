@@ -1,76 +1,230 @@
 // SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
 
-//! Recognizes stores written in an older format.
+//! Recognizes data of older versions and says how to upgrade it.
 //!
-//! This module only looks at file names. It reads no old index, opens no old
-//! ciphertext and changes nothing: the conversion lives in a separate script.
+//! This module only looks at file names and version numbers. It reads no old
+//! index, opens no old ciphertext and changes nothing: the scripts in
+//! `upgrade/` do the conversion.
 
 use std::path::Path;
 
 use crate::fs::backing_entry_exists;
+use crate::service::shell_word;
 use crate::store;
 
 /// Head of the formats before the root pointer.
 const OLD_INDEX_FILE: &str = "_index.age";
 
+/// A script of the release this binary belongs to.
+struct Script {
+    name: &'static str,
+    /// SHA-256 of the script and of its lock file.
+    source: &'static str,
+    lock: &'static str,
+}
+
+const UPGRADE_STORE: Script = Script {
+    name: "upgrade-store",
+    source: "072ac8275498369e340642672e2b80b59b6b90d5ff24368459ff80eefeed9145",
+    lock: "84370fff55c973f215bfb74047f86a8eacbd93d7731fffd12f0748531a1d1d95",
+};
+
+const UPGRADE_SETTINGS: Script = Script {
+    name: "upgrade-settings",
+    source: "2e471913d7cf9caf0caf1a3ae025c42f9bb0fbddedbb2d4349e76466951f5c7e",
+    lock: "501752aee210aaab7153bb41bf48397fdf55053f1cbc644c64ac2d66e9ef0a9c",
+};
+
+impl Script {
+    /// Commands for sh, zsh and fish that download the script, check it and
+    /// run it.
+    fn commands(&self, arguments: &str) -> String {
+        const RELEASE: &str = concat!(
+            "https://github.com/loxal/zerotrust-drive/releases/download/v",
+            env!("CARGO_PKG_VERSION")
+        );
+        let Self { name, source, lock } = self;
+        let check = if cfg!(target_os = "macos") {
+            "shasum -a 256 -c -"
+        } else {
+            "sha256sum -c -"
+        };
+        format!(
+            "cd \"$(mktemp -d)\" &&\n\
+             curl -fsSL -o {name}.rs {RELEASE}/{name}.rs &&\n\
+             curl -fsSL -o Cargo.lock {RELEASE}/{name}.lock &&\n\
+             printf '%s  %s\\n' {source} {name}.rs {lock} Cargo.lock | {check} &&\n\
+             rustup toolchain install nightly-2026-10-08 --profile minimal &&\n\
+             CARGO_RESOLVER_LOCKFILE_PATH=\"$PWD/Cargo.lock\" cargo +nightly-2026-10-08 -Zscript --locked {name}.rs -- {arguments}"
+        )
+        .trim_end()
+        .to_string()
+    }
+}
+
+/// What an older version left in a store directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum OldFormat {
+pub(crate) enum OldStore {
     V0,
     V1,
+    V2,
+    /// A key file without any files, for example of an unfinished first pull.
+    Empty,
 }
 
-impl std::fmt::Display for OldFormat {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::V0 => "v0",
-            Self::V1 => "v1",
-        })
-    }
+#[derive(serde::Deserialize)]
+struct KeyFileVersion {
+    format_version: u32,
 }
 
-/// The older format the store at `base` uses, if any.
-pub(crate) fn detect(base: &Path) -> std::io::Result<Option<OldFormat>> {
-    if backing_entry_exists(&base.join(store::ROOT_FILE))?
-        || !backing_entry_exists(&base.join(OLD_INDEX_FILE))?
-    {
-        return Ok(None);
-    }
-    Ok(Some(
-        if backing_entry_exists(&crate::crypto::kdf_path(base))? {
-            OldFormat::V1
+/// The older format that the store at `base` uses, if any. Damage is left to
+/// the checks that read the store.
+pub(crate) fn detect(base: &Path) -> Result<Option<OldStore>, String> {
+    let has = |name: &str| {
+        backing_entry_exists(&base.join(name)).map_err(|error| format!("inspect {name}: {error}"))
+    };
+    let has_old_index = has(OLD_INDEX_FILE)?;
+    let Some(key_file) = crate::crypto::read_key_file(base)? else {
+        return Ok((has_old_index && !has(store::ROOT_FILE)?).then_some(OldStore::V0));
+    };
+    match serde_json::from_slice(&key_file) {
+        Ok(KeyFileVersion { format_version: 1 }) => Ok(Some(if has(store::ROOT_FILE)? {
+            OldStore::V2
+        } else if has_old_index {
+            OldStore::V1
         } else {
-            OldFormat::V0
-        },
-    ))
+            OldStore::Empty
+        })),
+        Ok(KeyFileVersion { format_version })
+            if format_version > crate::crypto::KEY_FILE_VERSION =>
+        {
+            Err(format!(
+                "it was made by a newer version of zerotrust-drive (key file version {format_version}); upgrade zdrive"
+            ))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Refuses a store this version cannot read. Nothing is changed.
 pub(crate) fn ensure_current_store(base: &Path, display: &str) -> Result<(), String> {
-    match detect(base).map_err(|error| format!("inspect the store format of {display}: {error}"))? {
-        None => Ok(()),
-        Some(format) => Err(format!(
-            "{display} uses store format {format}, which this version cannot read; nothing was changed"
-        )),
+    let version = match detect(base).map_err(|error| format!("cannot open {display}: {error}"))? {
+        None => return Ok(()),
+        Some(OldStore::Empty) => {
+            return Err(format!(
+                "{display} holds the key file of an older version but no files, for example from an unfinished first pull. Nothing was changed. Use an empty directory instead"
+            ));
+        }
+        Some(OldStore::V0) => 0,
+        Some(OldStore::V1) => 1,
+        Some(OldStore::V2) => 2,
+    };
+    Err(format!(
+        "{display} uses the old store format {version}, which this version cannot read. Nothing was changed.\n\
+         To upgrade it, unmount it on every computer, pause any program that syncs this directory, and run these commands. They need Rust (https://rustup.rs). The old store stays beside the new one as a backup.\n\n\
+         {}\n\n\
+         Put --dry-run before the path to only check the store. README.md, \"Upgrading from an older version\", has the details.",
+        UPGRADE_STORE.commands(&shell_word(display))
+    ))
+}
+
+/// How to upgrade `what`, a settings or index file of version 1.
+pub(crate) fn settings_advice(what: &str) -> String {
+    format!(
+        "{what} has the old version 1, which this version cannot read. Nothing was changed.\n\
+         To upgrade it, stop zdrive and run these commands. They need Rust (https://rustup.rs).\n\n\
+         {}\n",
+        UPGRADE_SETTINGS.commands("")
+    )
+}
+
+const MOVE_REMOTE: &str = "\
+Move the store to a new folder, from the computer with the newest files:
+1. upgrade the local store; mounting it without --remote prints the commands
+2. zdrive remote auth --remote NEW --folder-name \"ZeroTrust Drive 2\"   (Yandex: --folder-path instead of --folder-name)
+3. zdrive remote push --remote NEW --encrypted-dir DIR
+4. zdrive remote verify --remote NEW --encrypted-dir DIR --full
+5. on every other computer: steps 2 and then zdrive remote pull --remote NEW --encrypted-dir EMPTY_DIR
+Then delete the old folder yourself. README.md, \"Upgrading from an older version\", has the details.";
+
+/// What to do about a remote folder of another format version.
+pub(crate) fn remote_advice(found: u32, supported: u32) -> String {
+    if found > supported {
+        return format!(
+            "the remote folder uses the newer remote format {found}, but this version reads format {supported}; upgrade zdrive"
+        );
     }
+    format!(
+        "the remote folder uses the old remote format {found}, which this version cannot read. Nothing was changed. {MOVE_REMOTE}"
+    )
+}
+
+/// What to do when the account only has the Drive folder `old` of an older
+/// version.
+pub(crate) fn old_folder_advice(old: &str) -> String {
+    format!(
+        "your Drive has the encrypted folder {old} of an older version, which this version cannot read. Nothing was changed. {MOVE_REMOTE}\nTo start a new, empty drive instead, pass --folder-name with a new name."
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn key_file(version: u32) -> String {
+        format!("{{\"format_version\": {version}, \"anything\": []}}")
+    }
+
     #[test]
-    fn older_heads_are_recognized_and_left_alone() {
-        let base = std::env::temp_dir().join(format!("zdrive-upgrade-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
-        assert_eq!(detect(&base).unwrap(), None);
+    fn older_stores_are_named_and_left_alone() {
+        let dir = crate::remote::TestDir::new("upgrade-detect");
+        let base = dir.path();
+        let kdf = crate::crypto::kdf_path(base);
+        assert_eq!(detect(base).unwrap(), None);
         std::fs::write(base.join(OLD_INDEX_FILE), b"index").unwrap();
-        assert_eq!(detect(&base).unwrap(), Some(OldFormat::V0));
-        std::fs::write(crate::crypto::kdf_path(&base), b"{}").unwrap();
-        assert_eq!(detect(&base).unwrap(), Some(OldFormat::V1));
-        let error = ensure_current_store(&base, "/store").unwrap_err();
-        assert!(error.contains("/store uses store format v1"), "{error}");
+        assert_eq!(detect(base).unwrap(), Some(OldStore::V0));
+        std::fs::write(&kdf, key_file(1)).unwrap();
+        assert_eq!(detect(base).unwrap(), Some(OldStore::V1));
+        // A finished upgrade from v1 to v2 left the old index behind.
+        std::fs::write(base.join(store::ROOT_FILE), b"root").unwrap();
+        assert_eq!(detect(base).unwrap(), Some(OldStore::V2));
+        let error = ensure_current_store(base, "/my store").unwrap_err();
+        assert!(
+            error.contains("/my store uses the old store format 2"),
+            "{error}"
+        );
+        assert!(
+            error.contains("upgrade-store.rs -- '/my store'\n"),
+            "{error}"
+        );
         assert_eq!(std::fs::read(base.join(OLD_INDEX_FILE)).unwrap(), b"index");
-        std::fs::remove_dir_all(&base).unwrap();
+        assert_eq!(std::fs::read(&kdf).unwrap(), key_file(1).as_bytes());
+
+        std::fs::write(&kdf, key_file(crate::crypto::KEY_FILE_VERSION)).unwrap();
+        assert_eq!(detect(base).unwrap(), None);
+        std::fs::write(&kdf, key_file(crate::crypto::KEY_FILE_VERSION + 1)).unwrap();
+        let error = ensure_current_store(base, "/store").unwrap_err();
+        assert!(error.contains("upgrade zdrive"), "{error}");
+
+        std::fs::remove_file(base.join(OLD_INDEX_FILE)).unwrap();
+        std::fs::remove_file(base.join(store::ROOT_FILE)).unwrap();
+        std::fs::write(&kdf, key_file(1)).unwrap();
+        let error = ensure_current_store(base, "/store").unwrap_err();
+        assert!(error.contains("Use an empty directory"), "{error}");
+    }
+
+    /// The printed checksums are those of the files that a release ships.
+    #[test]
+    fn printed_checksums_match_the_scripts() {
+        use sha2::{Digest, Sha256};
+        for Script { name, source, lock } in [UPGRADE_STORE, UPGRADE_SETTINGS] {
+            for (extension, expected) in [("rs", source), ("lock", lock)] {
+                let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("upgrade")
+                    .join(format!("{name}.{extension}"));
+                let digest = Sha256::digest(std::fs::read(&path).unwrap());
+                assert_eq!(crate::remote::hex(&digest), expected, "{}", path.display());
+            }
+        }
     }
 }

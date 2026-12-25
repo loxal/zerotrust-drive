@@ -74,7 +74,7 @@ pub(crate) use state::{Held, MAX_STATE_BYTES, lock_existing, lock_path};
 use crate::remote::RemoteError;
 use crate::remote::format::MARKER_NAME;
 use crate::remote::gdrive::{
-    DriveFile, GoogleDrive, MARKER_KEY, MY_DRIVE, PLAIN_MARKER, STORE_MARKER,
+    DriveFile, FolderUse, GoogleDrive, MARKER_KEY, MY_DRIVE, PLAIN_MARKER, folder_use,
 };
 
 /// How old a modification must be before a file is uploaded.
@@ -212,10 +212,7 @@ pub(crate) struct MyDriveSize {
 /// Whether `folder` is one of zdrive's own: an encrypted store or a plain
 /// sync folder, by its marker.
 pub(crate) fn own_folder(folder: &DriveFile) -> bool {
-    matches!(
-        folder.app_properties.get(MARKER_KEY).map(String::as_str),
-        Some(STORE_MARKER | PLAIN_MARKER)
-    )
+    folder_use(folder).is_some()
 }
 
 /// Sizes the My Drive whose real id is `root`, leaving out what a mirror
@@ -271,11 +268,7 @@ fn in_my_drive<'a>(
         let Some(&folder) = by_id.get(parent) else {
             break false;
         };
-        let own = matches!(
-            folder.app_properties.get(MARKER_KEY).map(String::as_str),
-            Some(STORE_MARKER | PLAIN_MARKER)
-        );
-        if own || stores.contains(parent) || chain.len() >= MAX_DEPTH {
+        if own_folder(folder) || stores.contains(parent) || chain.len() >= MAX_DEPTH {
             break false;
         }
         chain.push(folder.id.as_str());
@@ -298,13 +291,13 @@ pub(crate) fn check_marker(folder: &DriveFile) -> Result<(), String> {
     if !folder.is_folder() {
         return Err(format!("Drive item {} is not a folder", folder.id));
     }
-    match folder.app_properties.get(MARKER_KEY).map(String::as_str) {
-        Some(PLAIN_MARKER) => Ok(()),
-        Some(STORE_MARKER) => Err(format!(
+    match folder_use(folder) {
+        Some(FolderUse::Plain) => Ok(()),
+        Some(FolderUse::Store) => Err(format!(
             "Drive folder {} ({}) holds an encrypted zerotrust-drive store; plain sync never writes into it",
             folder.id, folder.name
         )),
-        _ => Err(format!(
+        None => Err(format!(
             "Drive folder {} ({}) is not marked for plain sync (app property {MARKER_KEY}={PLAIN_MARKER}); zdrive only syncs folders it created for that",
             folder.id, folder.name
         )),

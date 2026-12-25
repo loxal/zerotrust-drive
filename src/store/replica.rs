@@ -414,7 +414,8 @@ pub(crate) fn validate_generation_delta(
 }
 
 /// Creates (or resumes) a bootstrap staging store holding the exact remote
-/// key file and the object namespace.
+/// key file and the object namespace. A resumed one of the same store takes
+/// the newer key file after a passphrase change on another computer.
 pub(crate) fn prepare_bootstrap(staging: &Path, kdf_bytes: &[u8]) -> std::io::Result<()> {
     match fs::create_dir(staging) {
         Ok(()) => {
@@ -434,16 +435,24 @@ pub(crate) fn prepare_bootstrap(staging: &Path, kdf_bytes: &[u8]) -> std::io::Re
             staging.display()
         )));
     }
-    let kdf_path = staging.join(KDF_FILE_NAME);
-    if backing_entry_exists(&kdf_path)? {
-        if read_bounded_regular(&kdf_path, 64 * 1024)? != kdf_bytes {
-            return Err(io_invalid(format!(
-                "{} belongs to a different store; preserving it",
-                staging.display()
-            )));
+    match crate::crypto::load_key_file(staging).map_err(io_invalid)? {
+        None => write_new_file(
+            &staging.join(KDF_FILE_NAME),
+            kdf_bytes,
+            "install replicated KDF metadata",
+        )?,
+        Some(current) if current.bytes == kdf_bytes => {}
+        Some(current) => {
+            let replacement = crate::crypto::KeyFile::parse(kdf_bytes).map_err(io_invalid)?;
+            if replacement.store_id != current.file.store_id {
+                return Err(io_invalid(format!(
+                    "{} belongs to a different store; preserving it",
+                    staging.display()
+                )));
+            }
+            crate::crypto::replace_key_file(staging, &current.bytes, kdf_bytes)
+                .map_err(std::io::Error::other)?;
         }
-    } else {
-        write_new_file(&kdf_path, kdf_bytes, "install replicated KDF metadata")?;
     }
     ensure_layout(staging)
 }

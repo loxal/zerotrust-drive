@@ -28,6 +28,7 @@ use crate::telemetry::{self, Field, Level};
 use super::RemoteError;
 use super::cli::{self, Action, StoreKind};
 use super::config::{Paths, RemoteConfig, RemoteMode, RemoteName};
+use super::keys::KeyStatus;
 use super::lease;
 use super::provider::RemoteProvider;
 use super::state::RemoteState;
@@ -622,6 +623,7 @@ struct Worker {
     inner: Arc<FsInner>,
     timing: Timing,
     leased: bool,
+    key: KeyStatus,
 }
 
 impl Worker {
@@ -643,6 +645,7 @@ impl Worker {
             inner,
             timing,
             leased: false,
+            key: KeyStatus::Agreed,
         }
     }
 
@@ -744,6 +747,9 @@ impl Worker {
                     let started = Instant::now();
                     let watched = self.sync(sync::watch);
                     record_step("replicator.watch", "watch", started, watched.is_ok());
+                    if let Ok(watch) = &watched {
+                        self.note_key(watch.key);
+                    }
                     match watched {
                         Ok(watch) => match watch.relation {
                             Relation::Equal => {}
@@ -760,7 +766,7 @@ impl Worker {
                                 return self.halt(outcome);
                             }
                         },
-                        Err(error @ RemoteError::Auth(_)) => {
+                        Err(error @ (RemoteError::Auth(_) | RemoteError::Format(_))) => {
                             return self.halt(Outcome::Failed(error.to_string()));
                         }
                         // The next watch or push retries.
@@ -826,7 +832,20 @@ impl Worker {
         }
     }
 
-    fn pushed(&self, report: &PushReport) {
+    /// Says once that the passphrase was changed on another computer.
+    fn note_key(&mut self, key: KeyStatus) {
+        if self.key != key {
+            self.key = key;
+            if let KeyStatus::ChangedElsewhere = key
+                && let Some(line) = key.line(&self.display)
+            {
+                note(&self.name, &line);
+            }
+        }
+    }
+
+    fn pushed(&mut self, report: &PushReport) {
+        self.note_key(report.key);
         if !report.up_to_date {
             note(
                 &self.name,
@@ -880,9 +899,10 @@ impl Worker {
                 "{message}; copy the files you changed out of the read-only drive, move {} aside and mount again to start from the remote copy",
                 self.display
             ))),
-            RemoteError::Auth(_) | RemoteError::Integrity(_) | RemoteError::NotFound(_) => {
-                Step::Halt(Outcome::Failed(error.to_string()))
-            }
+            RemoteError::Auth(_)
+            | RemoteError::Format(_)
+            | RemoteError::Integrity(_)
+            | RemoteError::NotFound(_) => Step::Halt(Outcome::Failed(error.to_string())),
         }
     }
 

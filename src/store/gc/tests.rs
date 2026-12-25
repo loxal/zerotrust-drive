@@ -661,7 +661,7 @@ fn a_passphrase_change_does_not_invalidate_a_plan() {
 
     let relocked = KeyFile::lock(NEW_PASSPHRASE, &key, cheap_kdf()).unwrap();
     let current = load_key_file(&directory).unwrap().unwrap();
-    replace_key_file(&directory, &current, &relocked).unwrap();
+    replace_key_file(&directory, &current.bytes, &relocked.to_bytes().unwrap()).unwrap();
     let before = tree_snapshot(&directory);
     let error = gc_quarantine(&directory, PASSPHRASE, &id).unwrap_err();
     assert!(error.contains("wrong passphrase"), "{error}");

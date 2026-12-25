@@ -1,13 +1,13 @@
 // SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
 
-//! Remote layout, version 1. Every name and header here is an untrusted
+//! Remote layout, version 2. Every name and header here is an untrusted
 //! locator: objects are accepted only after their ciphertext matches the
 //! digest committed by the authenticated generation graph.
 //!
 //! ```text
 //! <folder>/zdrive-remote.json        marker, created last during init
-//! <folder>/_kdf.json                 exact copy of the store's KDF metadata,
-//!                                    named by id and md5 in the marker
+//! <folder>/key-<store id>-<n>-<md5>.json exact copies of the store's
+//!                                    `_kdf.json`, see `keys`
 //! <folder>/packs/<md5>-<size>.zpk    append-only object packs
 //! <folder>/roots/<gen:020>-<md5>.zr  append-only exact `_root.age` copies
 //! <folder>/leases/<host>-<id>.json   advisory writer leases
@@ -16,12 +16,11 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{hex, unhex};
+use super::{RemoteError, hex, unhex};
 use crate::crypto::{StoreKey, decrypt_bytes, encrypt_bytes};
 use crate::store::{MAX_OBJECT_CIPHERTEXT, ObjectRef};
 
 pub(crate) const MARKER_NAME: &str = "zdrive-remote.json";
-pub(crate) const KDF_NAME: &str = "_kdf.json";
 pub(crate) const PACKS_DIR: &str = "packs";
 pub(crate) const ROOTS_DIR: &str = "roots";
 pub(crate) const LEASES_DIR: &str = "leases";
@@ -31,12 +30,12 @@ pub(crate) const MAX_EPOCH_RECORD: u64 = 16 * 1024;
 pub(crate) const EPOCH_RECORD_FORMAT: &str = "zerotrust-drive-remote-epoch";
 pub(crate) const EPOCH_RECORD_VERSION: u32 = 1;
 
-const EPOCH_KEY_DOMAIN: &[u8] = b"zerotrust-drive\0remote-v1\0epoch-key\0";
-const EPOCH_RECORD_AAD_PREFIX: &[u8] = b"zerotrust-drive\0remote-v1\0epoch-record\0";
+const EPOCH_KEY_DOMAIN: &[u8] = b"zerotrust-drive\0remote-v2\0epoch-key\0";
+const EPOCH_RECORD_AAD_PREFIX: &[u8] = b"zerotrust-drive\0remote-v2\0epoch-record\0";
 
 const MARKER_FORMAT: &str = "zerotrust-drive-remote";
-pub(crate) const REMOTE_FORMAT_VERSION: u32 = 1;
-const STORE_FORMAT_VERSION: u32 = 2;
+pub(crate) const REMOTE_FORMAT_VERSION: u32 = 2;
+const STORE_FORMAT_VERSION: u32 = 3;
 
 pub(crate) const PACK_MAGIC: &[u8; 8] = b"ZDRVPK01";
 pub(crate) const PACK_PREFIX_LEN: u64 = 12;
@@ -47,8 +46,10 @@ pub(crate) const MAX_PACK_OBJECTS: u32 = 1 << 18;
 pub(crate) const TARGET_PACK_BYTES: u64 = 64 << 20;
 
 /// Layout commit marker. Folder ids make concurrent initialization
-/// deterministic: only the folders a marker names are part of the remote.
+/// deterministic: only the folders a marker names are part of the remote. It
+/// never changes after init; a passphrase change adds a key record instead.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Marker {
     pub(crate) format: String,
     pub(crate) remote_format_version: u32,
@@ -57,19 +58,19 @@ pub(crate) struct Marker {
     pub(crate) packs_folder_id: String,
     pub(crate) roots_folder_id: String,
     pub(crate) leases_folder_id: String,
-    pub(crate) kdf_file_id: String,
-    /// Lowercase hex md5 of the exact `_kdf.json` bytes.
-    pub(crate) kdf_md5: String,
+    /// Lowercase hex id of the store, from its `_kdf.json`.
+    pub(crate) store_id: String,
+}
+
+/// The fields every marker version has.
+#[derive(Deserialize)]
+struct MarkerHeader {
+    format: String,
+    remote_format_version: u32,
 }
 
 impl Marker {
-    pub(crate) fn new(
-        packs: &str,
-        roots: &str,
-        leases: &str,
-        kdf: &str,
-        kdf_md5: &[u8; 16],
-    ) -> Self {
+    pub(crate) fn new(packs: &str, roots: &str, leases: &str, store_id: &[u8; 16]) -> Self {
         Self {
             format: MARKER_FORMAT.to_string(),
             remote_format_version: REMOTE_FORMAT_VERSION,
@@ -78,8 +79,7 @@ impl Marker {
             packs_folder_id: packs.to_string(),
             roots_folder_id: roots.to_string(),
             leases_folder_id: leases.to_string(),
-            kdf_file_id: kdf.to_string(),
-            kdf_md5: hex(kdf_md5),
+            store_id: hex(store_id),
         }
     }
 
@@ -89,38 +89,46 @@ impl Marker {
         bytes
     }
 
-    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, String> {
-        let marker: Self = serde_json::from_slice(bytes)
-            .map_err(|error| format!("parse remote marker {MARKER_NAME}: {error}"))?;
-        if marker.format != MARKER_FORMAT {
-            return Err(format!(
+    /// A marker of another version is a `Format` error, so its other fields
+    /// are not interpreted.
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, RemoteError> {
+        let malformed = |error: serde_json::Error| {
+            RemoteError::Protocol(format!("parse remote marker {MARKER_NAME}: {error}"))
+        };
+        let header: MarkerHeader = serde_json::from_slice(bytes).map_err(malformed)?;
+        if header.format != MARKER_FORMAT {
+            return Err(RemoteError::Protocol(format!(
                 "{MARKER_NAME} is not a zerotrust-drive remote marker"
-            ));
+            )));
         }
-        if marker.remote_format_version != REMOTE_FORMAT_VERSION {
-            return Err(format!(
-                "remote format version {} is not supported by this zerotrust-drive (expected {REMOTE_FORMAT_VERSION}); upgrade zdrive",
-                marker.remote_format_version
-            ));
+        if header.remote_format_version != REMOTE_FORMAT_VERSION {
+            return Err(RemoteError::Format(crate::upgrade::remote_advice(
+                header.remote_format_version,
+                REMOTE_FORMAT_VERSION,
+            )));
         }
+        let marker: Self = serde_json::from_slice(bytes).map_err(malformed)?;
         if marker.store_format_version != STORE_FORMAT_VERSION {
-            return Err(format!(
-                "remote store format version {} is not supported (expected {STORE_FORMAT_VERSION})",
+            return Err(RemoteError::Format(format!(
+                "the remote holds a store of format {}, but this version reads format {STORE_FORMAT_VERSION}; upgrade zdrive",
                 marker.store_format_version
-            ));
+            )));
         }
         for id in [
             &marker.packs_folder_id,
             &marker.roots_folder_id,
             &marker.leases_folder_id,
-            &marker.kdf_file_id,
         ] {
             if !valid_file_id(id) {
-                return Err(format!("{MARKER_NAME} names an invalid file id"));
+                return Err(RemoteError::Protocol(format!(
+                    "{MARKER_NAME} names an invalid file id"
+                )));
             }
         }
-        if unhex::<16>(&marker.kdf_md5).is_none() {
-            return Err(format!("{MARKER_NAME} names an invalid KDF md5"));
+        if unhex::<16>(&marker.store_id).is_none() {
+            return Err(RemoteError::Protocol(format!(
+                "{MARKER_NAME} names an invalid store id"
+            )));
         }
         Ok(marker)
     }
@@ -235,13 +243,13 @@ pub(crate) fn derive_remote_epoch_key(store_key: &StoreKey) -> [u8; 32] {
 }
 
 /// Associated data binding an epoch record ciphertext to its filename `(epoch,
-/// record_id)` and the remote store's KDF digest (`kdf_md5`).
-pub(crate) fn epoch_record_aad(epoch: u64, record_id: &[u8; 16], kdf_md5: &[u8; 16]) -> Vec<u8> {
+/// record_id)` and the store id.
+pub(crate) fn epoch_record_aad(epoch: u64, record_id: &[u8; 16], store_id: &[u8; 16]) -> Vec<u8> {
     let mut aad = Vec::with_capacity(EPOCH_RECORD_AAD_PREFIX.len() + 8 + 16 + 16);
     aad.extend_from_slice(EPOCH_RECORD_AAD_PREFIX);
     aad.extend_from_slice(&epoch.to_le_bytes());
     aad.extend_from_slice(record_id);
-    aad.extend_from_slice(kdf_md5);
+    aad.extend_from_slice(store_id);
     aad
 }
 
@@ -254,7 +262,7 @@ pub(crate) struct EpochRecord {
     pub(crate) epoch: u64,
     pub(crate) record_id: [u8; 16],
     pub(crate) previous_epoch: u64,
-    pub(crate) kdf_md5: [u8; 16],
+    pub(crate) store_id: [u8; 16],
     pub(crate) actor_id: [u8; 16],
     pub(crate) created_unix_seconds: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -276,7 +284,7 @@ impl EpochRecord {
         &self,
         expected_epoch: u64,
         expected_id: &[u8; 16],
-        expected_kdf_md5: &[u8; 16],
+        expected_store_id: &[u8; 16],
     ) -> Result<(), String> {
         if self.format != EPOCH_RECORD_FORMAT {
             return Err(format!("epoch record format is not {EPOCH_RECORD_FORMAT}"));
@@ -303,8 +311,8 @@ impl EpochRecord {
                 self.epoch - 1
             ));
         }
-        if &self.kdf_md5 != expected_kdf_md5 {
-            return Err("epoch record kdf_md5 does not match remote store".to_string());
+        if &self.store_id != expected_store_id {
+            return Err("epoch record store_id does not match the remote store".to_string());
         }
         if self.head_number.is_some() != self.head_generation.is_some() {
             return Err("epoch record head metadata is incomplete".to_string());
@@ -333,10 +341,10 @@ pub(crate) fn encode_epoch_record(
     epoch_key: &[u8; 32],
     record: &EpochRecord,
 ) -> Result<Vec<u8>, String> {
-    record.validate(record.epoch, &record.record_id, &record.kdf_md5)?;
+    record.validate(record.epoch, &record.record_id, &record.store_id)?;
     let plaintext = serde_json::to_vec(record)
         .map_err(|error| format!("serialize remote epoch record: {error}"))?;
-    let aad = epoch_record_aad(record.epoch, &record.record_id, &record.kdf_md5);
+    let aad = epoch_record_aad(record.epoch, &record.record_id, &record.store_id);
     let ciphertext = encrypt_bytes(epoch_key, &plaintext, &aad)?;
     if ciphertext.len() as u64 > MAX_EPOCH_RECORD {
         return Err(format!(
@@ -350,7 +358,7 @@ pub(crate) fn decode_epoch_record(
     epoch_key: &[u8; 32],
     filename_epoch: u64,
     filename_id: &[u8; 16],
-    expected_kdf_md5: &[u8; 16],
+    expected_store_id: &[u8; 16],
     ciphertext: &[u8],
 ) -> Result<EpochRecord, String> {
     if filename_epoch == 0 {
@@ -362,11 +370,11 @@ pub(crate) fn decode_epoch_record(
             ciphertext.len()
         ));
     }
-    let aad = epoch_record_aad(filename_epoch, filename_id, expected_kdf_md5);
+    let aad = epoch_record_aad(filename_epoch, filename_id, expected_store_id);
     let plaintext = decrypt_bytes(epoch_key, ciphertext, &aad)?;
     let record: EpochRecord = serde_json::from_slice(&plaintext)
         .map_err(|error| format!("parse authenticated epoch record: {error}"))?;
-    record.validate(filename_epoch, filename_id, expected_kdf_md5)?;
+    record.validate(filename_epoch, filename_id, expected_store_id)?;
     Ok(record)
 }
 
@@ -521,17 +529,30 @@ mod tests {
 
     #[test]
     fn marker_round_trips_and_refuses_other_versions() {
-        let marker = Marker::new("packs_1", "roots-2", "leases3", "kdf4", &[7; 16]);
+        let marker = Marker::new("packs_1", "roots-2", "leases3", &[7; 16]);
         assert_eq!(Marker::decode(&marker.encode()).unwrap(), marker);
-        let mut newer = marker.clone();
-        newer.remote_format_version = REMOTE_FORMAT_VERSION + 1;
-        assert!(Marker::decode(&serde_json::to_vec(&newer).unwrap()).is_err());
+        let mut newer = serde_json::to_value(&marker).unwrap();
+        newer["remote_format_version"] = serde_json::json!(REMOTE_FORMAT_VERSION + 1);
+        newer["store_id"] = serde_json::json!({"changed": "shape"});
+        assert!(matches!(
+            Marker::decode(&serde_json::to_vec(&newer).unwrap()),
+            Err(RemoteError::Format(message)) if message.contains("newer")
+        ));
+        // As v0.27.0 wrote it.
+        let old = br#"{"format":"zerotrust-drive-remote","remote_format_version":1,
+            "store_format_version":2,"created_by":"zerotrust-drive 0.27.0",
+            "packs_folder_id":"p","roots_folder_id":"r","leases_folder_id":"l",
+            "kdf_file_id":"k","kdf_md5":"00112233445566778899aabbccddeeff"}"#;
+        assert!(matches!(
+            Marker::decode(old),
+            Err(RemoteError::Format(message)) if message.contains("zdrive remote push")
+        ));
         let mut hostile = marker.clone();
         hostile.roots_folder_id = "x' or '1'='1".to_string();
         assert!(Marker::decode(&serde_json::to_vec(&hostile).unwrap()).is_err());
-        let mut bad_md5 = marker;
-        bad_md5.kdf_md5 = "ABC".to_string();
-        assert!(Marker::decode(&serde_json::to_vec(&bad_md5).unwrap()).is_err());
+        let mut bad_store_id = marker;
+        bad_store_id.store_id = "ABC".to_string();
+        assert!(Marker::decode(&serde_json::to_vec(&bad_store_id).unwrap()).is_err());
     }
 
     #[test]
@@ -585,7 +606,7 @@ mod tests {
             hex(&{
                 use blake2::{Blake2s256, Digest};
                 let mut h = Blake2s256::new();
-                h.update(b"zerotrust-drive\0remote-v1\0epoch-key\0");
+                h.update(b"zerotrust-drive\0remote-v2\0epoch-key\0");
                 h.update(data_key);
                 let out: [u8; 32] = h.finalize().into();
                 out
@@ -593,16 +614,16 @@ mod tests {
         );
 
         let record_id = [0x11u8; 16];
-        let kdf_md5 = [0x22u8; 16];
-        let aad = epoch_record_aad(3, &record_id, &kdf_md5);
-        assert!(aad.starts_with(b"zerotrust-drive\0remote-v1\0epoch-record\0"));
+        let store_id = [0x22u8; 16];
+        let aad = epoch_record_aad(3, &record_id, &store_id);
+        assert!(aad.starts_with(b"zerotrust-drive\0remote-v2\0epoch-record\0"));
         assert_eq!(
             aad.len(),
-            b"zerotrust-drive\0remote-v1\0epoch-record\0".len() + 8 + 16 + 16
+            b"zerotrust-drive\0remote-v2\0epoch-record\0".len() + 8 + 16 + 16
         );
         assert_eq!(&aad[aad.len() - 40..aad.len() - 32], &3u64.to_le_bytes());
         assert_eq!(&aad[aad.len() - 32..aad.len() - 16], &record_id);
-        assert_eq!(&aad[aad.len() - 16..], &kdf_md5);
+        assert_eq!(&aad[aad.len() - 16..], &store_id);
 
         let record = EpochRecord {
             format: EPOCH_RECORD_FORMAT.to_string(),
@@ -610,7 +631,7 @@ mod tests {
             epoch: 3,
             record_id,
             previous_epoch: 2,
-            kdf_md5,
+            store_id,
             actor_id: [0x33u8; 16],
             created_unix_seconds: 1_700_000_000,
             head_number: Some(7),
@@ -621,35 +642,35 @@ mod tests {
             planned_delete_roots: 4,
         };
         let ct = encode_epoch_record(&epoch_key, &record).unwrap();
-        let decoded = decode_epoch_record(&epoch_key, 3, &record_id, &kdf_md5, &ct).unwrap();
+        let decoded = decode_epoch_record(&epoch_key, 3, &record_id, &store_id, &ct).unwrap();
         assert_eq!(decoded, record);
 
         // Renamed filename (wrong epoch or wrong id) fails AEAD.
-        assert!(decode_epoch_record(&epoch_key, 4, &record_id, &kdf_md5, &ct).is_err());
-        assert!(decode_epoch_record(&epoch_key, 3, &[0x99u8; 16], &kdf_md5, &ct).is_err());
-        // Cross-store transplant (different kdf_md5) fails AEAD.
+        assert!(decode_epoch_record(&epoch_key, 4, &record_id, &store_id, &ct).is_err());
+        assert!(decode_epoch_record(&epoch_key, 3, &[0x99u8; 16], &store_id, &ct).is_err());
+        // Cross-store transplant (different store_id) fails AEAD.
         assert!(decode_epoch_record(&epoch_key, 3, &record_id, &[0x88u8; 16], &ct).is_err());
         // Wrong key fails AEAD.
-        assert!(decode_epoch_record(&[0x01u8; 32], 3, &record_id, &kdf_md5, &ct).is_err());
+        assert!(decode_epoch_record(&[0x01u8; 32], 3, &record_id, &store_id, &ct).is_err());
         // Bit-flipped ciphertext fails AEAD.
         let mut flipped = ct.clone();
         flipped[30] ^= 0x01;
-        assert!(decode_epoch_record(&epoch_key, 3, &record_id, &kdf_md5, &flipped).is_err());
+        assert!(decode_epoch_record(&epoch_key, 3, &record_id, &store_id, &flipped).is_err());
         // Oversized ciphertext rejected before decryption.
         let oversized = vec![0u8; (MAX_EPOCH_RECORD as usize) + 1];
-        assert!(decode_epoch_record(&epoch_key, 3, &record_id, &kdf_md5, &oversized).is_err());
+        assert!(decode_epoch_record(&epoch_key, 3, &record_id, &store_id, &oversized).is_err());
 
         // Tampered JSON field encrypted under right AAD fails validation.
         let mut bad_prev = record.clone();
         bad_prev.previous_epoch = 0;
         let bad_ct =
             encrypt_bytes(&epoch_key, &serde_json::to_vec(&bad_prev).unwrap(), &aad).unwrap();
-        assert!(decode_epoch_record(&epoch_key, 3, &record_id, &kdf_md5, &bad_ct).is_err());
+        assert!(decode_epoch_record(&epoch_key, 3, &record_id, &store_id, &bad_ct).is_err());
         // Unknown JSON field fails deny_unknown_fields.
         let mut raw: serde_json::Value = serde_json::to_value(&record).unwrap();
         raw["extra"] = serde_json::json!(true);
         let extra_ct = encrypt_bytes(&epoch_key, &serde_json::to_vec(&raw).unwrap(), &aad).unwrap();
-        assert!(decode_epoch_record(&epoch_key, 3, &record_id, &kdf_md5, &extra_ct).is_err());
+        assert!(decode_epoch_record(&epoch_key, 3, &record_id, &store_id, &extra_ct).is_err());
         // Floor > head rejected.
         let mut bad_floor = record;
         bad_floor.retained_floor_number = Some(8);

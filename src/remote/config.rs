@@ -115,6 +115,15 @@ fn default_scope() -> String {
     SCOPE_DRIVE.to_string()
 }
 
+const REPLICA_PREFIX: &str = "v3-";
+
+/// Whether `name` is a directory [`Paths::replica_state`] names.
+pub(crate) fn is_replica_dir_name(name: &str) -> bool {
+    name.strip_prefix(REPLICA_PREFIX)
+        .and_then(super::unhex::<8>)
+        .is_some()
+}
+
 /// Where configuration, per-remote sync state and local data live.
 #[derive(Clone, Debug)]
 pub(crate) struct Paths {
@@ -190,12 +199,14 @@ impl Paths {
 
     /// Sync state of one local replica of `name`. The canonical store
     /// directory is part of the key, so two local replicas of one remote
-    /// never share checkpoints or a synced head.
+    /// never share checkpoints or a synced head. The prefix keeps it apart
+    /// from the state older versions left behind.
     pub(crate) fn replica_state(&self, name: &RemoteName, encrypted_dir: &Path) -> PathBuf {
         use sha2::{Digest, Sha256};
         use std::os::unix::ffi::OsStrExt;
         let digest = Sha256::digest(encrypted_dir.as_os_str().as_bytes());
-        self.remote_state(name).join(hex(&digest[..8]))
+        self.remote_state(name)
+            .join(format!("{REPLICA_PREFIX}{}", hex(&digest[..8])))
     }
 }
 
@@ -836,7 +847,11 @@ mod tests {
         );
         let first = paths.replica_state(&name, Path::new("/stores/one"));
         assert_eq!(first.parent(), Some(paths.remote_state(&name).as_path()));
-        assert_eq!(first.file_name().map(|name| name.len()), Some(16));
+        assert_eq!(first.file_name().map(|name| name.len()), Some(19));
+        let name_of_first = first.file_name().unwrap().to_str().unwrap();
+        assert!(is_replica_dir_name(name_of_first), "{name_of_first}");
+        // State of the previous store format is never read.
+        assert!(!is_replica_dir_name(&name_of_first["v3-".len()..]));
         assert_eq!(first, paths.replica_state(&name, Path::new("/stores/one")));
         assert_ne!(first, paths.replica_state(&name, Path::new("/stores/two")));
     }

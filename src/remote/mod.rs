@@ -17,6 +17,7 @@ pub(crate) mod fake;
 pub(crate) mod format;
 pub(crate) mod gc;
 pub(crate) mod gdrive;
+pub(crate) mod keys;
 pub(crate) mod lease;
 pub(crate) mod mount;
 pub(crate) mod oauth;
@@ -52,6 +53,9 @@ pub(crate) enum RemoteError {
     /// The account may not do this to the item (HTTP 403 for a reason
     /// other than throttling or quota): retrying soon cannot succeed.
     Denied(String),
+    /// The remote folder uses a format this version does not read. The
+    /// message says what to do.
+    Format(String),
     /// A local filesystem or store failure.
     Local(String),
 }
@@ -68,6 +72,7 @@ impl fmt::Display for RemoteError {
             Self::Network(message) => write!(formatter, "remote unavailable: {message}"),
             Self::Protocol(message) => write!(formatter, "remote protocol error: {message}"),
             Self::Denied(message) => write!(formatter, "remote access denied: {message}"),
+            Self::Format(message) => formatter.write_str(message),
             Self::Local(message) => write!(formatter, "local store error: {message}"),
         }
     }

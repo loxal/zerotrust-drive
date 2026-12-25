@@ -386,24 +386,23 @@ fn create_key_file_temp(
     }
 }
 
-/// Replaces `_kdf.json` in one step, provided that it still has the bytes of
+/// Replaces the bytes of `_kdf.json` in one step, provided that they are still
 /// `expected`. The caller holds the operation lock of the store. After an error
 /// or a crash the store has either the old file or the new one.
 pub(crate) fn replace_key_file(
     base_path: &std::path::Path,
-    expected: &StoredKeyFile,
-    file: &KeyFile,
+    expected: &[u8],
+    bytes: &[u8],
 ) -> Result<(), String> {
     use std::io::Write;
     let path = kdf_path(base_path);
-    let bytes = file.to_bytes()?;
     let (temp, mut staged) = create_key_file_temp(base_path)?;
     let replaced = staged
-        .write_all(&bytes)
+        .write_all(bytes)
         .and_then(|()| staged.sync_all())
         .map_err(|error| format!("write {}: {error}", temp.display()))
-        .and_then(|()| match load_key_file(base_path)? {
-            Some(current) if current.bytes == expected.bytes => Ok(()),
+        .and_then(|()| match read_key_file(base_path)? {
+            Some(current) if current == expected => Ok(()),
             _ => Err(format!("{} changed in the meantime", path.display())),
         })
         .and_then(|()| {

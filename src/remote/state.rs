@@ -28,7 +28,7 @@ use super::provider::UploadCheckpoint;
 use super::{RemoteError, ensure_private_dir, read_private_file, unhex, write_private_file};
 
 const STATE_FORMAT: &str = "zerotrust-drive-remote-state";
-const STATE_VERSION: u32 = 1;
+const STATE_VERSION: u32 = 2;
 const STATE_FILE: &str = "state.json";
 const PACK_CACHE_FORMAT: &str = "zerotrust-drive-remote-pack-cache";
 const PACK_CACHE_VERSION: u32 = 1;
@@ -36,6 +36,8 @@ const PACK_CACHE_FILE: &str = "pack-cache.json";
 const PUSH_FENCE_FORMAT: &str = "zerotrust-drive-remote-push-fence";
 const PUSH_FENCE_VERSION: u32 = 1;
 const PUSH_FENCE_FILE: &str = "push-fence.json";
+/// The `_kdf.json` another computer published after a passphrase change.
+pub(super) const FOREIGN_KEY_FILE: &str = "remote-key.json";
 pub(crate) const LOCK_FILE: &str = "lock";
 const HEADERS_DIR: &str = "headers";
 pub(crate) const OUTGOING_DIR: &str = "outgoing";
@@ -73,8 +75,17 @@ pub(crate) struct PendingLayout {
     pub(crate) packs: String,
     pub(crate) roots: String,
     pub(crate) leases: String,
-    pub(crate) kdf: String,
     pub(crate) marker: String,
+}
+
+/// One key record in the remote folder.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct KeyRef {
+    pub(crate) file_id: String,
+    pub(crate) number: u64,
+    /// Hex md5 of its content.
+    pub(crate) md5: String,
 }
 
 /// This replica's advisory writer lease. The id is chosen and saved before
@@ -94,15 +105,15 @@ pub(crate) struct LeaseRecord {
 
 /// The layout a verified marker commits to. A later operation checks it
 /// against one listing of the remote folder instead of reading the marker
-/// and `_kdf.json` again; any mismatch falls back to the full read.
+/// again; any mismatch falls back to the full read.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct KnownLayout {
     pub(crate) marker: String,
     /// Hex md5 of the marker, as Drive lists it.
     pub(crate) marker_md5: String,
-    pub(crate) kdf: String,
-    pub(crate) kdf_md5: String,
+    /// Hex id of the store the marker names.
+    pub(crate) store_id: String,
     pub(crate) packs: String,
     pub(crate) roots: String,
     pub(crate) leases: String,
@@ -169,6 +180,13 @@ pub(crate) struct StateRecord {
     pub(crate) layout: Option<KnownLayout>,
     #[serde(default)]
     pub(crate) lease: Option<LeaseRecord>,
+    /// The record that holds the `_kdf.json` this computer last published or
+    /// took over.
+    #[serde(default)]
+    pub(crate) key: Option<KeyRef>,
+    /// A record this computer is about to upload.
+    #[serde(default)]
+    pub(crate) pending_key: Option<KeyRef>,
 }
 
 impl StateRecord {
@@ -196,6 +214,8 @@ impl StateRecord {
             pending_root: None,
             layout: None,
             lease: None,
+            key: None,
+            pending_key: None,
         }
     }
 
@@ -209,42 +229,32 @@ impl StateRecord {
                 self.version
             ));
         }
-        let ids = self
-            .pending_layout
-            .iter()
-            .flat_map(|layout| {
-                [
-                    &layout.packs,
-                    &layout.roots,
-                    &layout.leases,
-                    &layout.kdf,
-                    &layout.marker,
-                ]
-            })
-            .chain(self.pending_root.iter().map(|root| &root.file_id))
-            .chain(self.synced.iter().map(|synced| &synced.record))
-            .chain(self.layout.iter().flat_map(|layout| {
-                [
-                    &layout.marker,
-                    &layout.kdf,
-                    &layout.packs,
-                    &layout.roots,
-                    &layout.leases,
-                ]
-            }))
-            .chain(
-                self.lease
-                    .iter()
-                    .flat_map(|lease| [&lease.file_id, &lease.folder]),
-            )
-            .chain(std::iter::once(&self.folder_id));
+        let ids =
+            self.pending_layout
+                .iter()
+                .flat_map(|layout| [&layout.packs, &layout.roots, &layout.leases, &layout.marker])
+                .chain(self.pending_root.iter().map(|root| &root.file_id))
+                .chain(self.synced.iter().map(|synced| &synced.record))
+                .chain(self.layout.iter().flat_map(|layout| {
+                    [&layout.marker, &layout.packs, &layout.roots, &layout.leases]
+                }))
+                .chain(
+                    self.lease
+                        .iter()
+                        .flat_map(|lease| [&lease.file_id, &lease.folder]),
+                )
+                .chain(self.key.iter().map(|key| &key.file_id))
+                .chain(self.pending_key.iter().map(|key| &key.file_id))
+                .chain(std::iter::once(&self.folder_id));
         if ids.into_iter().any(|id| !valid_file_id(id)) {
             return Err("names an invalid provider id".to_string());
         }
         let md5s = self
             .layout
             .iter()
-            .flat_map(|layout| [&layout.marker_md5, &layout.kdf_md5])
+            .map(|layout| &layout.marker_md5)
+            .chain(self.key.iter().map(|key| &key.md5))
+            .chain(self.pending_key.iter().map(|key| &key.md5))
             .chain(
                 self.synced
                     .iter()
@@ -252,6 +262,13 @@ impl StateRecord {
             );
         if md5s.into_iter().any(|md5| unhex::<16>(md5).is_none()) {
             return Err("names an invalid md5".to_string());
+        }
+        if self
+            .layout
+            .as_ref()
+            .is_some_and(|layout| unhex::<16>(&layout.store_id).is_none())
+        {
+            return Err("names an invalid store id".to_string());
         }
         if self
             .lease
@@ -392,6 +409,7 @@ impl RemoteState {
                 }
                 let _ = remove_if_present(&dir.join(PACK_CACHE_FILE))?;
                 let _ = remove_if_present(&dir.join(PUSH_FENCE_FILE))?;
+                let _ = remove_if_present(&dir.join(FOREIGN_KEY_FILE))?;
                 StateRecord::new(folder_id)
             }
         };
@@ -415,6 +433,15 @@ impl RemoteState {
         let bytes = serde_json::to_vec_pretty(&self.record)
             .map_err(|error| RemoteError::Local(error.to_string()))?;
         write_private_file(&self.dir.join(STATE_FILE), &bytes)
+    }
+
+    pub(crate) fn save_foreign_key(&self, bytes: &[u8]) -> Result<(), RemoteError> {
+        write_private_file(&self.dir.join(FOREIGN_KEY_FILE), bytes)
+    }
+
+    pub(crate) fn clear_foreign_key(&self) -> Result<(), RemoteError> {
+        remove_if_present(&self.dir.join(FOREIGN_KEY_FILE))?;
+        Ok(())
     }
 
     /// Loads the advisory pack skip/compensation side cache. Unparseable or
@@ -749,7 +776,10 @@ pub(crate) fn synced_heads_for_store_in(
         }
         for replica in list(&remote.path())? {
             // One directory per replica, next to the remote's `gc/`.
-            let replica_dir = replica.file_name().to_str().and_then(unhex::<8>).is_some();
+            let replica_dir = replica
+                .file_name()
+                .to_str()
+                .is_some_and(super::config::is_replica_dir_name);
             if !replica_dir || !replica.path().is_dir() {
                 continue;
             }
@@ -893,8 +923,8 @@ mod tests {
         ));
         value["pending_root"] = serde_json::Value::Null;
         let layout = serde_json::json!({
-            "marker": "m", "marker_md5": "ab".repeat(16), "kdf": "k",
-            "kdf_md5": "cd".repeat(16), "packs": "p", "roots": "r", "leases": "l",
+            "marker": "m", "marker_md5": "ab".repeat(16),
+            "store_id": "cd".repeat(16), "packs": "p", "roots": "r", "leases": "l",
         });
         value["layout"] = layout.clone();
         write_private_file(&path, &serde_json::to_vec(&value).unwrap()).unwrap();
@@ -905,7 +935,7 @@ mod tests {
                 .layout
                 .is_some()
         );
-        for (field, bad) in [("kdf_md5", "zz".repeat(16)), ("roots", "../r".to_string())] {
+        for (field, bad) in [("store_id", "zz".repeat(16)), ("roots", "../r".to_string())] {
             let mut tampered = layout.clone();
             tampered[field] = serde_json::json!(bad);
             value["layout"] = tampered;

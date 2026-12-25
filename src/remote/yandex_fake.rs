@@ -1343,11 +1343,13 @@ mod tests {
         }
     }
 
-    /// Runs a first push while another computer writes its marker and
-    /// `_kdf.json` over ours before we list the folder.
+    use crate::remote::format::MARKER_NAME;
+
+    /// Runs a first push while another computer writes its marker over ours
+    /// before we list the folder.
     fn push_with_rival_setup(
         origin: &Store,
-        rival_kdf: &[u8],
+        rival_store: &[u8; 16],
         rival_version: Option<&str>,
     ) -> (Result<(), RemoteError>, usize) {
         let fake = FakeYandexDisk::start();
@@ -1363,25 +1365,20 @@ mod tests {
             &format!("{folder}/packs"),
             &format!("{folder}/roots"),
             &format!("{folder}/leases"),
-            &format!("{folder}/_kdf.json"),
-            &crate::remote::md5_bytes(rival_kdf),
+            rival_store,
         );
         if let Some(version) = rival_version {
             marker.created_by = version.to_string();
         }
         let marker = marker.encode();
-        let rival_kdf = rival_kdf.to_vec();
         fake.on_list_page(move |page| {
-            let set_up = ["zdrive-remote.json", "_kdf.json"]
-                .iter()
-                .all(|name| page.names.iter().any(|listed| listed == name));
-            if page.path != folder || !set_up {
+            if page.path != folder || !page.names.iter().any(|name| name == MARKER_NAME) {
                 return Vec::new();
             }
-            vec![
-                ListEdit::Put(format!("{folder}/zdrive-remote.json"), marker.clone()),
-                ListEdit::Put(format!("{folder}/_kdf.json"), rival_kdf.clone()),
-            ]
+            vec![ListEdit::Put(
+                format!("{folder}/{MARKER_NAME}"),
+                marker.clone(),
+            )]
         });
         let result = sync::push(&remote, &origin.local(), &mut origin.state(folder)).map(|_| ());
         (result, fake.child_names(&format!("{folder}/packs")).len())
@@ -1389,7 +1386,7 @@ mod tests {
 
     #[test]
     fn yandex_first_setup_stops_when_another_store_was_created_at_once() {
-        let rival = Store::create("yandex-race-rival", &[]).kdf_bytes;
+        let rival = Store::create("yandex-race-rival", &[]).key.store_id;
         let (result, packs) =
             push_with_rival_setup(&Store::origin("yandex-race-other"), &rival, None);
         assert!(
@@ -1400,7 +1397,7 @@ mod tests {
 
         for version in [None, Some("zerotrust-drive 0.26.0")] {
             let origin = Store::origin("yandex-race-same");
-            let (result, packs) = push_with_rival_setup(&origin, &origin.kdf_bytes, version);
+            let (result, packs) = push_with_rival_setup(&origin, &origin.key.store_id, version);
             assert!(result.is_ok(), "{version:?}: {result:?}");
             assert!(packs > 0);
         }
@@ -1458,7 +1455,7 @@ mod tests {
         let replica_dir = TestDir::new("yandex-e2e-replica");
         let replica_base = replica_dir.path().join("store");
         std::fs::create_dir(&replica_base).unwrap();
-        let kdf = sync::remote_kdf(&remote).unwrap();
+        let found = sync::remote_key(&remote).unwrap();
         let mut replica_state =
             RemoteState::open(&replica_dir.path().join("state"), folder).unwrap();
         let bootstrapped = sync::bootstrap(
@@ -1466,7 +1463,7 @@ mod tests {
             &replica_base,
             "yandex-replica",
             &origin.key,
-            &kdf,
+            &found,
             &mut replica_state,
         )
         .unwrap();
@@ -1611,13 +1608,7 @@ mod tests {
 
         // Verify overwrite=false conflict on an existing file path maps to RemoteError::Conflict.
         let conflict = client
-            .upload_small(
-                folder,
-                crate::remote::format::KDF_NAME,
-                "",
-                b"tampered-kdf",
-                &BTreeMap::new(),
-            )
+            .upload_small(folder, MARKER_NAME, "", b"another marker", &BTreeMap::new())
             .unwrap_err();
         assert!(matches!(conflict, RemoteError::Conflict(_)), "{conflict}");
     }

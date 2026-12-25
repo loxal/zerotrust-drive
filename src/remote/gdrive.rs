@@ -35,9 +35,29 @@ pub(crate) const MY_DRIVE: &str = "root";
 /// The app property that marks folders zerotrust-drive created.
 pub(crate) const MARKER_KEY: &str = "zdrive";
 /// [`MARKER_KEY`] value of an encrypted store folder.
-pub(crate) const STORE_MARKER: &str = "store-v1";
+pub(crate) const STORE_MARKER: &str = "store-v2";
+/// [`MARKER_KEY`] value of the encrypted store folders of versions before
+/// 0.28, which this version leaves alone.
+pub(crate) const OLD_STORE_MARKER: &str = "store-v1";
 /// [`MARKER_KEY`] value of a plain-mode sync folder.
 pub(crate) const PLAIN_MARKER: &str = "plain-v1";
+
+/// What zdrive uses one of its own Drive folders for, by its marker.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FolderUse {
+    Store,
+    Plain,
+}
+
+/// `None` for a folder that zdrive did not create.
+pub(crate) fn folder_use(folder: &DriveFile) -> Option<FolderUse> {
+    match folder.app_properties.get(MARKER_KEY)?.as_str() {
+        STORE_MARKER | OLD_STORE_MARKER => Some(FolderUse::Store),
+        PLAIN_MARKER => Some(FolderUse::Plain),
+        _ => None,
+    }
+}
+
 const FILE_FIELDS: &str = "id,name,size,md5Checksum,mimeType,parents,appProperties,trashed,modifiedTime,version,capabilities(canEdit,canTrash,canDownload)";
 const LIST_FIELDS: &str = "nextPageToken,files(id,name,size,md5Checksum,mimeType,parents,appProperties,modifiedTime,version,capabilities(canEdit,canTrash,canDownload))";
 /// Marked folders also report who owns them and since when, so a join or

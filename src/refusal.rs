@@ -118,6 +118,7 @@ pub(crate) fn remote_class(error: &RemoteError) -> Option<Class> {
     match error {
         RemoteError::Auth(_) => Some(Class::Authorization),
         RemoteError::Diverged(_) => Some(Class::Diverged),
+        RemoteError::Format(_) => Some(Class::Remote),
         _ => None,
     }
 }

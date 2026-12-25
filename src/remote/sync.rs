@@ -2,17 +2,9 @@
 
 //! Push and pull of a store against a remote folder.
 //!
-//! Remote layout, format 1, inside the configured folder:
+//! The remote layout is described in `format`.
 //!
-//! ```text
-//! zdrive-remote.json        marker naming the subfolders and _kdf.json
-//! _kdf.json                 exact copy of the store's KDF metadata
-//! packs/<md5>-<size>.zpk    immutable object packs, named by content
-//! roots/<number>-<md5>.zr   exact `_root.age` records, one per push
-//! leases/                   advisory writer leases of automatic sync
-//! ```
-//!
-//! Nothing remote is replaced or deleted. A root record is created only after
+//! No push replaces or deletes a pack or a root record. A root record is created only after
 //! every pack holding its closure is verified complete, so a reader sees the
 //! previous head or the new one, never a root without its objects. A pull
 //! installs each object only after checking it against the digest its
@@ -39,12 +31,13 @@ use crate::store::{
 };
 
 use super::format::{
-    EPOCHS_DIR, KDF_NAME, LEASES_DIR, MARKER_NAME, MAX_PACK_OBJECTS, MAX_SMALL_FILE, Marker,
-    PACK_PREFIX_LEN, PACKS_DIR, PackEntry, ROOTS_DIR, TARGET_PACK_BYTES, encode_pack_header,
-    pack_header_len, pack_name, parse_pack_header, parse_pack_name, parse_pack_prefix,
-    parse_root_record_name, root_record_name, valid_gdrive_id,
+    EPOCHS_DIR, LEASES_DIR, MARKER_NAME, MAX_PACK_OBJECTS, MAX_SMALL_FILE, Marker, PACK_PREFIX_LEN,
+    PACKS_DIR, PackEntry, ROOTS_DIR, TARGET_PACK_BYTES, encode_pack_header, pack_header_len,
+    pack_name, parse_pack_header, parse_pack_name, parse_pack_prefix, parse_root_record_name,
+    root_record_name, valid_gdrive_id,
 };
 use super::gc::{self, EpochSessionCache, RemoteEpochs};
+use super::keys::{self, KeyStatus};
 use super::provider::{RemoteFile, RemoteProvider, UploadCheckpoint};
 use super::state::{
     CompensatedDamaged, KnownLayout, PackCache, PendingLayout, PendingPushFence, PendingRoot,
@@ -121,8 +114,7 @@ impl LocalStore<'_> {
 pub(crate) struct Layout {
     pub(crate) marker: String,
     pub(crate) marker_md5: [u8; 16],
-    pub(crate) kdf_file: String,
-    pub(crate) kdf_md5: [u8; 16],
+    pub(crate) store_id: [u8; 16],
     pub(crate) packs: String,
     pub(crate) roots: String,
     pub(crate) leases: String,
@@ -133,8 +125,7 @@ impl Layout {
         Some(Self {
             marker: known.marker.clone(),
             marker_md5: unhex(&known.marker_md5)?,
-            kdf_file: known.kdf.clone(),
-            kdf_md5: unhex(&known.kdf_md5)?,
+            store_id: unhex(&known.store_id)?,
             packs: known.packs.clone(),
             roots: known.roots.clone(),
             leases: known.leases.clone(),
@@ -145,8 +136,7 @@ impl Layout {
         KnownLayout {
             marker: self.marker.clone(),
             marker_md5: hex(&self.marker_md5),
-            kdf: self.kdf_file.clone(),
-            kdf_md5: hex(&self.kdf_md5),
+            store_id: hex(&self.store_id),
             packs: self.packs.clone(),
             roots: self.roots.clone(),
             leases: self.leases.clone(),
@@ -154,32 +144,27 @@ impl Layout {
     }
 
     /// Whether `listing` of the remote folder still chooses this layout's
-    /// marker and holds its `_kdf.json`, both unchanged.
+    /// marker, unchanged.
     fn listed_in(&self, listing: &[RemoteFile]) -> bool {
         chosen_marker(listing)
             .is_some_and(|marker| marker.id == self.marker && marker.md5() == Some(self.marker_md5))
-            && listing.iter().any(|file| {
-                file.id == self.kdf_file && !file.is_folder() && file.md5() == Some(self.kdf_md5)
-            })
     }
 
-    /// Whether `listing` shows other bytes under this layout's marker or
-    /// `_kdf.json` id. Files it omits or lists without an md5 do not count.
+    /// Whether `listing` shows other bytes under this layout's marker id. A
+    /// marker it omits or lists without an md5 does not count.
     fn overwritten_in(&self, listing: &[RemoteFile]) -> bool {
-        [
-            (&self.marker, self.marker_md5),
-            (&self.kdf_file, self.kdf_md5),
-        ]
-        .into_iter()
-        .any(|(id, written)| {
-            listing
-                .iter()
-                .any(|file| file.id == *id && file.md5().is_some_and(|md5| md5 != written))
+        listing.iter().any(|file| {
+            file.id == self.marker && file.md5().is_some_and(|md5| md5 != self.marker_md5)
         })
     }
 
-    fn holds_kdf(&self, kdf_bytes: &[u8]) -> bool {
-        self.kdf_md5 == md5_bytes(kdf_bytes)
+    /// Fails when the remote folder holds another store than `key` opens.
+    pub(super) fn ensure_store(&self, key: &StoreKey, message: &str) -> Result<(), RemoteError> {
+        if self.store_id == key.store_id {
+            Ok(())
+        } else {
+            Err(RemoteError::Diverged(message.to_string()))
+        }
     }
 }
 
@@ -210,35 +195,24 @@ pub(crate) fn read_layout(
         ));
     }
     let bytes = remote.provider.download_bytes(chosen, MAX_SMALL_FILE)?;
-    let marker = Marker::decode(&bytes).map_err(RemoteError::Protocol)?;
-    let kdf_md5 = unhex::<16>(&marker.kdf_md5)
-        .ok_or_else(|| RemoteError::Protocol("marker names an invalid kdf md5".to_string()))?;
-    let kdf_file = match listing.iter().find(|file| file.id == marker.kdf_file_id) {
-        Some(file) => file.clone(),
-        None => remote.provider.get(&marker.kdf_file_id)?,
-    };
-    let kdf_md5_ok = match kdf_file.md5() {
-        Some(md5) => md5 == kdf_md5,
-        None if !remote.provider.capabilities().list_md5 => {
-            let kdf_bytes = remote.provider.download_bytes(&kdf_file, MAX_SMALL_FILE)?;
-            md5_bytes(&kdf_bytes) == kdf_md5
-        }
-        None => false,
-    };
-    if kdf_file.trashed || !kdf_md5_ok {
-        return Err(RemoteError::Integrity(format!(
-            "the remote {KDF_NAME} does not match its marker"
-        )));
-    }
+    let marker = Marker::decode(&bytes)?;
+    let store_id = unhex(&marker.store_id)
+        .ok_or_else(|| RemoteError::Protocol("marker names an invalid store id".to_string()))?;
     Ok(Some(Layout {
         marker: chosen.id.clone(),
         marker_md5: md5_bytes(&bytes),
-        kdf_file: marker.kdf_file_id,
-        kdf_md5,
+        store_id,
         packs: marker.packs_folder_id,
         roots: marker.roots_folder_id,
         leases: marker.leases_folder_id,
     }))
+}
+
+/// Whether the remote folder holds a store this version reads. A store of
+/// another format is an error.
+pub(crate) fn store_exists(remote: &Remote<'_>) -> Result<bool, RemoteError> {
+    let listing = remote.provider.list(remote.folder_id)?;
+    Ok(read_layout(remote, &listing)?.is_some())
 }
 
 /// The remote layout with listings of the remote folder, `roots/`, and, when
@@ -271,9 +245,8 @@ fn join<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
 }
 
 /// Reads the remote layout. A cached layout is trusted only while the
-/// listing of the remote folder still chooses its marker and holds its
-/// `_kdf.json` unchanged; that listing then runs concurrently with the
-/// layout's own listings. Any mismatch reads the marker again.
+/// listing of the remote folder still chooses its marker, unchanged; that
+/// listing then runs concurrently with the layout's own listings. Any mismatch reads the marker again.
 fn snapshot(
     remote: &Remote<'_>,
     state: &mut RemoteState,
@@ -354,12 +327,13 @@ fn remember_layout(state: &mut RemoteState, layout: Option<&Layout>) -> Result<(
     Ok(())
 }
 
-/// The layout a push writes into, created on first use, with its listings.
+/// The layout a push writes into, created on first use, with its listings and
+/// a key record for the passphrase of this computer.
 fn push_snapshot(
     remote: &Remote<'_>,
+    local: &LocalStore<'_>,
     state: &mut RemoteState,
-    kdf_bytes: &[u8],
-) -> Result<Snapshot, RemoteError> {
+) -> Result<(Snapshot, KeyStatus), RemoteError> {
     let snapshot = match snapshot(remote, state, true)? {
         Some(snapshot) => {
             if state.record.pending_layout.take().is_some() {
@@ -369,16 +343,15 @@ fn push_snapshot(
         }
         None => {
             confirm_remote_absent(remote, state)?;
-            let (layout, folder_listing) = init_layout(remote, state, kdf_bytes)?;
+            let (layout, folder_listing) = init_layout(remote, state, &local.key.store_id)?;
             list_layout(remote, layout, folder_listing, true)?
         }
     };
-    if !snapshot.layout.holds_kdf(kdf_bytes) {
-        return Err(RemoteError::Diverged(
-            "the remote folder holds a store with different key material".to_string(),
-        ));
-    }
-    Ok(snapshot)
+    snapshot
+        .layout
+        .ensure_store(local.key, "the remote folder holds another store")?;
+    let key = keys::sync_key(remote, local, state, &snapshot.folder_listing, true)?;
+    Ok((snapshot, key))
 }
 
 /// A missing marker after this replica confirmed a push is listing lag,
@@ -410,24 +383,22 @@ fn record_present(remote: &Remote<'_>, id: &str) -> Result<bool, RemoteError> {
     }
 }
 
-/// Creates the folders and `_kdf.json` concurrently, and finally the
-/// marker, all under ids saved beforehand so a retried initialization
-/// converges on the same files.
+/// Creates the folders concurrently, and finally the marker, all under ids
+/// saved beforehand so a retried initialization converges on the same files.
 fn init_layout(
     remote: &Remote<'_>,
     state: &mut RemoteState,
-    kdf_bytes: &[u8],
+    store_id: &[u8; 16],
 ) -> Result<(Layout, Vec<RemoteFile>), RemoteError> {
     let pending = match state.record.pending_layout.clone() {
         Some(pending) => pending,
         None => {
-            let ids = generate_ids(remote.provider, 5)?;
+            let ids = generate_ids(remote.provider, 4)?;
             let pending = PendingLayout {
                 packs: ids[0].clone(),
                 roots: ids[1].clone(),
                 leases: ids[2].clone(),
-                kdf: ids[3].clone(),
-                marker: ids[4].clone(),
+                marker: ids[3].clone(),
             };
             state.record.pending_layout = Some(pending.clone());
             state.save()?;
@@ -435,8 +406,7 @@ fn init_layout(
         }
     };
     remote.note("initializing the remote layout");
-    let none = BTreeMap::new();
-    let (packs_folder, roots_folder, leases_folder, kdf_file) = std::thread::scope(|scope| {
+    let (packs_folder, roots_folder, leases_folder) = std::thread::scope(|scope| {
         let packs_handle = scope.spawn(|| {
             remote
                 .provider
@@ -452,28 +422,16 @@ fn init_layout(
                 .provider
                 .create_folder(remote.folder_id, LEASES_DIR, &pending.leases)
         });
-        let kdf_handle = scope.spawn(|| {
-            remote
-                .provider
-                .upload_small(remote.folder_id, KDF_NAME, &pending.kdf, kdf_bytes, &none)
-        });
-        (
-            join(packs_handle),
-            join(roots_handle),
-            join(leases_handle),
-            join(kdf_handle),
-        )
+        (join(packs_handle), join(roots_handle), join(leases_handle))
     });
     let packs_folder = packs_folder?;
     let roots_folder = roots_folder?;
     let leases_folder = leases_folder?;
-    let kdf_file = kdf_file?;
     let marker = Marker::new(
         &packs_folder.id,
         &roots_folder.id,
         &leases_folder.id,
-        &kdf_file.id,
-        &md5_bytes(kdf_bytes),
+        store_id,
     )
     .encode();
     let marker_file = remote.provider.upload_small(
@@ -481,15 +439,14 @@ fn init_layout(
         MARKER_NAME,
         &pending.marker,
         &marker,
-        &none,
+        &BTreeMap::new(),
     )?;
     state.record.pending_layout = None;
     state.save()?;
     let ours = Layout {
         marker: marker_file.id,
         marker_md5: md5_bytes(&marker),
-        kdf_file: kdf_file.id,
-        kdf_md5: md5_bytes(kdf_bytes),
+        store_id: *store_id,
         packs: packs_folder.id,
         roots: roots_folder.id,
         leases: leases_folder.id,
@@ -501,11 +458,11 @@ fn init_layout(
         Some(chosen) if chosen.id < ours.marker => read_layout(remote, &listing)?.unwrap_or(ours),
         // Where a file id is its path, that initializer wrote the same files.
         _ if ours.overwritten_in(&listing) => match read_layout(remote, &listing) {
-            Ok(Some(layout)) if layout.kdf_md5 == ours.kdf_md5 => layout,
-            Ok(_) | Err(RemoteError::Integrity(_)) => {
+            Ok(Some(layout)) if layout.store_id == ours.store_id => layout,
+            Ok(_) => {
                 return Err(RemoteError::Diverged(
                     "another computer created a store in this remote folder at the same time; \
-                     nothing was uploaded into it. Use another folder for this store, or join \
+                     no files were uploaded into it. Use another folder for this store, or join \
                      the other one by pulling it into an empty directory with its passphrase"
                         .to_string(),
                 ));
@@ -1046,6 +1003,7 @@ fn clone_error(error: &RemoteError) -> RemoteError {
         RemoteError::Network(message) => RemoteError::Network(message.clone()),
         RemoteError::Protocol(message) => RemoteError::Protocol(message.clone()),
         RemoteError::Denied(message) => RemoteError::Denied(message.clone()),
+        RemoteError::Format(message) => RemoteError::Format(message.clone()),
         RemoteError::Local(message) => RemoteError::Local(message.clone()),
     }
 }
@@ -1126,6 +1084,7 @@ pub(crate) struct PushReport {
     pub(crate) packs: usize,
     pub(crate) bytes: u64,
     pub(crate) up_to_date: bool,
+    pub(crate) key: KeyStatus,
 }
 
 /// A sealed pack on its way to the remote.
@@ -1229,6 +1188,7 @@ fn error_kind(error: &RemoteError) -> &'static str {
         RemoteError::Network(_) => "network",
         RemoteError::Protocol(_) => "protocol",
         RemoteError::Denied(_) => "denied",
+        RemoteError::Format(_) => "format",
         RemoteError::Local(_) => "local",
     }
 }
@@ -1315,14 +1275,7 @@ fn list_roots_and_epochs(
     let epochs = if all_folders.is_empty() {
         RemoteEpochs::default()
     } else {
-        gc::parse_remote_epochs(
-            remote,
-            all_folders,
-            all_listings,
-            &layout.kdf_md5,
-            store_key,
-            epoch_cache,
-        )?
+        gc::parse_remote_epochs(remote, all_folders, all_listings, store_key, epoch_cache)?
     };
     Ok((roots, epochs))
 }
@@ -1343,20 +1296,17 @@ fn push_unrecorded(
     state: &mut RemoteState,
 ) -> Result<PushReport, RemoteError> {
     let head = local.head()?;
-    let Snapshot {
-        layout,
-        folder_listing,
-        roots,
-        packs,
-    } = push_snapshot(remote, state, local.kdf_bytes)?;
+    let (
+        Snapshot {
+            layout,
+            folder_listing,
+            roots,
+            packs,
+        },
+        key,
+    ) = push_snapshot(remote, local, state)?;
     let mut epoch_cache = EpochSessionCache::new();
-    let epochs = gc::read_remote_epochs(
-        remote,
-        &folder_listing,
-        &layout.kdf_md5,
-        local.key,
-        &mut epoch_cache,
-    )?;
+    let epochs = gc::read_remote_epochs(remote, &folder_listing, local.key, &mut epoch_cache)?;
     require_intact_epochs(&epochs)?;
     let planned_epoch = epochs.current;
 
@@ -1416,6 +1366,7 @@ fn push_unrecorded(
                         number: found.number,
                         previous: Some(found.number),
                         up_to_date: true,
+                        key,
                         ..PushReport::default()
                     });
                 }
@@ -1746,6 +1697,7 @@ fn push_unrecorded(
         packs,
         bytes,
         up_to_date: false,
+        key,
     })
 }
 
@@ -2381,6 +2333,7 @@ pub(crate) struct PullReport {
     pub(crate) objects: usize,
     pub(crate) packs: usize,
     pub(crate) bytes: u64,
+    pub(crate) key: KeyStatus,
 }
 
 /// Fast-forwards the local store to the remote head.
@@ -2408,15 +2361,12 @@ fn pull_unrecorded(
         roots,
         ..
     } = snapshot(remote, state, false)?.ok_or_else(no_remote_store)?;
-    if !layout.holds_kdf(local.kdf_bytes) {
-        return Err(RemoteError::Diverged(
-            "the remote folder holds a store with different key material".to_string(),
-        ));
-    }
+    layout.ensure_store(local.key, "the remote folder holds another store")?;
     let head = local.head()?.state;
     let mut report = PullReport {
         number: head.number(),
         previous: Some(head.number()),
+        key: keys::sync_key(remote, local, state, &folder_listing, false)?,
         ..PullReport::default()
     };
     let Some(found) = remote_head(
@@ -2496,13 +2446,9 @@ fn pull_unrecorded(
             let remote_err = RemoteError::from(error);
             if matches!(remote_err, RemoteError::NotFound(_)) {
                 let mut cache = EpochSessionCache::new();
-                if let Ok(epochs) = gc::read_remote_epochs(
-                    remote,
-                    &folder_listing,
-                    &layout.kdf_md5,
-                    local.key,
-                    &mut cache,
-                ) && let Some((floor, _)) = epochs.max_retained_floor
+                if let Ok(epochs) =
+                    gc::read_remote_epochs(remote, &folder_listing, local.key, &mut cache)
+                    && let Some((floor, _)) = epochs.max_retained_floor
                     && head.number() < floor
                 {
                     return Err(RemoteError::NotFound(format!(
@@ -3329,28 +3275,23 @@ fn entry_exists(path: &Path) -> std::io::Result<bool> {
     }
 }
 
-/// The remote store's `_kdf.json`, which gives a new replica its key, with the
-/// layout that vouches for it.
-pub(crate) struct RemoteKdf {
+/// The newest key record of the remote store, which gives a new replica its
+/// `_kdf.json`, with the layout that names the store.
+pub(crate) struct RemoteKey {
     layout: Layout,
+    record: keys::KeyRecord,
     pub(crate) bytes: Vec<u8>,
 }
 
-/// Reads the exact `_kdf.json` the remote marker commits to.
-pub(crate) fn remote_kdf(remote: &Remote<'_>) -> Result<RemoteKdf, RemoteError> {
+pub(crate) fn remote_key(remote: &Remote<'_>) -> Result<RemoteKey, RemoteError> {
     let listing = remote.provider.list(remote.folder_id)?;
     let layout = read_layout(remote, &listing)?.ok_or_else(no_remote_store)?;
-    let file = match listing.iter().find(|file| file.id == layout.kdf_file) {
-        Some(file) => file.clone(),
-        None => remote.provider.get(&layout.kdf_file)?,
-    };
-    let bytes = remote.provider.download_bytes(&file, MAX_SMALL_FILE)?;
-    if !layout.holds_kdf(&bytes) {
-        return Err(RemoteError::Integrity(format!(
-            "the remote {KDF_NAME} does not match its marker"
-        )));
-    }
-    Ok(RemoteKdf { layout, bytes })
+    let (record, bytes) = keys::newest(remote, &listing, &layout.store_id)?;
+    Ok(RemoteKey {
+        layout,
+        record,
+        bytes,
+    })
 }
 
 /// The exact bytes of the head's root record.
@@ -3371,11 +3312,11 @@ pub(crate) fn bootstrap(
     base: &Path,
     display: &str,
     key: &StoreKey,
-    kdf: &RemoteKdf,
+    remote_key: &RemoteKey,
     state: &mut RemoteState,
 ) -> Result<PullReport, RemoteError> {
     let started = Instant::now();
-    let result = bootstrap_unrecorded(remote, base, display, key, kdf, state);
+    let result = bootstrap_unrecorded(remote, base, display, key, remote_key, state);
     record_transfer(&BOOTSTRAP, started, pulled(&result));
     result
 }
@@ -3385,12 +3326,15 @@ fn bootstrap_unrecorded(
     base: &Path,
     display: &str,
     key: &StoreKey,
-    kdf: &RemoteKdf,
+    remote_key: &RemoteKey,
     state: &mut RemoteState,
 ) -> Result<PullReport, RemoteError> {
-    let layout = &kdf.layout;
-    let kdf_bytes = kdf.bytes.as_slice();
+    let layout = &remote_key.layout;
+    let kdf_bytes = remote_key.bytes.as_slice();
     remember_layout(state, Some(layout))?;
+    state.record.key = Some(remote_key.record.reference());
+    state.record.pending_key = None;
+    state.save()?;
     let pending = base.join(PULL_PENDING_FILE);
     let resuming = entry_exists(&pending)?;
     if resuming && let Some(root) = replica::read_root_bytes(base)? {
@@ -3494,6 +3438,7 @@ fn bootstrap_unrecorded(
         objects: fetcher.installed,
         packs: fetcher.downloaded,
         bytes: fetcher.downloaded_bytes,
+        key: KeyStatus::Agreed,
     };
     finish_pending(base, &pending)?;
     #[cfg(test)]
@@ -3545,6 +3490,7 @@ pub(crate) struct StatusReport {
     pub(crate) damaged_roots: usize,
     pub(crate) queued: usize,
     pub(crate) synced: Option<SyncedHead>,
+    pub(crate) key: KeyStatus,
 }
 
 pub(crate) fn status(
@@ -3563,20 +3509,22 @@ pub(crate) fn status(
         damaged_roots: 0,
         queued: state.outgoing_packs()?.len(),
         synced: state.record.synced.clone(),
+        key: KeyStatus::Agreed,
     };
     let Some(Snapshot {
         layout,
+        folder_listing,
         roots,
         packs,
-        ..
     }) = snapshot(remote, state, true)?
     else {
         return Ok(report);
     };
-    if !layout.holds_kdf(local.kdf_bytes) {
+    if layout.store_id != local.key.store_id {
         report.relation = Relation::DifferentStore;
         return Ok(report);
     }
+    report.key = keys::sync_key(remote, local, state, &folder_listing, false)?;
     let index = remote_index(remote, packs_listing(remote, &layout, packs)?, state, false)?;
     report.packs = index.packs.len();
     report.pack_bytes = index.bytes;
@@ -3638,6 +3586,7 @@ pub(crate) struct Watch {
     pub(crate) relation: Relation,
     pub(crate) remote: Option<u64>,
     pub(crate) local: u64,
+    pub(crate) key: KeyStatus,
 }
 
 /// A cheap check for another writer: it lists the folder and `roots/`,
@@ -3652,14 +3601,22 @@ pub(crate) fn watch(
         relation: Relation::NoRemoteStore,
         remote: None,
         local: head.number(),
+        key: KeyStatus::Agreed,
     };
-    let Some(Snapshot { layout, roots, .. }) = snapshot(remote, state, false)? else {
+    let Some(Snapshot {
+        layout,
+        folder_listing,
+        roots,
+        ..
+    }) = snapshot(remote, state, false)?
+    else {
         return Ok(watch);
     };
-    if !layout.holds_kdf(local.kdf_bytes) {
+    if layout.store_id != local.key.store_id {
         watch.relation = Relation::DifferentStore;
         return Ok(watch);
     }
+    watch.key = keys::sync_key(remote, local, state, &folder_listing, false)?;
     let Some(found) = remote_head(
         remote,
         &layout,
@@ -3701,12 +3658,11 @@ pub(crate) fn verify(
 ) -> Result<VerifyReport, RemoteError> {
     let listing = remote.provider.list(remote.folder_id)?;
     let layout = read_layout(remote, &listing)?.ok_or_else(no_remote_store)?;
-    if !layout.holds_kdf(local.kdf_bytes) {
-        return Err(RemoteError::Diverged(
-            "the remote folder holds a store with different key material".to_string(),
-        ));
-    }
-    let mut report = VerifyReport::default();
+    layout.ensure_store(local.key, "the remote folder holds another store")?;
+    let mut report = VerifyReport {
+        problems: keys::audit(remote, &listing, &layout.store_id, state)?,
+        ..VerifyReport::default()
+    };
     for (id, name) in [
         (&layout.packs, PACKS_DIR),
         (&layout.roots, ROOTS_DIR),
@@ -3734,13 +3690,7 @@ pub(crate) fn verify(
         }
     }
     let mut epoch_cache = EpochSessionCache::new();
-    let epochs = gc::read_remote_epochs(
-        remote,
-        &listing,
-        &layout.kdf_md5,
-        local.key,
-        &mut epoch_cache,
-    )?;
+    let epochs = gc::read_remote_epochs(remote, &listing, local.key, &mut epoch_cache)?;
     if epochs.folders.len() > 1 {
         report.problems.push(format!(
             "{} duplicate remote {EPOCHS_DIR} folders exist",

@@ -4,6 +4,7 @@ use clap::Parser;
 
 use super::*;
 use crate::remote::TestDir;
+use crate::remote::keys::KeyStatus;
 use crate::remote::sync::tests::{Env, PASSPHRASE, Store, content, only_pack};
 
 fn parse(arguments: &[&str]) -> Result<crate::Cli, clap::Error> {
@@ -209,10 +210,10 @@ fn only_pull_may_enter_an_unfinished_or_missing_store() {
     std::fs::remove_file(base.join(sync::PULL_PENDING_FILE)).unwrap();
     std::fs::write(base.join("_index.age"), b"v1").unwrap();
     let error = inspect_store(base, "d").unwrap_err();
-    assert!(error.contains("store format v0"), "{error}");
-    std::fs::write(base.join("_kdf.json"), b"{}").unwrap();
+    assert!(error.contains("old store format 0"), "{error}");
+    std::fs::write(base.join("_kdf.json"), br#"{"format_version":1}"#).unwrap();
     let error = inspect_store(base, "d").unwrap_err();
-    assert!(error.contains("store format v1"), "{error}");
+    assert!(error.contains("old store format 1"), "{error}");
 }
 
 #[test]
@@ -256,15 +257,16 @@ fn summaries_flag_states_that_need_the_operator() {
         damaged_roots: 1,
         queued: 0,
         synced: None,
+        key: KeyStatus::Agreed,
     };
     for relation in [
         Relation::Diverged,
         Relation::Forked,
         Relation::DifferentStore,
     ] {
-        assert!(!status_summary(&status(relation)).healthy);
+        assert!(!status_summary(&status(relation), "/store").healthy);
     }
-    let ahead = status_summary(&status(Relation::RemoteAhead));
+    let ahead = status_summary(&status(Relation::RemoteAhead), "/store");
     assert!(ahead.healthy);
     assert!(
         ahead
@@ -557,7 +559,7 @@ fn plain_remotes_always_end_in_a_marked_folder() {
             .cloned()
     };
     let default = || FolderChoice::Marked {
-        marker: PLAIN_MARKER,
+        chosen: false,
         name: "ZeroTrust Drive (plain)".to_string(),
     };
     let path = |parent: &str, path: &str| FolderChoice::Path {
@@ -660,12 +662,11 @@ fn plain_remotes_always_end_in_a_marked_folder() {
 #[test]
 fn a_found_plain_folder_is_joined_only_after_confirmation() {
     use crate::remote::fake::FakeDrive;
-    use crate::remote::gdrive::{PLAIN_MARKER, STORE_MARKER};
 
     let fake = FakeDrive::start();
     let drive = fake.client();
-    let marked = |marker| FolderChoice::Marked {
-        marker,
+    let marked = || FolderChoice::Marked {
+        chosen: false,
         name: "ZeroTrust Drive".to_string(),
     };
     let mut asked = 0;
@@ -673,50 +674,23 @@ fn a_found_plain_folder_is_joined_only_after_confirmation() {
 
     // Creating a folder, and joining an encrypted one, asks nothing: the
     // passphrase proves an encrypted join.
-    let (plain, _) =
-        choose_folder(&drive, RemoteMode::Plain, marked(PLAIN_MARKER), true, never).unwrap();
-    let (vault, _) = choose_folder(
-        &drive,
-        RemoteMode::Encrypted,
-        marked(STORE_MARKER),
-        true,
-        never,
-    )
-    .unwrap();
-    let (again, _) = choose_folder(
-        &drive,
-        RemoteMode::Encrypted,
-        marked(STORE_MARKER),
-        true,
-        never,
-    )
-    .unwrap();
+    let (plain, _) = choose_folder(&drive, RemoteMode::Plain, marked(), true, never).unwrap();
+    let (vault, _) = choose_folder(&drive, RemoteMode::Encrypted, marked(), true, never).unwrap();
+    let (again, _) = choose_folder(&drive, RemoteMode::Encrypted, marked(), true, never).unwrap();
     assert_eq!(again.id, vault.id);
 
     // Joining the plain folder zdrive found asks once; a refusal wins.
-    let error = choose_folder(
-        &drive,
-        RemoteMode::Plain,
-        marked(PLAIN_MARKER),
-        true,
-        &mut || {
-            asked += 1;
-            Err(DECLINED_JOIN.to_string())
-        },
-    )
+    let error = choose_folder(&drive, RemoteMode::Plain, marked(), true, &mut || {
+        asked += 1;
+        Err(DECLINED_JOIN.to_string())
+    })
     .unwrap_err();
     assert_eq!(error, DECLINED_JOIN);
     assert_eq!(asked, 1);
-    let (joined, _) = choose_folder(
-        &drive,
-        RemoteMode::Plain,
-        marked(PLAIN_MARKER),
-        true,
-        &mut || {
-            asked += 1;
-            Ok(())
-        },
-    )
+    let (joined, _) = choose_folder(&drive, RemoteMode::Plain, marked(), true, &mut || {
+        asked += 1;
+        Ok(())
+    })
     .unwrap();
     assert_eq!((joined.id.as_str(), asked), (plain.id.as_str(), 2));
 

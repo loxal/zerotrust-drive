@@ -814,7 +814,7 @@ pub(crate) mod tests {
         let replica_dir = TestDir::new("provider-mem-replica");
         let replica_base = replica_dir.path().join("store");
         std::fs::create_dir(&replica_base).unwrap();
-        let kdf = sync::remote_kdf(&remote).unwrap();
+        let found = sync::remote_key(&remote).unwrap();
         let mut replica_state =
             crate::remote::state::RemoteState::open(&replica_dir.path().join("state"), &folder)
                 .unwrap();
@@ -823,7 +823,7 @@ pub(crate) mod tests {
             &replica_base,
             "replica",
             &origin.key,
-            &kdf,
+            &found,
             &mut replica_state,
         )
         .unwrap();
@@ -927,7 +927,7 @@ pub(crate) mod tests {
         let replica_dir = TestDir::new("provider-nomd5-replica");
         let replica_base = replica_dir.path().join("store");
         std::fs::create_dir(&replica_base).unwrap();
-        let kdf = sync::remote_kdf(&remote).unwrap();
+        let found = sync::remote_key(&remote).unwrap();
         let mut replica_state =
             crate::remote::state::RemoteState::open(&replica_dir.path().join("state"), &folder)
                 .unwrap();
@@ -936,7 +936,7 @@ pub(crate) mod tests {
             &replica_base,
             "replica",
             &origin.key,
-            &kdf,
+            &found,
             &mut replica_state,
         )
         .unwrap();

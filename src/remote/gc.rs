@@ -103,7 +103,6 @@ pub(crate) fn epochs_folders(folder_listing: &[RemoteFile]) -> Vec<RemoteFile> {
 pub(crate) fn read_remote_epochs(
     remote: &Remote<'_>,
     folder_listing: &[RemoteFile],
-    kdf_md5: &[u8; 16],
     store_key: &StoreKey,
     cache: &mut EpochSessionCache,
 ) -> Result<RemoteEpochs, RemoteError> {
@@ -112,7 +111,7 @@ pub(crate) fn read_remote_epochs(
         return Ok(RemoteEpochs::default());
     }
     let listings = parallel_list_folders(remote.provider, &folders)?;
-    parse_remote_epochs(remote, folders, listings, kdf_md5, store_key, cache)
+    parse_remote_epochs(remote, folders, listings, store_key, cache)
 }
 
 pub(crate) fn parallel_list_folders(
@@ -151,7 +150,6 @@ pub(crate) fn parse_remote_epochs(
     remote: &Remote<'_>,
     folders: Vec<RemoteFile>,
     folder_files: Vec<Vec<RemoteFile>>,
-    kdf_md5: &[u8; 16],
     store_key: &StoreKey,
     cache: &mut EpochSessionCache,
 ) -> Result<RemoteEpochs, RemoteError> {
@@ -194,7 +192,7 @@ pub(crate) fn parse_remote_epochs(
         if let Some(md5) = file.md5()
             && let Some(cached) = cache.get(&(file.id.clone(), md5))
             && cached
-                .validate(filename_epoch, &filename_id, kdf_md5)
+                .validate(filename_epoch, &filename_id, &store_key.store_id)
                 .is_ok()
         {
             authenticated.push((file, cached.clone()));
@@ -211,7 +209,13 @@ pub(crate) fn parse_remote_epochs(
             }
             Err(error) => return Err(error),
         };
-        match decode_epoch_record(&epoch_key, filename_epoch, &filename_id, kdf_md5, &bytes) {
+        match decode_epoch_record(
+            &epoch_key,
+            filename_epoch,
+            &filename_id,
+            &store_key.store_id,
+            &bytes,
+        ) {
             Ok(record) => {
                 if let Some(md5) = file.md5() {
                     cache.insert((file.id.clone(), md5), record.clone());
@@ -868,7 +872,10 @@ impl LocalRoots {
         }
         for entry in std::fs::read_dir(remote_dir)? {
             let entry = entry?;
-            let replica_dir = entry.file_name().to_str().and_then(unhex::<8>).is_some();
+            let replica_dir = entry
+                .file_name()
+                .to_str()
+                .is_some_and(super::config::is_replica_dir_name);
             if !replica_dir || !entry.file_type()?.is_dir() {
                 continue;
             }
@@ -895,7 +902,7 @@ impl LocalRoots {
         let other_store = record
             .layout
             .as_ref()
-            .is_some_and(|known| known.kdf_md5 != hex(&layout.kdf_md5));
+            .is_some_and(|known| known.store_id != hex(&layout.store_id));
         if other_store {
             return Ok(());
         }
@@ -1030,7 +1037,6 @@ fn fire_after_epoch_upload_hook() {
 pub(crate) fn run(
     remote: &Remote<'_>,
     store_key: &StoreKey,
-    expected_kdf_md5: &[u8; 16],
     remote_dir: &Path,
     local: Option<LocalHint<'_>>,
     replica_state: Option<&mut RemoteState>,
@@ -1044,11 +1050,7 @@ pub(crate) fn run(
     let layout = read_layout(remote, &folder_listing)?.ok_or_else(|| {
         RemoteError::NotFound("the remote folder holds no zdrive store; push one first".to_string())
     })?;
-    if layout.kdf_md5 != *expected_kdf_md5 {
-        return Err(RemoteError::Diverged(
-            "the remote folder holds a store with different key material".to_string(),
-        ));
-    }
+    layout.ensure_store(store_key, "the remote folder holds another store")?;
     let epoch_folders = epochs_folders(&folder_listing);
     let (roots_listing, packs_listing, leases_listing, epoch_listings) =
         std::thread::scope(|scope| {
@@ -1080,7 +1082,6 @@ pub(crate) fn run(
         remote,
         epoch_folders,
         epoch_listings,
-        &layout.kdf_md5,
         store_key,
         &mut epoch_cache,
     )?;
@@ -1618,7 +1619,7 @@ pub(crate) fn run(
         epoch: next_epoch,
         record_id,
         previous_epoch: epochs.current,
-        kdf_md5: layout.kdf_md5,
+        store_id: layout.store_id,
         actor_id,
         created_unix_seconds: lease::unix_now(),
         head_number: head_meta.map(|(n, _)| n),
@@ -1707,7 +1708,6 @@ pub(crate) fn run(
         remote,
         post_epoch_folders,
         all_epoch_listings,
-        &layout.kdf_md5,
         store_key,
         &mut epoch_cache,
     )?;
