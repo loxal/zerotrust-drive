@@ -292,7 +292,6 @@ pub(crate) fn resolve_current(
 
 /// Resolve the passphrase a store is changed to. It is always confirmed when
 /// prompted, and there is no fallback: a change needs an explicit secret.
-#[cfg(test)]
 pub(crate) fn resolve_new(
     from_env: Option<String>,
     reader: Option<&mut dyn SecretReader>,

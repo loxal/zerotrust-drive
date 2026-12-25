@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
 
+mod change_passphrase;
 mod crypto;
 mod doctor;
 mod fault;
@@ -263,6 +264,9 @@ enum Command {
     /// the Drive folder, sync, and start it automatically. Encrypted unless
     /// --plain
     Setup(setup::SetupArgs),
+    /// Change the passphrase of an encrypted store that is not mounted. It
+    /// asks for both passphrases; ZEROTRUST_NEW_PASSPHRASE can hold the new one
+    ChangePassphrase(change_passphrase::ChangePassphraseArgs),
     /// Sync a local folder with a plain remote's Drive folder: once, or
     /// continuously with --watch. Plain remotes are readable by Google; no
     /// FUSE needed
@@ -282,6 +286,16 @@ fn expand_home_path(path: &Path, home: Option<&Path>) -> Result<PathBuf, String>
 fn expand_home_from_env(path: &Path) -> Result<PathBuf, String> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     expand_home_path(path, home.as_deref())
+}
+
+/// The passphrase file as an absolute path. A command resolves it before it
+/// makes the encrypted store its working directory.
+pub(crate) fn passphrase_path(path: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    path.map(|path| {
+        std::path::absolute(expand_home_from_env(path)?)
+            .map_err(|error| format!("cannot resolve {}: {error}", path.display()))
+    })
+    .transpose()
 }
 
 fn create_and_canonicalize(path: &Path, label: &str) -> Result<PathBuf, String> {
@@ -725,6 +739,10 @@ fn main() {
             start_telemetry(&RunOptions::default(), "setup", "google-drive");
             exit_process(setup::run(args))
         }
+        Some(Command::ChangePassphrase(args)) => {
+            start_telemetry(&RunOptions::default(), "maintenance", "none");
+            exit_process(change_passphrase::run(args))
+        }
         Some(Command::Sync(args)) => {
             arm_refusals(&args.run);
             start_telemetry(&args.run, "plain", "google-drive");
@@ -771,12 +789,8 @@ fn main() {
             .unwrap_or_else(|e| exit_with_error(e.to_string()))
             .default_store(),
     };
-    cli.passphrase_file = cli
-        .passphrase_file
-        .as_deref()
-        .map(expand_home_from_env)
-        .transpose()
-        .unwrap_or_else(|e| exit_with_error(e));
+    cli.passphrase_file =
+        passphrase_path(cli.passphrase_file.as_deref()).unwrap_or_else(|e| exit_with_error(e));
     let expanded_mountpoint =
         expand_home_from_env(&cli.decrypted_dir).unwrap_or_else(|e| exit_with_error(e));
     if !maintenance {

@@ -124,6 +124,30 @@ pub(crate) fn is_replica_dir_name(name: &str) -> bool {
         .is_some()
 }
 
+/// Names of all configured remotes, sorted.
+pub(crate) fn remote_names(paths: &Paths) -> Vec<RemoteName> {
+    let Ok(entries) = std::fs::read_dir(paths.config.join("remotes")) else {
+        return Vec::new();
+    };
+    let mut names: Vec<RemoteName> = entries
+        .flatten()
+        .filter_map(|entry| {
+            RemoteName::parse(entry.file_name().to_str()?.strip_suffix(".json")?).ok()
+        })
+        .collect();
+    names.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+    names
+}
+
+/// Whether any local store has synced with the remote.
+pub(crate) fn has_replica_state(paths: &Paths, name: &RemoteName) -> bool {
+    std::fs::read_dir(paths.remote_state(name)).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| entry.file_name().to_str().is_some_and(is_replica_dir_name))
+    })
+}
+
 /// Where configuration, per-remote sync state and local data live.
 #[derive(Clone, Debug)]
 pub(crate) struct Paths {
@@ -297,7 +321,7 @@ impl SealedToken {
         })?;
         let plaintext = decrypt_bytes_owned(&key, ciphertext, &token_aad(name)).map_err(|_| {
             RemoteError::Auth(format!(
-                "cannot open the credential of remote {name} with this passphrase (it was sealed under the passphrase used at authorization, which may since have been rotated); run `zdrive remote auth --remote {name}` again"
+                "cannot open the credential of remote {name} with this passphrase. If you just changed it, run `zdrive change-passphrase` again with the same two passphrases; otherwise sign in again with `zdrive remote auth --remote {name}`"
             ))
         })?;
         let token = String::from_utf8(plaintext)

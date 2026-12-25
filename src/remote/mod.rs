@@ -17,6 +17,8 @@ pub(crate) mod fake;
 pub(crate) mod format;
 pub(crate) mod gc;
 pub(crate) mod gdrive;
+#[cfg(test)]
+mod key_tests;
 pub(crate) mod keys;
 pub(crate) mod lease;
 pub(crate) mod mount;

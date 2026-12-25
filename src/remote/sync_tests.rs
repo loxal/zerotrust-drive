@@ -267,7 +267,13 @@ impl Store {
 }
 
 /// Stores `plaintext` as the whole content of `name`.
-fn put_file(base: &Path, key: &StoreKey, index: &mut FileIndex, name: &str, plaintext: &[u8]) {
+pub(crate) fn put_file(
+    base: &Path,
+    key: &StoreKey,
+    index: &mut FileIndex,
+    name: &str,
+    plaintext: &[u8],
+) {
     let (content, size) =
         write_file_range(base, key, &FileContent::Zeros, 0, 0, plaintext).unwrap();
     match index.child(1, name) {

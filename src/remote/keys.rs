@@ -295,6 +295,11 @@ pub(crate) fn sync_key(
             return Ok(KeyStatus::ChangedElsewhere);
         }
     }
+    // A changed passphrase seen earlier stays the newer one while its record is
+    // missing from a lagging listing or damaged.
+    if foreign_key(state.dir())?.is_some_and(|bytes| md5_bytes(&bytes) != own) {
+        return Ok(KeyStatus::ChangedElsewhere);
+    }
     if !publish {
         return Ok(KeyStatus::Unpublished);
     }

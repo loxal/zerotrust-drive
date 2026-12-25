@@ -545,6 +545,53 @@ fn a_mirror_binds_my_drive_by_its_real_id() {
 }
 
 #[test]
+fn a_folder_of_an_older_version_is_never_ignored_silently() {
+    use crate::remote::fake::{FakeDrive, ROOT_ID};
+    use crate::remote::gdrive::{MARKER_KEY, OLD_STORE_MARKER, STORE_MARKER};
+
+    let fake = FakeDrive::start();
+    let drive = fake.client();
+    let choose = |name: &str, chosen| {
+        let choice = FolderChoice::Marked {
+            name: name.to_string(),
+            chosen,
+        };
+        choose_folder(&drive, RemoteMode::Encrypted, choice, true, &mut || Ok(()))
+    };
+    let marker = |value: &str| {
+        std::collections::BTreeMap::from([(MARKER_KEY.to_string(), value.to_string())])
+    };
+    let old = drive
+        .create_folder_with(
+            ROOT_ID,
+            "ZeroTrust Drive",
+            &drive.generate_ids(1).unwrap().remove(0),
+            &marker(OLD_STORE_MARKER),
+        )
+        .unwrap()
+        .id;
+
+    let before = fake.files().len();
+    let error = choose("ZeroTrust Drive", false).unwrap_err();
+    assert!(
+        error.contains(&old) && error.contains("--folder-name"),
+        "{error}"
+    );
+    assert_eq!(fake.files().len(), before);
+
+    // A chosen name starts a new drive, and is found again without asking.
+    let (new, _) = choose("Second drive", true).unwrap();
+    assert_ne!(new.id, old);
+    assert_eq!(new.app_properties, marker(STORE_MARKER));
+    let (again, _) = choose("ZeroTrust Drive", false).unwrap();
+    assert_eq!(again.id, new.id);
+    assert_eq!(
+        fake.file(&old).unwrap().app_properties,
+        marker(OLD_STORE_MARKER)
+    );
+}
+
+#[test]
 fn plain_remotes_always_end_in_a_marked_folder() {
     use crate::remote::fake::{FakeDrive, ROOT_ID};
     use crate::remote::gdrive::{FOLDER_MIME, MARKER_KEY, PLAIN_MARKER};

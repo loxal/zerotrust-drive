@@ -44,6 +44,7 @@ fn a_passphrase_argument_is_rejected_without_repeating_it_or_touching_state() {
         vec!["remote", "auth", "--remote", "gd"],
         vec!["remote", "gc", "--remote", "gd"],
         vec!["setup"],
+        vec!["change-passphrase"],
     ];
     for action in ["push", "pull", "status", "verify"] {
         let mut command = vec!["remote", action, "--remote", "gd"];

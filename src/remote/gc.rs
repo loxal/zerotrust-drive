@@ -2298,4 +2298,4 @@ fn execute_repack(
 
 #[cfg(test)]
 #[path = "gc_tests.rs"]
-mod tests;
+pub(crate) mod tests;

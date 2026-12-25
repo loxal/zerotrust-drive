@@ -1065,6 +1065,8 @@ fn a_failed_state_write_at_any_point_loses_nothing() {
 
 #[test]
 fn refuses_unmarked_store_and_binned_folders() {
+    use crate::remote::gdrive::{OLD_STORE_MARKER, STORE_MARKER};
+
     let env = Env::new();
     let unmarked = env.fake.insert(ROOT_ID, "Plain", Some(FOLDER_MIME), b"");
     let error = Replica::new(&unmarked, "unmarked")
@@ -1072,19 +1074,19 @@ fn refuses_unmarked_store_and_binned_folders() {
         .unwrap_err();
     assert!(error.contains("not marked for plain sync"), "{error}");
 
-    let id = env.drive.generate_ids(1).unwrap().remove(0);
-    let props = BTreeMap::from([(
-        MARKER_KEY.to_string(),
-        crate::remote::gdrive::STORE_MARKER.to_string(),
-    )]);
-    let store = env
-        .drive
-        .create_folder_with(ROOT_ID, "Store", &id, &props)
-        .unwrap();
-    let error = Replica::new(&store.id, "store")
-        .try_sync(&env.drive)
-        .unwrap_err();
-    assert!(error.contains("encrypted zerotrust-drive store"), "{error}");
+    // Stores of older versions stay protected as well.
+    for marker in [STORE_MARKER, OLD_STORE_MARKER] {
+        let id = env.drive.generate_ids(1).unwrap().remove(0);
+        let props = BTreeMap::from([(MARKER_KEY.to_string(), marker.to_string())]);
+        let store = env
+            .drive
+            .create_folder_with(ROOT_ID, marker, &id, &props)
+            .unwrap();
+        let error = Replica::new(&store.id, marker)
+            .try_sync(&env.drive)
+            .unwrap_err();
+        assert!(error.contains("encrypted zerotrust-drive store"), "{error}");
+    }
 
     let replica = env.replica("binned");
     replica.write("a.txt", b"a");

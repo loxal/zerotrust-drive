@@ -36,19 +36,27 @@ enum Backend {
 /// Ids that listings omit until they are cleared, while reads by id still
 /// find them: a listing that has not caught up.
 #[derive(Clone, Default)]
-struct Unlisted(Arc<Mutex<HashSet<String>>>);
+pub(crate) struct Unlisted(Arc<Mutex<HashSet<String>>>);
 
 impl Unlisted {
-    fn hide(&self, files: &[RemoteFile]) {
+    pub(crate) fn hide(&self, files: &[RemoteFile]) {
         self.0
             .lock()
             .unwrap()
             .extend(files.iter().map(|file| file.id.clone()));
     }
 
-    fn clear(&self) {
+    pub(crate) fn clear(&self) {
         self.0.lock().unwrap().clear();
     }
+}
+
+/// What goes wrong with key records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyFault {
+    RefuseUpload,
+    LoseUploadReply,
+    RefuseDelete,
 }
 
 struct LaggingProvider {
@@ -56,6 +64,7 @@ struct LaggingProvider {
     unlisted: Unlisted,
     refuse_roots: Arc<AtomicBool>,
     lose_root_replies: Arc<AtomicBool>,
+    key_fault: Arc<Mutex<Option<KeyFault>>>,
 }
 
 impl RemoteProvider for LaggingProvider {
@@ -101,7 +110,18 @@ impl RemoteProvider for LaggingProvider {
         if self.refuse_roots.load(Ordering::SeqCst) && parse_root_record_name(name).is_some() {
             return Err(RemoteError::Network("connection lost".to_string()));
         }
+        let fault = self
+            .key_fault
+            .lock()
+            .unwrap()
+            .filter(|_| name.starts_with("key-"));
+        if fault == Some(KeyFault::RefuseUpload) {
+            return Err(RemoteError::Network("connection lost".to_string()));
+        }
         let created = self.inner.upload_small(parent, name, id, bytes, props)?;
+        if fault == Some(KeyFault::LoseUploadReply) {
+            return Err(RemoteError::Network("connection lost".to_string()));
+        }
         if self.lose_root_replies.load(Ordering::SeqCst) && parse_root_record_name(name).is_some() {
             return Err(RemoteError::Network("connection lost".to_string()));
         }
@@ -145,6 +165,9 @@ impl RemoteProvider for LaggingProvider {
     }
 
     fn delete_permanent(&self, id: &str) -> Result<(), RemoteError> {
+        if *self.key_fault.lock().unwrap() == Some(KeyFault::RefuseDelete) {
+            return Err(RemoteError::Network("connection lost".to_string()));
+        }
         self.inner.delete_permanent(id)
     }
 
@@ -153,16 +176,17 @@ impl RemoteProvider for LaggingProvider {
     }
 }
 
-struct GcEnv {
+pub(crate) struct GcEnv {
     backend: Backend,
-    provider: Arc<dyn RemoteProvider>,
-    unlisted: Unlisted,
+    pub(crate) provider: Arc<dyn RemoteProvider>,
+    pub(crate) unlisted: Unlisted,
     /// Fails root uploads while set, like a push that loses its connection
     /// after its packs.
     refuse_roots: Arc<AtomicBool>,
     /// Stores uploaded roots while set but loses the provider's reply.
     lose_root_replies: Arc<AtomicBool>,
-    folder: String,
+    pub(crate) key_fault: Arc<Mutex<Option<KeyFault>>>,
+    pub(crate) folder: String,
     remote_dir_root: TestDir,
 }
 
@@ -176,6 +200,7 @@ impl GcEnv {
         let unlisted = Unlisted::default();
         let refuse_roots = Arc::new(AtomicBool::new(false));
         let lose_root_replies = Arc::new(AtomicBool::new(false));
+        let key_fault = Arc::default();
         Self {
             backend,
             provider: Arc::new(LaggingProvider {
@@ -183,10 +208,12 @@ impl GcEnv {
                 unlisted: unlisted.clone(),
                 refuse_roots: Arc::clone(&refuse_roots),
                 lose_root_replies: Arc::clone(&lose_root_replies),
+                key_fault: Arc::clone(&key_fault),
             }),
             unlisted,
             refuse_roots,
             lose_root_replies,
+            key_fault,
             folder,
             remote_dir_root: TestDir::new(label),
         }
@@ -210,7 +237,7 @@ impl GcEnv {
         Self::new(Backend::YandexDisk(fake), client, folder, "gc-env-yd")
     }
 
-    fn remote(&self) -> Remote<'_> {
+    pub(crate) fn remote(&self) -> Remote<'_> {
         Remote {
             provider: self.provider.as_ref(),
             folder_id: &self.folder,
@@ -252,12 +279,20 @@ impl GcEnv {
         sync::verify(&self.remote(), &store.local(), &state, full).unwrap()
     }
 
+    /// Replaces what the provider stores for `file`.
+    pub(crate) fn overwrite(&self, file: &RemoteFile, bytes: &[u8]) {
+        match &self.backend {
+            Backend::GoogleDrive(fake) => fake.overwrite(&file.id, bytes),
+            Backend::YandexDisk(fake) => fake.put_raw(&file.id, bytes),
+        }
+    }
+
     fn layout(&self) -> Layout {
         let listing = self.provider.list(&self.folder).unwrap();
         read_layout(&self.remote(), &listing).unwrap().unwrap()
     }
 
-    fn list_packs(&self) -> Vec<RemoteFile> {
+    pub(crate) fn list_packs(&self) -> Vec<RemoteFile> {
         let layout = self.layout();
         self.provider
             .list(&layout.packs)
@@ -412,7 +447,7 @@ impl GcEnv {
     }
 }
 
-fn both_backends(mut test: impl FnMut(GcEnv, &str)) {
+pub(crate) fn both_backends(mut test: impl FnMut(GcEnv, &str)) {
     test(GcEnv::gdrive(), "gdrive");
     test(GcEnv::yandex(), "yandex");
 }

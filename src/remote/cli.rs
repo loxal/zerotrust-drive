@@ -1222,6 +1222,7 @@ pub(crate) fn store_command(
             )
         })?
     };
+    let passphrase_file = crate::passphrase_path(args.passphrase_file.as_deref())?;
     // The same lock a mount holds: a mounted store is never replicated
     // underneath its own process.
     let lock = crate::DriveOperationLock::acquire(&canonical)?;
@@ -1240,7 +1241,7 @@ pub(crate) fn store_command(
     let mut terminal = TerminalReader::open();
     let passphrase = match preset_passphrase {
         Some(passphrase) => passphrase,
-        None => read_passphrase(args.passphrase_file.as_deref(), terminal.as_mut(), false)?,
+        None => read_passphrase(passphrase_file.as_deref(), terminal.as_mut(), false)?,
     };
     let provider = open_provider(&paths, &config, &name, Some(&passphrase))
         .map_err(|error| error.to_string())?;
