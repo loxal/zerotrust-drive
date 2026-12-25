@@ -35,7 +35,7 @@ impl ObjectRef {
 }
 
 fn max_ciphertext(kind: ObjectKind) -> u64 {
-    kind.max_plaintext_len() + V1_CIPHERTEXT_OVERHEAD
+    kind.max_plaintext_len() + CIPHERTEXT_OVERHEAD
 }
 
 /// Blake2s-256 of exact ciphertext, the digest an `ObjectRef` commits to.
@@ -614,7 +614,7 @@ pub(crate) fn finish_bootstrap(
     }
     let (index, state) = load_with_pin(staging, key, pin)?;
     let mut validated_objects = ValidatedObjectCache::new();
-    validate_reachable_v2_files_with_pin(staging, key, &index, pin, &mut validated_objects)
+    validate_reachable_files_with_pin(staging, key, &index, pin, &mut validated_objects)
         .map_err(io_invalid)?;
     Ok(state)
 }

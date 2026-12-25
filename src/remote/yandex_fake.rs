@@ -1575,7 +1575,7 @@ mod tests {
         };
         let pushed = crate::remote::cli::execute(
             Action::Push,
-            StoreKind::V2,
+            StoreKind::Ready,
             &remote,
             &store.base,
             "yandex-store",
@@ -1588,7 +1588,7 @@ mod tests {
 
         let status = crate::remote::cli::execute(
             Action::Status,
-            StoreKind::V2,
+            StoreKind::Ready,
             &remote,
             &store.base,
             "yandex-store",
@@ -1601,7 +1601,7 @@ mod tests {
 
         let verified = crate::remote::cli::execute(
             Action::Verify { full: true },
-            StoreKind::V2,
+            StoreKind::Ready,
             &remote,
             &store.base,
             "yandex-store",

@@ -829,7 +829,9 @@ mod tests {
         assert_eq!(output.status, Some(3));
         assert_eq!(output.stdout, b"piped");
         assert_eq!(output.stderr_text(), "err");
-        let missing = SystemRunner.run("/nonexistent/zdrive-test-binary", &[], None);
+        let dir = TestDir::new("service-missing-program");
+        let program = dir.path().join("zdrive-test-binary");
+        let missing = SystemRunner.run(program.to_str().unwrap(), &[], None);
         assert_eq!(
             missing.unwrap_err().kind(),
             std::io::ErrorKind::NotFound,

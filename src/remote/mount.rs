@@ -21,7 +21,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::crypto::RecoveryFingerprint;
-use crate::fs::{FsInner, StoreFormat};
+use crate::fs::FsInner;
 use crate::prompt::TerminalReader;
 use crate::refusal::{self, Class, Failure};
 use crate::telemetry::{self, Field, Level};
@@ -134,14 +134,6 @@ pub(crate) fn prepare(
     }
     let display = canonical.display().to_string();
     let kind = cli::inspect_store(base, &display)?;
-    if kind == StoreKind::V1 {
-        return Err(Failure::refused(
-            Class::Store,
-            format!(
-                "{display} is a v1 store; automatic remote sync needs v2: run `zdrive --migrate-v2 --encrypted-dir {display}` first"
-            ),
-        ));
-    }
     // A new store may be created below, so its passphrase is confirmed.
     let passphrase = cli::read_passphrase(passphrase_file, terminal, kind == StoreKind::Absent)
         .map_err(|error| Failure::refused(Class::Custody, error))?;
@@ -198,7 +190,7 @@ fn prepare_with<P: RemoteProvider + 'static>(
         startup_deadline,
     } = startup;
     let policy = provider.retry_policy();
-    if kind == StoreKind::V2 {
+    if kind == StoreKind::Ready {
         provider.set_retry_policy(policy.bounded(STARTUP_ATTEMPTS, STARTUP_RETRY_CAP));
         provider.set_deadline(Some(Instant::now() + startup_deadline));
     } else {
@@ -230,7 +222,7 @@ fn prepare_with<P: RemoteProvider + 'static>(
                 note(&name, &line);
             }
         }
-        Err(RemoteError::Network(error)) if kind == StoreKind::V2 => {
+        Err(RemoteError::Network(error)) if kind == StoreKind::Ready => {
             online = false;
             offline(&name, provider.display_name(), &error);
         }
@@ -248,7 +240,7 @@ fn prepare_with<P: RemoteProvider + 'static>(
                         ),
                     ));
                 }
-                Err(RemoteError::Network(error)) if kind == StoreKind::V2 => {
+                Err(RemoteError::Network(error)) if kind == StoreKind::Ready => {
                     online = false;
                     offline(&name, provider.display_name(), &error);
                 }
@@ -645,9 +637,6 @@ impl Worker {
         inner: Arc<FsInner>,
         timing: Timing,
     ) -> Result<Self, String> {
-        if inner.format != StoreFormat::V2 || inner.v2_namespace_pin().is_none() {
-            return Err("automatic remote sync needs a v2 store".to_string());
-        }
         let kdf_bytes = match inner.kdf_fingerprint() {
             RecoveryFingerprint::Exact { bytes } => bytes.clone(),
             RecoveryFingerprint::Ciphertext { .. } => {
@@ -692,9 +681,7 @@ impl Worker {
             kdf_bytes,
             ..
         } = self;
-        let pin = inner
-            .v2_namespace_pin()
-            .ok_or_else(|| RemoteError::Local("the mount lost its v2 namespace".to_string()))?;
+        let pin = inner.v2_namespace_pin();
         let name = &*name;
         let log = |message: &str| note(name, message);
         let remote = Remote {

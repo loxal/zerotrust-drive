@@ -100,7 +100,7 @@ fn a_service_with_a_wrong_passphrase_is_refused_and_recorded() {
     // The drive runs relative to its store; the refusal names the store.
     let store = fs::canonicalize(sandbox.0.join("store")).unwrap();
     let message = format!(
-        "wrong passphrase: it does not open the v2 root of {}",
+        "wrong passphrase: it does not open the root of {}",
         store.display()
     );
     assert!(stderr.contains(&message), "{stderr}");

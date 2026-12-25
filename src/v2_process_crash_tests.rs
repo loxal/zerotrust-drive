@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
 
-//! Opt-in real-process crash tests for the v2 root-last protocol, offline GC,
-//! and explicit v1-to-v2 migration.
+//! Opt-in real-process crash tests for the v2 root-last protocol and offline GC.
 //!
 //! These tests prove behavior across a userspace process SIGKILL. They do not
 //! simulate power loss, torn writes, controller caches, or storage-provider
@@ -15,11 +14,9 @@
 //! # macOS/APFS:
 //! cargo test --locked 'v2::process_crash_tests::subprocess_sigkill_v2_durability_apfs' -- --exact --ignored --nocapture
 //! cargo test --locked 'v2::process_crash_tests::subprocess_sigkill_v2_gc_apfs' -- --exact --ignored --nocapture
-//! cargo test --locked 'v2::process_crash_tests::subprocess_sigkill_v1_to_v2_migration_apfs' -- --exact --ignored --nocapture
 //! # Linux/ext4:
 //! cargo test --locked 'v2::process_crash_tests::subprocess_sigkill_v2_durability_ext4' -- --exact --ignored --nocapture
 //! cargo test --locked 'v2::process_crash_tests::subprocess_sigkill_v2_gc_ext4' -- --exact --ignored --nocapture
-//! cargo test --locked 'v2::process_crash_tests::subprocess_sigkill_v1_to_v2_migration_ext4' -- --exact --ignored --nocapture
 //! ```
 //!
 //! Each case injects one real process death, verifies recognized provider
@@ -27,24 +24,21 @@
 //! Local APFS/ext4 gates remove their synthetic sibling after that proof. The
 //! real File Provider mode instead clones the death state, permanently retains
 //! the conflict-bearing copy, and recovers only the separate clean copy.
-//! The dedicated GC and migration matrices repeat real process deaths from the
-//! canonical post-rename and pending-root recovery states. They do not claim a
+//! The dedicated GC matrices repeat real process deaths from the canonical
+//! post-rename states. They do not claim a
 //! Cartesian matrix of every synthetically malformed recovery artifact;
 //! deterministic returned-error tests cover those validation paths. The GC
 //! matrices additionally prove that an orphan has exactly one byte-identical
-//! live or quarantine name after every injected death. The migration matrix
-//! proves that v1 source bytes remain exact and any visible v2 root
-//! authenticates a complete migrated generation.
+//! live or quarantine name after every injected death.
 
 use super::*;
 use crate::crypto::{
     FORMAT_VERSION as KDF_FORMAT_VERSION, KdfParams, RecoveryFingerprint, SALT_LEN, derive_key,
-    encrypt_blob, encrypt_index, load_kdf_with_fingerprint,
 };
 use crate::fault::{DurabilityCheckpoint, DurabilityEvent, FaultInjectionGuard};
 use crate::fs::{
-    DirChild, DiskIndex, InodeEntry, InodeKind, ZeroTrustFs, ensure_no_index_siblings,
-    validate_disk_index_v2, validate_reachable_v2_files,
+    DirChild, DiskIndex, InodeEntry, InodeKind, ZeroTrustFs, ensure_no_head_siblings,
+    validate_disk_index, validate_reachable_files,
 };
 use std::collections::{BTreeMap, HashMap};
 #[cfg(target_os = "macos")]
@@ -73,16 +67,12 @@ const CHILD_PLAN_ID_ENV: &str = "ZDRIVE_PROCESS_CRASH_CHILD_PLAN_ID";
 const CHILD_CANDIDATE_ENV: &str = "ZDRIVE_PROCESS_CRASH_CHILD_CANDIDATE";
 const CHILD_TEST_NAME: &str = "v2::process_crash_tests::subprocess_crash_child";
 const PASSPHRASE: &str = "v2-process-crash-passphrase";
-const MIGRATION_PASSPHRASE: &str = "v2-process-migration-passphrase";
 const CONFLICT_SIBLING_NAME: &str = "_root (conflicted copy).age";
 const CONFLICT_SIBLING_BYTES: &[u8] =
     b"recognized provider root-sibling evidence must survive fail-closed recovery";
 const FILE_NAME: &str = "generation.txt";
 const NEW_CONTENT: &[u8] = b"complete authenticated new generation";
 const ORPHAN_CONTENT: &[u8] = b"authenticated unreachable object retained across real SIGKILL";
-const MIGRATION_FILE_NAME: &str = "legacy.bin";
-const MIGRATION_BLOB_NAME: &str = "000001.age";
-const MIGRATION_CONTENT: &[u8] = b"complete authenticated v1 source retained across real SIGKILL";
 const PASSIVE_EVIDENCE_NAME: &str = "provider-evidence.keep";
 const PASSIVE_EVIDENCE_BYTES: &[u8] = b"never discard unrelated provider evidence";
 const CHILD_TIMEOUT: Duration = Duration::from_secs(30);
@@ -176,7 +166,7 @@ fn normal_write_commit(directory: &Path) -> std::io::Result<()> {
     // mounted FUSE write/fsync uses. Calling the lower-level v2 primitives here
     // would leave the overlay's acknowledgment and state-swap behavior outside
     // the real-process crash matrix.
-    let mut ztfs = ZeroTrustFs::new_v2(PASSPHRASE, directory.to_path_buf());
+    let mut ztfs = ZeroTrustFs::new(PASSPHRASE, directory.to_path_buf());
     ztfs.stop_debounce_thread_for_test();
     ztfs.open_inode(2)?;
     ztfs.write_inode_content(2, 0, NEW_CONTENT)?;
@@ -719,51 +709,7 @@ fn create_gc_baseline(path: &Path) -> (String, String) {
     let preview = gc_preview(path, PASSPHRASE).expect("preview orphan fixture");
     assert_eq!(preview.candidate_objects, 1);
     assert_eq!(preview.candidate_names, std::slice::from_ref(&candidate));
-    (preview.plan_id.expect("v2 GC preview plan ID"), candidate)
-}
-
-fn migration_kdf() -> KdfParams {
-    KdfParams {
-        format_version: KDF_FORMAT_VERSION,
-        algorithm: "argon2id".to_string(),
-        salt: vec![41; SALT_LEN],
-        m_cost: 8,
-        t_cost: 1,
-        p_cost: 1,
-    }
-}
-
-fn migration_index() -> DiskIndex {
-    let mut index = index_with_empty_file(MIGRATION_FILE_NAME);
-    let file = index.inodes.get_mut(&2).expect("migration file inode");
-    file.disk_filename = MIGRATION_BLOB_NAME.to_string();
-    file.size = MIGRATION_CONTENT.len() as u64;
-    index.next_file_id = 2;
-    index
-}
-
-fn create_migration_baseline(path: &Path) {
-    fs::create_dir(path).expect("create migration process crash baseline");
-    let kdf = migration_kdf();
-    let key = derive_key(MIGRATION_PASSPHRASE, &kdf);
-    write_durable(
-        &path.join("_kdf.json"),
-        &serde_json::to_vec_pretty(&kdf).expect("serialize migration KDF"),
-    );
-    write_durable(
-        &path.join(MIGRATION_BLOB_NAME),
-        &encrypt_blob(&key, MIGRATION_BLOB_NAME, MIGRATION_CONTENT)
-            .expect("encrypt migration source blob"),
-    );
-    write_durable(
-        &path.join("_index.age"),
-        &encrypt_index(
-            &key,
-            &serde_json::to_vec(&migration_index()).expect("serialize migration v1 index"),
-        )
-        .expect("encrypt migration v1 index"),
-    );
-    write_durable(&path.join(PASSIVE_EVIDENCE_NAME), PASSIVE_EVIDENCE_BYTES);
+    (preview.plan_id, candidate)
 }
 
 fn assert_passive_evidence(store: &Path) {
@@ -818,18 +764,6 @@ fn assert_gc_candidate_has_one_complete_copy(
         "orphan ciphertext changed across namespace mutation"
     );
     (source_exists, quarantine_exists)
-}
-
-fn assert_migration_source_evidence(store: &Path, baseline: &Path) {
-    for name in ["_kdf.json", "_index.age", MIGRATION_BLOB_NAME] {
-        assert_eq!(
-            fs::read(store.join(name)).unwrap_or_else(|error| panic!("read {name}: {error}")),
-            fs::read(baseline.join(name))
-                .unwrap_or_else(|error| panic!("read baseline {name}: {error}")),
-            "migration changed retained v1 evidence {name}"
-        );
-    }
-    assert_passive_evidence(store);
 }
 
 fn event_name(event: DurabilityEvent) -> &'static str {
@@ -1014,7 +948,7 @@ fn assert_sigkill(output: &Output, checkpoint: usize, expected: &DurabilityCheck
 }
 
 fn verify_conflict_evidence(store: &Path) {
-    let error = ensure_no_index_siblings(store)
+    let error = ensure_no_head_siblings(store)
         .expect_err("recognized provider root sibling must make the store ambiguous");
     assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
     assert!(
@@ -1051,8 +985,8 @@ fn verify_conflict_evidence(store: &Path) {
 fn verify_complete_new_generation(store: &Path, baseline: &Path) {
     let key = test_key();
     let (index, state) = load(store, &key).expect("load authenticated new generation");
-    validate_disk_index_v2(&index).expect("validate complete new-generation index structure");
-    validate_reachable_v2_files(store, &key, &index)
+    validate_disk_index(&index).expect("validate complete new-generation index structure");
+    validate_reachable_files(store, &key, &index)
         .expect("validate every file and immutable object reachable from the new generation");
     let (_old_index, old_state) =
         load(baseline, &key).expect("load authenticated baseline generation");
@@ -1096,8 +1030,8 @@ fn verify_crash_visible_generation(store: &Path, baseline: &Path) -> bool {
             index_with_empty_file(FILE_NAME),
             "byte-identical old root selected unexpected metadata"
         );
-        validate_disk_index_v2(&index).expect("validate crash-visible old index structure");
-        validate_reachable_v2_files(store, &test_key(), &index)
+        validate_disk_index(&index).expect("validate crash-visible old index structure");
+        validate_reachable_files(store, &test_key(), &index)
             .expect("validate every object reachable from the crash-visible old generation");
         false
     } else {
@@ -1143,8 +1077,8 @@ fn child_operation_values() -> (String, String) {
 
 fn assert_gc_store_authenticates(store: &Path) {
     let (index, _) = load(store, &test_key()).expect("load authenticated GC store root");
-    validate_disk_index_v2(&index).expect("validate GC store index");
-    validate_reachable_v2_files(store, &test_key(), &index)
+    validate_disk_index(&index).expect("validate GC store index");
+    validate_reachable_files(store, &test_key(), &index)
         .expect("validate every object reachable from the GC store root");
 }
 
@@ -1156,7 +1090,7 @@ fn verify_gc_conflict(
     operation: &str,
 ) {
     let root_before = fs::read(store.join(ROOT_FILE)).expect("read root before GC conflict check");
-    let error = ensure_no_index_siblings(store)
+    let error = ensure_no_head_siblings(store)
         .expect_err("recognized provider root sibling must block offline GC");
     assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
     let operation_error = match operation {
@@ -1219,77 +1153,6 @@ fn verify_gc_restore_after_crash(store: &Path, baseline: &Path, plan_id: &str, c
     assert_gc_store_authenticates(store);
 }
 
-fn assert_valid_migration_visibility(store: &Path, baseline: &Path) {
-    assert_migration_source_evidence(store, baseline);
-    if !store.join(ROOT_FILE).exists() {
-        return;
-    }
-    let (kdf, _) = load_kdf_with_fingerprint(store)
-        .expect("load migration KDF")
-        .expect("migration KDF exists");
-    let key = derive_key(MIGRATION_PASSPHRASE, &kdf);
-    let (index, _) = load(store, &key).expect("load crash-visible migrated v2 generation");
-    validate_disk_index_v2(&index).expect("validate migrated v2 index");
-    validate_reachable_v2_files(store, &key, &index)
-        .expect("validate complete crash-visible migrated generation");
-    let entry = index.inodes.get(&2).expect("migrated file inode");
-    assert_eq!(entry.name, MIGRATION_FILE_NAME);
-    assert_eq!(entry.size, MIGRATION_CONTENT.len() as u64);
-    assert_eq!(
-        read_file_range(
-            store,
-            &key,
-            &entry.disk_filename,
-            entry.size,
-            0,
-            entry.size as usize,
-        )
-        .expect("read complete migrated file"),
-        MIGRATION_CONTENT
-    );
-}
-
-fn verify_migration_conflict(store: &Path, baseline: &Path) {
-    let root_before = fs::read(store.join(ROOT_FILE)).ok();
-    let error = ensure_no_index_siblings(store)
-        .expect_err("recognized provider root sibling must block migration resume");
-    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
-    let migration_error = crate::v2_migrate::migrate_v1_to_v2(MIGRATION_PASSPHRASE, store)
-        .expect_err("provider conflict must block migration resume");
-    assert!(
-        migration_error.contains(CONFLICT_SIBLING_NAME)
-            || migration_error.contains("conflict")
-            || migration_error.contains("sibling"),
-        "migration failed for an unexpected reason: {migration_error}"
-    );
-    assert_eq!(fs::read(store.join(ROOT_FILE)).ok(), root_before);
-    assert_eq!(
-        fs::read(store.join(CONFLICT_SIBLING_NAME)).expect("read migration conflict sibling"),
-        CONFLICT_SIBLING_BYTES
-    );
-    assert_valid_migration_visibility(store, baseline);
-}
-
-fn verify_migration_after_crash(store: &Path, baseline: &Path) {
-    assert_valid_migration_visibility(store, baseline);
-    crate::v2_migrate::migrate_v1_to_v2(MIGRATION_PASSPHRASE, store)
-        .expect("resume v1-to-v2 migration after process SIGKILL");
-    assert_valid_migration_visibility(store, baseline);
-    assert!(store.join(crate::v2_migrate::PLAN_FILE).exists());
-    assert!(store.join(crate::v2_migrate::COMPLETION_FILE).exists());
-    assert!(store.join(crate::v2_migrate::PROGRESS_DIRECTORY).is_dir());
-    assert!(!crate::v2_migrate::migration_pending(store).expect("inspect migration completion"));
-    let root = fs::read(store.join(ROOT_FILE)).expect("read completed migration root");
-    crate::v2_migrate::migrate_v1_to_v2(MIGRATION_PASSPHRASE, store)
-        .expect("verify idempotent completed migration");
-    assert_eq!(
-        fs::read(store.join(ROOT_FILE)).expect("read verified migration root"),
-        root,
-        "completed migration resume rewrote the authenticated root"
-    );
-    assert_migration_source_evidence(store, baseline);
-}
-
 #[test]
 fn subprocess_crash_child() {
     let Ok(mode) = std::env::var(CHILD_MODE_ENV) else {
@@ -1326,13 +1189,6 @@ fn subprocess_crash_child() {
                 .expect("checkpoint must SIGKILL before GC restore returns");
             panic!("configured GC restore checkpoint was not reached");
         }
-        "kill-migration" => {
-            let (checkpoint, expected) = child_checkpoint_from_env();
-            let _guard = FaultInjectionGuard::kill_at(checkpoint, expected);
-            crate::v2_migrate::migrate_v1_to_v2(MIGRATION_PASSPHRASE, &store)
-                .expect("checkpoint must SIGKILL before migration returns");
-            panic!("configured migration checkpoint was not reached");
-        }
         "verify-commit" => {
             let baseline =
                 PathBuf::from(std::env::var_os(CHILD_BASELINE_ENV).expect("baseline environment"));
@@ -1363,15 +1219,6 @@ fn subprocess_crash_child() {
                 verify_gc_quarantine_after_crash(&store, &baseline, &plan_id, &candidate);
             } else {
                 verify_gc_restore_after_crash(&store, &baseline, &plan_id, &candidate);
-            }
-        }
-        "verify-migration-conflict" | "verify-migration" => {
-            let baseline =
-                PathBuf::from(std::env::var_os(CHILD_BASELINE_ENV).expect("baseline environment"));
-            if mode == "verify-migration-conflict" {
-                verify_migration_conflict(&store, &baseline);
-            } else {
-                verify_migration_after_crash(&store, &baseline);
             }
         }
         _ => panic!("unknown process crash child mode {mode:?}"),
@@ -1627,12 +1474,12 @@ fn run_process_crash_matrix(
 #[cfg(target_os = "macos")]
 fn verify_materialized_process_crash_matrix(suite: &Path) {
     let baseline = suite.join("baseline");
-    ensure_no_index_siblings(&baseline)
+    ensure_no_head_siblings(&baseline)
         .expect("materialized iCloud baseline has no provider conflict sibling");
     let (baseline_index, _) =
         load(&baseline, &test_key()).expect("authenticate materialized iCloud baseline");
     assert_eq!(baseline_index, index_with_empty_file(FILE_NAME));
-    validate_reachable_v2_files(&baseline, &test_key(), &baseline_index)
+    validate_reachable_files(&baseline, &test_key(), &baseline_index)
         .expect("authenticate every materialized iCloud baseline object");
 
     let mut cases = vec![
@@ -1643,7 +1490,7 @@ fn verify_materialized_process_crash_matrix(suite: &Path) {
     cases.extend((1..=46).map(|checkpoint| suite.join(format!("normal-{checkpoint:03}"))));
     cases.extend((1..=18).map(|checkpoint| suite.join(format!("recovery-{checkpoint:03}"))));
     for case in cases {
-        ensure_no_index_siblings(&case).unwrap_or_else(|error| {
+        ensure_no_head_siblings(&case).unwrap_or_else(|error| {
             panic!(
                 "materialized iCloud crash case {} contains provider conflict evidence: {error}",
                 case.display()
@@ -2059,110 +1906,6 @@ fn run_gc_process_crash_matrix(suite: &Path) {
     );
 }
 
-fn trace_migration(baseline: &Path, trace: &Path) -> Vec<DurabilityCheckpoint> {
-    copy_directory_durable(baseline, trace);
-    let recorder = FaultInjectionGuard::record();
-    crate::v2_migrate::migrate_v1_to_v2(MIGRATION_PASSPHRASE, trace)
-        .expect("trace complete v1-to-v2 migration");
-    let checkpoints = recorder.checkpoints();
-    drop(recorder);
-    fs::remove_dir_all(trace).expect("remove successful migration trace");
-    checkpoints
-}
-
-fn prepare_pending_migration_recovery(
-    suite: &Path,
-    baseline: &Path,
-    checkpoints: &[DurabilityCheckpoint],
-) -> PathBuf {
-    for (offset, expected) in checkpoints.iter().enumerate() {
-        if expected.event != DurabilityEvent::Rename
-            || expected.context != "publish authenticated v2 manifest"
-        {
-            continue;
-        }
-        let checkpoint = offset + 1;
-        let candidate = suite.join(format!("migration-partial-candidate-{checkpoint:03}"));
-        copy_directory_durable(baseline, &candidate);
-        let injector = FaultInjectionGuard::fail_at(checkpoint);
-        let result = crate::v2_migrate::migrate_v1_to_v2(MIGRATION_PASSPHRASE, &candidate);
-        drop(injector);
-        assert!(
-            result.is_err(),
-            "migration partial candidate {checkpoint} did not inject"
-        );
-        if candidate.join(WRITE_MANIFEST).exists() {
-            return candidate;
-        }
-        fs::remove_dir_all(&candidate).expect("remove unused migration partial candidate");
-    }
-    panic!("migration trace produced no pending authenticated v2 write manifest");
-}
-
-fn run_migration_kill_cases(
-    suite: &Path,
-    fixture: &Path,
-    baseline: &Path,
-    prefix: &str,
-    checkpoints: &[DurabilityCheckpoint],
-) {
-    for (offset, expected) in checkpoints.iter().enumerate() {
-        let checkpoint = offset + 1;
-        let crashed = suite.join(format!("{prefix}-{checkpoint:03}"));
-        copy_directory_durable(fixture, &crashed);
-        let output = kill_named_operation_child(
-            "kill-migration",
-            &crashed,
-            checkpoint,
-            expected,
-            None,
-            None,
-        );
-        assert_sigkill(&output, checkpoint, expected);
-        assert_valid_migration_visibility(&crashed, baseline);
-        install_provider_conflict_evidence(&crashed);
-        verify_operation_child(&crashed, baseline, "verify-migration-conflict", None, None);
-        remove_provider_conflict_after_verification(&crashed);
-        verify_operation_child(&crashed, baseline, "verify-migration", None, None);
-        fs::remove_dir_all(&crashed).expect("remove successful migration crash case");
-    }
-}
-
-fn run_migration_process_crash_matrix(suite: &Path) {
-    let baseline = suite.join("migration-baseline");
-    create_migration_baseline(&baseline);
-    let checkpoints = trace_migration(&baseline, &suite.join("migration-trace"));
-    assert_operation_checkpoint_coverage("v1-to-v2 migration", &checkpoints);
-    assert_checkpoint_count("v1-to-v2 migration", &checkpoints, 65);
-    eprintln!(
-        "SIGKILL v1-to-v2 migration matrix: {} durability checkpoints",
-        checkpoints.len()
-    );
-    run_migration_kill_cases(suite, &baseline, &baseline, "migration", &checkpoints);
-
-    let partial = prepare_pending_migration_recovery(suite, &baseline, &checkpoints);
-    assert!(partial.join(WRITE_MANIFEST).exists());
-    assert_valid_migration_visibility(&partial, &baseline);
-    let recovery_checkpoints = trace_migration(&partial, &suite.join("migration-recovery-trace"));
-    assert_recovery_checkpoint_coverage_for(
-        "v1-to-v2 migration recovery",
-        &recovery_checkpoints,
-        "authenticate v2 write intent",
-    );
-    assert_checkpoint_count("v1-to-v2 migration recovery", &recovery_checkpoints, 29);
-    eprintln!(
-        "SIGKILL v1-to-v2 migration-recovery matrix: {} durability checkpoints",
-        recovery_checkpoints.len()
-    );
-    run_migration_kill_cases(
-        suite,
-        &partial,
-        &baseline,
-        "migration-recovery",
-        &recovery_checkpoints,
-    );
-}
-
 fn configured_suite_root(expected_filesystem: &str) -> PathBuf {
     assert_eq!(
         std::env::var(RUN_ENV).as_deref(),
@@ -2295,15 +2038,6 @@ fn subprocess_sigkill_v2_gc_apfs() {
     fs::remove_dir_all(&suite).expect("remove successful APFS GC process crash suite");
 }
 
-#[cfg(target_os = "macos")]
-#[test]
-#[ignore = "requires explicit opt-in and a real APFS test directory"]
-fn subprocess_sigkill_v1_to_v2_migration_apfs() {
-    let suite = configured_suite_root("apfs");
-    run_migration_process_crash_matrix(&suite);
-    fs::remove_dir_all(&suite).expect("remove successful APFS migration process crash suite");
-}
-
 /// Runs the complete normal-write and recovery SIGKILL matrix through a real
 /// iCloud Drive File Provider folder. This is still a local process-crash test:
 /// waiting for upload completion afterward does not simulate remote-provider
@@ -2362,13 +2096,4 @@ fn subprocess_sigkill_v2_gc_ext4() {
     let suite = configured_suite_root("ext4");
     run_gc_process_crash_matrix(&suite);
     fs::remove_dir_all(&suite).expect("remove successful ext4 GC process crash suite");
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-#[ignore = "requires explicit opt-in and a real ext4 test directory"]
-fn subprocess_sigkill_v1_to_v2_migration_ext4() {
-    let suite = configured_suite_root("ext4");
-    run_migration_process_crash_matrix(&suite);
-    fs::remove_dir_all(&suite).expect("remove successful ext4 migration process crash suite");
 }

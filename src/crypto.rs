@@ -2,45 +2,26 @@
 
 //! Key derivation + authenticated encryption for the encrypted store.
 //!
-//! # On-disk format versions
+//! The key comes from the passphrase through Argon2id with a random salt per
+//! store, recorded in `_kdf.json`. Argon2id is memory-hard, so guessing a
+//! passphrase against files copied from cloud storage stays expensive.
 //!
-//! - **v0** (pre-0.7, implicit): homemade iterative KDF (no salt, no
-//!   memory-hardness) + ChaCha20-Poly1305 with a random 12-byte nonce.
-//!   A v0 drive has no `_kdf.json`.
-//! - **v1** (0.7+): Argon2id with a per-drive random 16-byte salt
-//!   (recorded in `_kdf.json`) + XChaCha20-Poly1305 with a random
-//!   24-byte nonce.
-//!
-//! The v0→v1 switch fixes two distinct weaknesses:
-//!
-//! 1. **KDF.** The v0 KDF was a custom byte-mixing function with no
-//!    memory-hardness — cheap to brute-force offline against the
-//!    encrypted-at-rest blobs (the primary threat for cloud-synced
-//!    storage). Argon2id with a per-drive salt is the fix.
-//! 2. **Nonce width.** A single long-lived per-drive key encrypts every
-//!    blob and every index rewrite. With ChaCha20-Poly1305's 96-bit
-//!    nonce, random nonces risk a birthday-bound collision (~2^32
-//!    messages) — and a (key, nonce) collision is catastrophic
-//!    (keystream reuse + Poly1305 forgery). XChaCha20-Poly1305's
-//!    192-bit nonce makes random nonces safe by a margin no filesystem
-//!    will ever approach.
-//!
-//! The v0 derive/decrypt functions are retained solely so `migrate.rs`
-//! can read existing drives during the one-time format upgrade.
+//! Every ciphertext uses XChaCha20-Poly1305 with a random 24-byte nonce. One
+//! long-lived key encrypts all objects of a store, and a repeated nonce would
+//! be catastrophic; 192 random bits make that practically impossible, which a
+//! 96-bit nonce would not.
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use blake2::{Blake2s256, Digest};
 use chacha20poly1305::{
-    ChaCha20Poly1305, Nonce, XChaCha20Poly1305, XNonce,
+    XChaCha20Poly1305, XNonce,
     aead::{Aead, AeadInOut, KeyInit, Payload},
 };
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// On-disk format version recorded in `_kdf.json`. Bump only on a
-/// breaking change to the KDF or AEAD; the presence/absence of
-/// `_kdf.json` is what distinguishes v1 from v0.
+/// Format version recorded in `_kdf.json`.
 pub const FORMAT_VERSION: u32 = 1;
 
 /// Argon2id salt length. 16 bytes is well above Argon2's 8-byte
@@ -64,19 +45,13 @@ const XNONCE_LEN: usize = 24;
 /// Poly1305 authentication-tag length appended to every ciphertext.
 const TAG_LEN: usize = 16;
 
-/// Bytes added to each v1 plaintext: 24-byte nonce + 16-byte tag.
-pub(crate) const V1_CIPHERTEXT_OVERHEAD: u64 = (XNONCE_LEN + TAG_LEN) as u64;
+/// Bytes added to each plaintext: 24-byte nonce + 16-byte tag.
+pub(crate) const CIPHERTEXT_OVERHEAD: u64 = (XNONCE_LEN + TAG_LEN) as u64;
 
 /// `_kdf.json` is tiny. This bound prevents a malformed recovery manifest
 /// from making startup retain an unexpectedly large exact fingerprint.
 const MAX_EXACT_FINGERPRINT_LEN: u64 = 64 * 1024;
 static KDF_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// Legacy (v0) ChaCha20-Poly1305 nonce length (96-bit).
-const LEGACY_NONCE_LEN: usize = 12;
-
-/// Bytes added to each legacy v0 plaintext: 12-byte nonce + 16-byte tag.
-pub(crate) const LEGACY_CIPHERTEXT_OVERHEAD: u64 = (LEGACY_NONCE_LEN + TAG_LEN) as u64;
 
 /// Argon2id parameters + per-drive salt, persisted unencrypted as
 /// `_kdf.json`. The salt is not secret — its job is to defeat
@@ -156,7 +131,7 @@ pub fn kdf_path(base_path: &std::path::Path) -> std::path::PathBuf {
 }
 
 /// Read `_kdf.json` if present. `Ok(None)` means the drive has no KDF
-/// file — i.e. it is brand-new or a pre-0.7 (v0) drive.
+/// file yet.
 pub(crate) fn load_kdf_with_fingerprint(
     base_path: &std::path::Path,
 ) -> Result<Option<(KdfParams, RecoveryFingerprint)>, String> {
@@ -208,10 +183,6 @@ pub(crate) fn load_kdf_with_fingerprint(
         .map_err(|e| format!("validate {}: {e}", path.display()))?;
     let fingerprint = RecoveryFingerprint::Exact { bytes };
     Ok(Some((params, fingerprint)))
-}
-
-pub fn load_kdf(base_path: &std::path::Path) -> Result<Option<KdfParams>, String> {
-    load_kdf_with_fingerprint(base_path).map(|loaded| loaded.map(|(params, _fingerprint)| params))
 }
 
 /// Persist brand-new KDF params without ever replacing an existing salt.
@@ -335,21 +306,9 @@ where
 /// Load the drive's KDF params, creating + persisting fresh random
 /// params if none exist.
 ///
-/// **Caller contract:** only safe on a v1 drive or a brand-new (empty)
-/// drive. Calling this on a v0 drive that still has a ChaCha20 index
-/// would mint a *new* Argon2id key that cannot decrypt the old data —
-/// v0 drives must go through `migrate.rs` first. `ZeroTrustFs::new`
-/// and `main` enforce that ordering.
-pub fn load_or_create_kdf(base_path: &std::path::Path) -> Result<KdfParams, String> {
-    load_or_create_kdf_with_fingerprint(base_path).map(|(params, _fingerprint)| params)
-}
-
-pub(crate) fn load_or_create_kdf_with_fingerprint(
-    base_path: &std::path::Path,
-) -> Result<(KdfParams, RecoveryFingerprint), String> {
-    load_or_create_kdf_with_fingerprint_guarded(base_path, |_| Ok(()))
-}
-
+/// **Caller contract:** only safe on an empty store or one that already has its
+/// KDF file. Creating new parameters beside existing ciphertext would derive a
+/// key that cannot open it.
 pub(crate) fn load_or_create_kdf_with_fingerprint_guarded<F>(
     base_path: &std::path::Path,
     publication_guard: F,
@@ -393,87 +352,6 @@ pub fn derive_key(passphrase: &str, kdf: &KdfParams) -> [u8; 32] {
     try_derive_key(passphrase, kdf).expect("argon2 key derivation failed")
 }
 
-/// Convenience for tests and brand-new-store setup: load or create KDF
-/// metadata and derive the corresponding key.
-pub fn try_derive_key_at(
-    base_path: &std::path::Path,
-    passphrase: &str,
-) -> Result<[u8; 32], String> {
-    let kdf = load_or_create_kdf(base_path)?;
-    try_derive_key(passphrase, &kdf)
-}
-
-/// Load an existing drive's KDF params and derive its key. Maintenance paths
-/// must use this variant: if `_kdf.json` is temporarily unavailable in a
-/// cloud-backed store, minting a replacement salt would make the existing
-/// ciphertext undecryptable.
-pub fn try_derive_existing_key_at(
-    base_path: &std::path::Path,
-    passphrase: &str,
-) -> Result<[u8; 32], String> {
-    let kdf = load_kdf(base_path)?.ok_or_else(|| {
-        format!(
-            "required KDF metadata {} is missing",
-            kdf_path(base_path).display()
-        )
-    })?;
-    try_derive_key(passphrase, &kdf)
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn derive_key_at(base_path: &std::path::Path, passphrase: &str) -> [u8; 32] {
-    try_derive_key_at(base_path, passphrase).expect("failed to load KDF parameters or derive key")
-}
-
-/// v0 (pre-0.7) key derivation: homemade iterative mixing, no salt, no
-/// memory-hardness. Retained ONLY so the format migration can decrypt
-/// existing v0 blobs. Never use for new data.
-pub fn derive_key_legacy(passphrase: &str) -> [u8; 32] {
-    let mut key = [0u8; 32];
-    let bytes = passphrase.as_bytes();
-    let mut state = [0u8; 64];
-    for (i, &b) in bytes.iter().enumerate() {
-        state[i % 64] ^= b;
-    }
-    let len_bytes = (bytes.len() as u64).to_le_bytes();
-    for (i, &b) in len_bytes.iter().enumerate() {
-        state[56 + i] ^= b;
-    }
-    for _ in 0..100_000 {
-        for i in 0..64 {
-            state[i] = state[i]
-                .wrapping_add(state[(i + 1) % 64])
-                .wrapping_mul(7)
-                .wrapping_add(0x9e);
-        }
-    }
-    key.copy_from_slice(&state[..32]);
-    key
-}
-
-/// Original v0 key derivation shipped by the tagged 0.6.0 release and
-/// retained by early 0.6.1 builds: 10,000 mixing rounds and no passphrase
-/// length fold. The hardened v0 derivation above changed both details without
-/// an on-disk format marker, so migration must authenticate-probe both keys.
-pub fn derive_key_legacy_tagged(passphrase: &str) -> [u8; 32] {
-    let mut key = [0u8; 32];
-    let bytes = passphrase.as_bytes();
-    let mut state = [0u8; 64];
-    for (i, &b) in bytes.iter().enumerate() {
-        state[i % 64] ^= b;
-    }
-    for _ in 0..10_000 {
-        for i in 0..64 {
-            state[i] = state[i]
-                .wrapping_add(state[(i + 1) % 64])
-                .wrapping_mul(7)
-                .wrapping_add(0x9e);
-        }
-    }
-    key.copy_from_slice(&state[..32]);
-    key
-}
-
 /// Compact identity for recovery artifacts. Ciphertexts include a streaming
 /// BLAKE2s-256 digest of every byte; nonce, tag, and length retain diagnostics
 /// and compatibility with manifests created before full digests were added.
@@ -494,29 +372,8 @@ pub(crate) enum RecoveryFingerprint {
 }
 
 impl RecoveryFingerprint {
-    pub(crate) fn is_ciphertext(&self) -> bool {
-        matches!(self, Self::Ciphertext { .. })
-    }
-
     pub(crate) fn is_exact(&self) -> bool {
         matches!(self, Self::Exact { .. })
-    }
-
-    pub(crate) fn is_well_formed(&self) -> bool {
-        match self {
-            Self::Ciphertext {
-                len,
-                nonce,
-                tag,
-                digest,
-            } => {
-                *len >= (XNONCE_LEN + TAG_LEN) as u64
-                    && nonce.len() == XNONCE_LEN
-                    && tag.len() == TAG_LEN
-                    && digest.as_ref().is_none_or(|digest| digest.len() == 32)
-            }
-            Self::Exact { bytes } => bytes.len() as u64 <= MAX_EXACT_FINGERPRINT_LEN,
-        }
     }
 
     pub(crate) fn has_full_content_identity(&self) -> bool {
@@ -527,37 +384,6 @@ impl RecoveryFingerprint {
             Self::Exact { .. } => true,
         }
     }
-
-    pub(crate) fn has_same_legacy_identity(&self, other: &Self) -> bool {
-        match (self, other) {
-            (
-                Self::Ciphertext {
-                    len, nonce, tag, ..
-                },
-                Self::Ciphertext {
-                    len: other_len,
-                    nonce: other_nonce,
-                    tag: other_tag,
-                    ..
-                },
-            ) => len == other_len && nonce == other_nonce && tag == other_tag,
-            (Self::Exact { bytes }, Self::Exact { bytes: other_bytes }) => bytes == other_bytes,
-            _ => false,
-        }
-    }
-
-    pub(crate) fn ciphertext_len(&self) -> Option<u64> {
-        match self {
-            Self::Ciphertext { len, .. } => Some(*len),
-            Self::Exact { .. } => None,
-        }
-    }
-}
-
-pub(crate) fn ciphertext_fingerprint(
-    path: &std::path::Path,
-) -> Result<RecoveryFingerprint, String> {
-    ciphertext_fingerprint_with_bounds(path, None, u64::MAX)
 }
 
 pub(crate) fn ciphertext_fingerprint_bounded(
@@ -565,13 +391,6 @@ pub(crate) fn ciphertext_fingerprint_bounded(
     max_len: u64,
 ) -> Result<RecoveryFingerprint, String> {
     ciphertext_fingerprint_with_bounds(path, None, max_len)
-}
-
-pub(crate) fn ciphertext_fingerprint_expected(
-    path: &std::path::Path,
-    expected_len: u64,
-) -> Result<RecoveryFingerprint, String> {
-    ciphertext_fingerprint_with_bounds(path, Some(expected_len), expected_len)
 }
 
 fn ciphertext_fingerprint_with_bounds(
@@ -726,39 +545,14 @@ pub(crate) fn exact_fingerprint(path: &std::path::Path) -> Result<RecoveryFinger
     Ok(RecoveryFingerprint::Exact { bytes })
 }
 
-// --- Associated data (AAD) binding -----------------------------------------
-//
-// XChaCha20-Poly1305 authenticates the AAD without encrypting it. Binding each
-// ciphertext to its logical identity stops an attacker who can write the
-// encrypted store (e.g. a compromised cloud-sync account) from **swapping**
-// one blob's bytes over another's: a blob encrypted as "blob:000005.age"
-// fails to authenticate when read as "blob:000003.age". Domain tags also keep
-// an index ciphertext from being substituted into a data slot and vice versa.
-//
-// AAD does NOT defend against whole-object rollback/replay (restoring an older
-// authenticated copy of the same name) — that needs a trusted monotonic
-// anchor the on-disk scheme does not have. Documented limitation.
+// Every caller binds a ciphertext to its logical identity through the
+// associated data (AAD), so bytes swapped between two names or two kinds of
+// object do not authenticate. AAD does not stop an attacker from restoring an
+// older authenticated copy under the same name; that needs a trusted monotonic
+// anchor the on-disk scheme does not have.
 
-const AAD_DOMAIN: &[u8] = b"zerotrust-drive\x00v1\x00";
-
-/// AAD for the directory index (`_index.age`).
-fn index_aad() -> Vec<u8> {
-    let mut a = AAD_DOMAIN.to_vec();
-    a.extend_from_slice(b"index");
-    a
-}
-
-/// AAD for a data blob, bound to its on-disk filename.
-fn blob_aad(disk_filename: &str) -> Vec<u8> {
-    let mut a = AAD_DOMAIN.to_vec();
-    a.extend_from_slice(b"blob\x00");
-    a.extend_from_slice(disk_filename.as_bytes());
-    a
-}
-
-/// Low-level: encrypt with XChaCha20-Poly1305 and the given AAD — random
-/// 24-byte nonce prepended. Prefer the [`encrypt_blob`]/[`encrypt_index`]
-/// wrappers so the AAD policy lives in exactly one place.
+/// Encrypts with XChaCha20-Poly1305 and the given AAD. The random 24-byte
+/// nonce is prepended.
 pub fn encrypt_bytes(key: &[u8; 32], plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, String> {
     let mut owned = Vec::new();
     owned
@@ -768,9 +562,8 @@ pub fn encrypt_bytes(key: &[u8; 32], plaintext: &[u8], aad: &[u8]) -> Result<Vec
     encrypt_bytes_owned(key, owned, aad)
 }
 
-/// Low-level: decrypt v1 XChaCha20-Poly1305 with the given AAD — first 24
-/// bytes are the nonce. Fails if the AAD does not match the one used to
-/// encrypt.
+/// Decrypts XChaCha20-Poly1305 with the given AAD; the first 24 bytes are the
+/// nonce. Fails if the AAD does not match the one used to encrypt.
 pub fn decrypt_bytes(key: &[u8; 32], data: &[u8], aad: &[u8]) -> Result<Vec<u8>, String> {
     if data.len() < XNONCE_LEN + TAG_LEN {
         return Err("ciphertext too short".to_string());
@@ -842,7 +635,7 @@ fn encrypt_bytes_owned_with_nonce_inner(
     Ok(plaintext)
 }
 
-/// Decrypt an owned v1 buffer in place. This keeps peak memory near one copy
+/// Decrypt an owned buffer in place. This keeps peak memory near one copy
 /// of the file instead of retaining both ciphertext and plaintext buffers.
 pub(crate) fn decrypt_bytes_owned(
     key: &[u8; 32],
@@ -865,77 +658,6 @@ pub(crate) fn decrypt_bytes_owned(
     Ok(data)
 }
 
-/// Encrypt a data blob, binding it to its on-disk filename via AAD.
-pub fn encrypt_blob(
-    key: &[u8; 32],
-    disk_filename: &str,
-    plaintext: &[u8],
-) -> Result<Vec<u8>, String> {
-    encrypt_bytes(key, plaintext, &blob_aad(disk_filename))
-}
-
-/// Owned-buffer variant for maintenance/truncate paths where plaintext is no
-/// longer needed after encryption.
-pub fn encrypt_blob_owned(
-    key: &[u8; 32],
-    disk_filename: &str,
-    plaintext: Vec<u8>,
-) -> Result<Vec<u8>, String> {
-    encrypt_bytes_owned(key, plaintext, &blob_aad(disk_filename))
-}
-
-/// Decrypt a data blob; fails if `disk_filename` does not match the name it
-/// was encrypted under (i.e. the blob was moved/swapped on disk).
-#[cfg(test)]
-pub fn decrypt_blob(key: &[u8; 32], disk_filename: &str, data: &[u8]) -> Result<Vec<u8>, String> {
-    decrypt_bytes(key, data, &blob_aad(disk_filename))
-}
-
-/// Owned-buffer variant used by normal filesystem reads to avoid holding a
-/// second file-sized allocation during decryption.
-pub fn decrypt_blob_owned(
-    key: &[u8; 32],
-    disk_filename: &str,
-    data: Vec<u8>,
-) -> Result<Vec<u8>, String> {
-    decrypt_bytes_owned(key, data, &blob_aad(disk_filename))
-}
-
-/// Encrypt the directory index, bound to the index domain tag.
-pub fn encrypt_index(key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>, String> {
-    encrypt_bytes(key, plaintext, &index_aad())
-}
-
-/// Owned-buffer variant used by index commits to avoid retaining serialized
-/// plaintext and ciphertext copies of the complete index simultaneously.
-pub fn encrypt_index_owned(key: &[u8; 32], plaintext: Vec<u8>) -> Result<Vec<u8>, String> {
-    encrypt_bytes_owned(key, plaintext, &index_aad())
-}
-
-/// Decrypt the directory index.
-#[cfg(test)]
-pub fn decrypt_index(key: &[u8; 32], data: &[u8]) -> Result<Vec<u8>, String> {
-    decrypt_bytes(key, data, &index_aad())
-}
-
-/// Owned-buffer variant used at mount time to reduce peak index memory.
-pub fn decrypt_index_owned(key: &[u8; 32], data: Vec<u8>) -> Result<Vec<u8>, String> {
-    decrypt_bytes_owned(key, data, &index_aad())
-}
-
-/// Decrypt v0 ChaCha20-Poly1305 — first 12 bytes are the nonce. Used
-/// only by `migrate.rs` to read pre-0.7 blobs during the upgrade.
-pub fn decrypt_bytes_legacy(key: &[u8; 32], data: &[u8]) -> Result<Vec<u8>, String> {
-    if data.len() < LEGACY_NONCE_LEN {
-        return Err("ciphertext too short".to_string());
-    }
-    let cipher = ChaCha20Poly1305::new(key.into());
-    let nonce = Nonce::try_from(&data[..LEGACY_NONCE_LEN]).map_err(|e| e.to_string())?;
-    cipher
-        .decrypt(&nonce, &data[LEGACY_NONCE_LEN..])
-        .map_err(|e| e.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -954,7 +676,7 @@ mod tests {
     }
 
     #[test]
-    fn v1_roundtrip() {
+    fn encryption_roundtrip() {
         let key = derive_key("correct horse battery staple", &test_kdf());
         let pt = b"the quick brown fox";
         let ct = encrypt_bytes(&key, pt, b"aad").unwrap();
@@ -966,34 +688,30 @@ mod tests {
     }
 
     #[test]
-    fn owned_v1_buffers_preserve_the_wire_format_and_authentication() {
+    fn owned_buffers_keep_their_allocation_and_authentication() {
         let key = derive_key("pw", &test_kdf());
         let plaintext = b"owned buffer".to_vec();
 
-        let mut owned_plaintext =
-            Vec::with_capacity(plaintext.len() + usize::try_from(V1_CIPHERTEXT_OVERHEAD).unwrap());
-        owned_plaintext.extend_from_slice(&plaintext);
-        let allocation = owned_plaintext.as_ptr();
-        let index = encrypt_index_owned(&key, owned_plaintext).unwrap();
-        assert_eq!(index.as_ptr(), allocation);
+        let mut owned =
+            Vec::with_capacity(plaintext.len() + usize::try_from(CIPHERTEXT_OVERHEAD).unwrap());
+        owned.extend_from_slice(&plaintext);
+        let allocation = owned.as_ptr();
+        let ciphertext = encrypt_bytes_owned(&key, owned, b"name").unwrap();
+        assert_eq!(ciphertext.as_ptr(), allocation);
         assert_eq!(
-            index.len() as u64,
-            plaintext.len() as u64 + V1_CIPHERTEXT_OVERHEAD
+            ciphertext.len() as u64,
+            plaintext.len() as u64 + CIPHERTEXT_OVERHEAD
         );
-        assert_eq!(decrypt_index(&key, &index).unwrap(), plaintext);
-
-        let borrowed_blob = encrypt_blob(&key, "000001.age", &plaintext).unwrap();
-        let allocation = borrowed_blob.as_ptr();
-        let decrypted = decrypt_blob_owned(&key, "000001.age", borrowed_blob).unwrap();
-        assert_eq!(decrypted.as_ptr(), allocation);
-        assert_eq!(decrypted, plaintext);
-        let owned_blob =
-            encrypt_bytes_owned(&key, plaintext.clone(), &blob_aad("000001.age")).unwrap();
         assert_eq!(
-            decrypt_blob(&key, "000001.age", &owned_blob).unwrap(),
+            decrypt_bytes(&key, &ciphertext, b"name").unwrap(),
             plaintext
         );
-        assert!(decrypt_blob_owned(&key, "000002.age", owned_blob).is_err());
+        assert!(decrypt_bytes_owned(&key, ciphertext.clone(), b"other").is_err());
+
+        let allocation = ciphertext.as_ptr();
+        let decrypted = decrypt_bytes_owned(&key, ciphertext, b"name").unwrap();
+        assert_eq!(decrypted.as_ptr(), allocation);
+        assert_eq!(decrypted, plaintext);
     }
 
     #[test]
@@ -1003,21 +721,21 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let key = derive_key("pw", &test_kdf());
         let path = dir.join("000001.age");
-        let mut ciphertext = encrypt_blob(&key, "000001.age", b"fingerprinted body").unwrap();
+        let mut ciphertext = encrypt_bytes(&key, b"fingerprinted body", b"name").unwrap();
         std::fs::write(&path, &ciphertext).unwrap();
-        let before = ciphertext_fingerprint(&path).unwrap();
+        let before = ciphertext_fingerprint_bounded(&path, u64::MAX).unwrap();
         assert!(before.has_full_content_identity());
 
         ciphertext[XNONCE_LEN + 1] ^= 0x80;
         std::fs::write(&path, &ciphertext).unwrap();
-        let after = ciphertext_fingerprint(&path).unwrap();
+        let after = ciphertext_fingerprint_bounded(&path, u64::MAX).unwrap();
         assert_ne!(before, after);
 
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn v1_nonce_is_24_bytes_and_random() {
+    fn nonce_is_24_bytes_and_random() {
         let key = derive_key("pw", &test_kdf());
         let a = encrypt_bytes(&key, b"x", b"").unwrap();
         let b = encrypt_bytes(&key, b"x", b"").unwrap();
@@ -1037,27 +755,12 @@ mod tests {
 
     #[test]
     fn aad_mismatch_fails_to_decrypt() {
-        // The core anti-swap property: a blob encrypted under one
-        // filename must not decrypt under another.
+        // The core anti-swap property: bytes encrypted under one name must not
+        // decrypt under another.
         let key = derive_key("pw", &test_kdf());
-        let ct = encrypt_blob(&key, "000005.age", b"file five").unwrap();
-        assert!(
-            decrypt_blob(&key, "000003.age", &ct).is_err(),
-            "a blob must not authenticate under a different filename (swap attack)"
-        );
-        // Correct filename still works.
-        assert_eq!(decrypt_blob(&key, "000005.age", &ct).unwrap(), b"file five");
-    }
-
-    #[test]
-    fn index_and_blob_domains_are_separated() {
-        // An index ciphertext must not be substitutable into a data
-        // slot (or vice versa), even at the same byte position.
-        let key = derive_key("pw", &test_kdf());
-        let idx = encrypt_index(&key, b"index bytes").unwrap();
-        assert!(decrypt_blob(&key, "000001.age", &idx).is_err());
-        let blob = encrypt_blob(&key, "000001.age", b"blob bytes").unwrap();
-        assert!(decrypt_index(&key, &blob).is_err());
+        let ct = encrypt_bytes(&key, b"file five", b"five").unwrap();
+        assert!(decrypt_bytes(&key, &ct, b"three").is_err());
+        assert_eq!(decrypt_bytes(&key, &ct, b"five").unwrap(), b"file five");
     }
 
     #[test]
@@ -1076,56 +779,16 @@ mod tests {
     }
 
     #[test]
-    fn legacy_v0_decrypt_reads_chacha20_12byte_nonce() {
-        // Reproduce a v0 blob: ChaCha20-Poly1305, 12-byte random nonce
-        // prepended, key from the legacy KDF. `decrypt_bytes_legacy`
-        // must read it; the v1 `decrypt_bytes` must NOT (different
-        // cipher + nonce width) — proving the migration reads old data
-        // while steady-state code only speaks v1.
-        let key = derive_key_legacy("old-passphrase");
-        let cipher = ChaCha20Poly1305::new((&key).into());
-        let mut nonce_bytes = [0u8; LEGACY_NONCE_LEN];
-        fill_random(&mut nonce_bytes);
-        let nonce = Nonce::from(nonce_bytes);
-        let ct_inner = cipher.encrypt(&nonce, b"v0 data".as_ref()).unwrap();
-        let mut blob = nonce_bytes.to_vec();
-        blob.extend_from_slice(&ct_inner);
-
-        let rt = decrypt_bytes_legacy(&key, &blob).unwrap();
-        assert_eq!(rt, b"v0 data");
-        assert!(
-            decrypt_bytes(&key, &blob, b"").is_err(),
-            "v1 reader must reject v0 blob"
-        );
-    }
-
-    #[test]
-    fn historical_v0_kdf_vectors_match_shipped_implementations() {
-        fn decode_key(hex: &str) -> [u8; 32] {
-            let mut key = [0u8; 32];
-            for (i, byte) in key.iter_mut().enumerate() {
-                *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap();
-            }
-            key
-        }
-
-        assert_eq!(
-            derive_key_legacy_tagged("historical-pw"),
-            decode_key("c2e2ba62ba0a02fa5aa27222728a1a9a8212cf2e127d68321f1fb78bf2a6c461")
-        );
-        assert_eq!(
-            derive_key_legacy("historical-pw"),
-            decode_key("3208ac0566b6a79f30369c5f6454795968de7e0f5a3ac765d802749d4424df67")
-        );
-    }
-
-    #[test]
     fn kdf_load_or_create_is_stable() {
         let dir = std::path::PathBuf::from("target/test-kdf-stable");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let a = load_or_create_kdf(&dir).unwrap();
-        let b = load_or_create_kdf(&dir).unwrap();
+        let a = load_or_create_kdf_with_fingerprint_guarded(&dir, |_| Ok(()))
+            .unwrap()
+            .0;
+        let b = load_or_create_kdf_with_fingerprint_guarded(&dir, |_| Ok(()))
+            .unwrap()
+            .0;
         assert_eq!(a.salt, b.salt, "second load must return the persisted salt");
         assert_eq!(a.format_version, FORMAT_VERSION);
         assert_eq!(a.salt.len(), SALT_LEN);
@@ -1158,7 +821,7 @@ mod tests {
         let load_dir = root.join("load");
         std::fs::create_dir_all(&load_dir).unwrap();
         symlink("../save/_kdf.json", load_dir.join("_kdf.json")).unwrap();
-        assert!(load_kdf(&load_dir).is_err());
+        assert!(load_kdf_with_fingerprint(&load_dir).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1195,13 +858,17 @@ mod tests {
         for params in invalid {
             std::fs::write(kdf_path(&dir), serde_json::to_vec(&params).unwrap()).unwrap();
             assert!(
-                load_kdf(&dir).is_err(),
+                load_kdf_with_fingerprint(&dir).is_err(),
                 "invalid metadata must be rejected: {params:?}"
             );
         }
 
         std::fs::write(kdf_path(&dir), vec![b' '; MAX_KDF_FILE_LEN as usize + 1]).unwrap();
-        assert!(load_kdf(&dir).unwrap_err().contains("unexpectedly large"));
+        assert!(
+            load_kdf_with_fingerprint(&dir)
+                .unwrap_err()
+                .contains("unexpectedly large")
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1209,7 +876,6 @@ mod tests {
     fn short_ciphertext_is_rejected() {
         let key = derive_key("pw", &test_kdf());
         assert!(decrypt_bytes(&key, &[0u8; 10], b"").is_err());
-        assert!(decrypt_bytes_legacy(&key, &[0u8; 5]).is_err());
     }
 
     // Known-answer tests: the expected bytes were captured from the 0.15.1
@@ -1237,47 +903,23 @@ mod tests {
         std::array::from_fn(|i| 0x40 + i as u8)
     }
 
-    const KAT_BLOB_WIRE: &str = "404142434445464748494a4b4c4d4e4f50515253545556578b69019b2f8281298f3f13a19fd8f8754476520c692bfebd9dd92e8c6223bc3ffc04d7a684cd1c";
-    const KAT_INDEX_WIRE: &str = "404142434445464748494a4b4c4d4e4f50515253545556578a2e1a9a3f958c78c16605a693d366c01fbc405003a44a85fa022ab9e815";
-    const KAT_LEGACY_V0_BLOB: &str =
-        "101112131415161718191a1b98eb885080d5702d104e0c4a9e358fe4bf21d26faa7956";
+    const KAT_WIRE: &str = "404142434445464748494a4b4c4d4e4f50515253545556578b69019b2f8281298f3f13a19fd8f8754476520c692bfebd9dd92e8c6223bc3ffc04d7a684cd1c";
 
     #[test]
-    fn kat_v1_blob_and_index_wire_format_is_stable() {
+    fn kat_ciphertext_wire_format_is_stable() {
         let key = kat_key();
-        let blob = encrypt_bytes_owned_with_nonce(
+        let aad = b"zerotrust-drive\x00v1\x00blob\x00000001.age";
+        let ciphertext = encrypt_bytes_owned_with_nonce(
             &key,
             b"zerotrust-drive v1 blob".to_vec(),
-            &blob_aad("000001.age"),
+            aad,
             kat_nonce(),
         )
         .unwrap();
-        assert_eq!(hex(&blob), KAT_BLOB_WIRE);
+        assert_eq!(hex(&ciphertext), KAT_WIRE);
         assert_eq!(
-            decrypt_blob_owned(&key, "000001.age", unhex(KAT_BLOB_WIRE)).unwrap(),
+            decrypt_bytes_owned(&key, unhex(KAT_WIRE), aad).unwrap(),
             b"zerotrust-drive v1 blob"
-        );
-
-        let index = encrypt_bytes_owned_with_nonce(
-            &key,
-            b"{\"index\":true}".to_vec(),
-            &index_aad(),
-            kat_nonce(),
-        )
-        .unwrap();
-        assert_eq!(hex(&index), KAT_INDEX_WIRE);
-        assert_eq!(
-            decrypt_index_owned(&key, unhex(KAT_INDEX_WIRE)).unwrap(),
-            b"{\"index\":true}"
-        );
-    }
-
-    #[test]
-    fn kat_legacy_v0_blob_still_decrypts() {
-        let key = derive_key_legacy("old-passphrase");
-        assert_eq!(
-            decrypt_bytes_legacy(&key, &unhex(KAT_LEGACY_V0_BLOB)).unwrap(),
-            b"v0 data"
         );
     }
 

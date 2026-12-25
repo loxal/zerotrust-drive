@@ -148,11 +148,6 @@ pub(crate) struct AuthArgs {
     #[arg(long)]
     pub(crate) no_browser: bool,
 
-    /// Retired legacy flag; refused at startup because arguments are visible
-    /// in the process list
-    #[arg(long, hide = true, allow_hyphen_values = true)]
-    pub(crate) passphrase: Option<String>,
-
     /// Private file (mode 0600) holding the store passphrase
     #[arg(long, value_name = "FILE")]
     pub(crate) passphrase_file: Option<PathBuf>,
@@ -173,11 +168,6 @@ pub(crate) struct StoreArgs {
     /// client uploads; the API replication replaces that client
     #[arg(long)]
     pub(crate) encrypted_dir: PathBuf,
-
-    /// Retired legacy flag; refused at startup because arguments are visible
-    /// in the process list
-    #[arg(long, hide = true, allow_hyphen_values = true)]
-    pub(crate) passphrase: Option<String>,
 
     /// Private file (mode 0600) holding the store passphrase
     #[arg(long, value_name = "FILE")]
@@ -243,11 +233,6 @@ pub(crate) struct GcArgs {
     #[arg(long)]
     pub(crate) include_damaged_packs: bool,
 
-    /// Retired legacy flag; refused at startup because arguments are visible
-    /// in the process list
-    #[arg(long, hide = true, allow_hyphen_values = true)]
-    pub(crate) passphrase: Option<String>,
-
     /// Private file (mode 0600) holding the store passphrase
     #[arg(long, value_name = "FILE")]
     pub(crate) passphrase_file: Option<PathBuf>,
@@ -284,8 +269,8 @@ pub(crate) enum StoreKind {
     Absent,
     /// An interrupted first pull: only `pull` may continue it.
     PendingBootstrap,
-    V1,
-    V2,
+    /// A store with a head.
+    Ready,
 }
 
 /// Printed result of one command. `healthy` is false when the command ran
@@ -296,27 +281,8 @@ pub(crate) struct Summary {
     pub(crate) healthy: bool,
 }
 
-/// Refusal message if a `zdrive remote` subcommand was given the retired
-/// `--passphrase` flag.
-pub(crate) fn refused_passphrase_flag(command: &RemoteCommand) -> Option<&'static str> {
-    let has_passphrase = match command {
-        RemoteCommand::Auth(args) => args.passphrase.is_some(),
-        RemoteCommand::Push(args) | RemoteCommand::Pull(args) | RemoteCommand::Status(args) => {
-            args.passphrase.is_some()
-        }
-        RemoteCommand::Verify(args) => args.store.passphrase.is_some(),
-        RemoteCommand::Gc(args) => args.passphrase.is_some(),
-        RemoteCommand::Remove(_) => false,
-    };
-    has_passphrase.then_some(prompt::REFUSED_PASSPHRASE_FLAG)
-}
-
 /// Runs one `zdrive remote` command and returns the process exit status.
 pub(crate) fn run(command: RemoteCommand) -> i32 {
-    if let Some(message) = refused_passphrase_flag(&command) {
-        eprintln!("zerotrust-drive: error: {message}");
-        return 2;
-    }
     let outcome = match command {
         RemoteCommand::Auth(args) => auth(args).map(|lines| Summary {
             lines,
@@ -537,9 +503,6 @@ pub(crate) fn authorize(
     args: AuthArgs,
     preset_passphrase: Option<String>,
 ) -> Result<Authorized, String> {
-    if args.passphrase.is_some() {
-        return Err(prompt::REFUSED_PASSPHRASE_FLAG.to_string());
-    }
     let paths = Paths::from_env().map_err(|error| error.to_string())?;
     let name = RemoteName::parse(&args.remote).map_err(|error| error.to_string())?;
     let existing = match RemoteConfig::load(&paths, &name) {
@@ -1227,9 +1190,6 @@ pub(crate) fn store_command(
     action: Action,
     preset_passphrase: Option<String>,
 ) -> Result<Summary, String> {
-    if args.passphrase.is_some() {
-        return Err(prompt::REFUSED_PASSPHRASE_FLAG.to_string());
-    }
     let paths = Paths::from_env().map_err(|error| error.to_string())?;
     let name = RemoteName::parse(&args.remote).map_err(|error| error.to_string())?;
     let expanded = crate::expand_home_from_env(&args.encrypted_dir)?;
@@ -1368,36 +1328,16 @@ pub(crate) fn inspect_store(base: &Path, display: &str) -> Result<StoreKind, Str
     if sync::bootstrap_pending(base).map_err(|error| error.to_string())? {
         return Ok(StoreKind::PendingBootstrap);
     }
-    crate::fs::ensure_no_index_siblings(base).map_err(|error| error.to_string())?;
-    crate::fs::ensure_unambiguous_format_heads(base).map_err(|error| error.to_string())?;
-    crate::fs::ensure_v2_controls_have_kdf(base)?;
-    crate::ensure_recovery_manifest_cleared(base, "_rekey.manifest")?;
-    crate::ensure_recovery_manifest_cleared(base, "_migrate.manifest")?;
-    for lock_name in ["_rekey.lock", "_migrate.lock"] {
-        if crate::fs::backing_entry_exists(&base.join(lock_name))
-            .map_err(|error| format!("inspect {lock_name}: {error}"))?
-        {
-            return Err(format!(
-                "{lock_name} exists in {display}; finish the rekey or migration before replicating"
-            ));
-        }
-    }
-    if crate::v2_migrate::migration_pending(base)? {
-        return Err(format!(
-            "a v1-to-v2 migration of {display} is pending; resume it with --migrate-v2 first"
-        ));
-    }
-    let exists = |name: &str| {
-        crate::fs::backing_entry_exists(&base.join(name))
-            .map_err(|error| format!("inspect {name}: {error}"))
-    };
-    if exists(v2::ROOT_FILE)? {
-        Ok(StoreKind::V2)
-    } else if exists("_index.age")? {
-        Ok(StoreKind::V1)
+    crate::upgrade::ensure_current_store(base, display)?;
+    crate::fs::ensure_no_head_siblings(base).map_err(|error| error.to_string())?;
+    crate::fs::ensure_controls_have_kdf(base)?;
+    let has_root = crate::fs::backing_entry_exists(&base.join(v2::ROOT_FILE))
+        .map_err(|error| format!("inspect {}: {error}", v2::ROOT_FILE))?;
+    Ok(if has_root {
+        StoreKind::Ready
     } else {
-        Ok(StoreKind::Absent)
-    }
+        StoreKind::Absent
+    })
 }
 
 fn admit(
@@ -1407,15 +1347,12 @@ fn admit(
     display: &str,
 ) -> Result<(), RemoteError> {
     match (action, kind) {
-        (_, StoreKind::V1) => Err(RemoteError::Local(format!(
-            "{display} is a v1 store; replication needs v2: run `zdrive --migrate-v2 --encrypted-dir {display}` first"
-        ))),
-        (Action::Pull, _) | (_, StoreKind::V2) => Ok(()),
+        (Action::Pull, _) | (_, StoreKind::Ready) => Ok(()),
         (_, StoreKind::PendingBootstrap) => Err(RemoteError::Local(format!(
             "an interrupted first pull left {display} incomplete; finish it with `zdrive remote pull --remote {name} --encrypted-dir {display}`"
         ))),
         (_, StoreKind::Absent) => Err(RemoteError::Local(format!(
-            "{display} holds no v2 store; mount it once to create one, or pull into an empty directory"
+            "{display} holds no store; mount it once to create one, or pull into an empty directory"
         ))),
     }
 }
@@ -1430,15 +1367,15 @@ pub(crate) fn execute(
     passphrase: &str,
     state_dir: &Path,
 ) -> Result<Summary, RemoteError> {
-    if kind != StoreKind::V2 {
+    if kind != StoreKind::Ready {
         if action != Action::Pull {
-            return Err(RemoteError::Local(format!("{display} holds no v2 store")));
+            return Err(RemoteError::Local(format!("{display} holds no store")));
         }
         return bootstrap(remote, base, display, passphrase, state_dir);
     }
     let (kdf, fingerprint) = load_kdf_with_fingerprint(base)
         .map_err(RemoteError::Local)?
-        .ok_or_else(|| RemoteError::Local(format!("{display} has a v2 root but no _kdf.json")))?;
+        .ok_or_else(|| RemoteError::Local(format!("{display} has a root but no _kdf.json")))?;
     // The exact bytes the fingerprint authenticated, not a second read.
     let kdf_bytes = match &fingerprint {
         RecoveryFingerprint::Exact { bytes } => bytes.clone(),
@@ -1450,10 +1387,10 @@ pub(crate) fn execute(
     };
     let key = try_derive_key(passphrase, &kdf).map_err(RemoteError::Local)?;
     let root = replica::read_root_bytes(base)?
-        .ok_or_else(|| RemoteError::Local(format!("{display} lost its v2 root")))?;
+        .ok_or_else(|| RemoteError::Local(format!("{display} lost its root")))?;
     replica::decode_root(&key, &root).map_err(|_| {
         RemoteError::Auth(format!(
-            "wrong passphrase: it does not open the v2 root of {display}"
+            "wrong passphrase: it does not open the root of {display}"
         ))
     })?;
     let pin = V2NamespacePin::capture(base)?;
@@ -1666,9 +1603,6 @@ pub(crate) fn gc_command(
     args: GcArgs,
     preset_passphrase: Option<String>,
 ) -> Result<Summary, String> {
-    if args.passphrase.is_some() {
-        return Err(prompt::REFUSED_PASSPHRASE_FLAG.to_string());
-    }
     let options = args.options();
     options.validate()?;
     let paths = Paths::from_env().map_err(|error| error.to_string())?;
@@ -1715,7 +1649,7 @@ pub(crate) fn gc_command(
         let base = Path::new(".");
         let display = canonical.display().to_string();
         let kind = inspect_store(base, &display)?;
-        if kind != StoreKind::V2 {
+        if kind != StoreKind::Ready {
             return Err(format!(
                 "{display} is not an initialized v2 store; omit --encrypted-dir or pass a v2 replica"
             ));
@@ -1768,9 +1702,7 @@ pub(crate) fn execute_gc(
     let report = if let Some((base, display, state_dir)) = local_store {
         let (kdf, fingerprint) = load_kdf_with_fingerprint(base)
             .map_err(RemoteError::Local)?
-            .ok_or_else(|| {
-                RemoteError::Local(format!("{display} has a v2 root but no _kdf.json"))
-            })?;
+            .ok_or_else(|| RemoteError::Local(format!("{display} has a root but no _kdf.json")))?;
         let kdf_bytes = match &fingerprint {
             RecoveryFingerprint::Exact { bytes } => bytes.clone(),
             RecoveryFingerprint::Ciphertext { .. } => {
@@ -1781,10 +1713,10 @@ pub(crate) fn execute_gc(
         };
         let key = try_derive_key(passphrase, &kdf).map_err(RemoteError::Local)?;
         let root = replica::read_root_bytes(base)?
-            .ok_or_else(|| RemoteError::Local(format!("{display} lost its v2 root")))?;
+            .ok_or_else(|| RemoteError::Local(format!("{display} lost its root")))?;
         replica::decode_root(&key, &root).map_err(|_| {
             RemoteError::Auth(format!(
-                "wrong passphrase: it does not open the v2 root of {display}"
+                "wrong passphrase: it does not open the root of {display}"
             ))
         })?;
         let pin = V2NamespacePin::capture(base)?;

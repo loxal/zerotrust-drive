@@ -372,7 +372,7 @@ mod tests {
             Some(&paths),
             "home",
             Class::Passphrase,
-            "wrong passphrase:\nit does not open the v2 root",
+            "wrong passphrase:\nit does not open the root",
         );
         assert_eq!(code, exit_code());
         let file = path(&paths, "home");
@@ -388,7 +388,7 @@ mod tests {
         let line = record.describe("home");
         assert!(
             line.ends_with(
-                "(passphrase): wrong passphrase: it does not open the v2 root; fix that, then run: zdrive service install --name home"
+                "(passphrase): wrong passphrase: it does not open the root; fix that, then run: zdrive service install --name home"
             ),
             "{line}"
         );

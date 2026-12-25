@@ -761,9 +761,7 @@ fn a_bootstrap_without_an_intact_copy_fails_closed_and_resumes() {
 
 /// The local object files of the store at `base`.
 pub(crate) fn object_files(base: &Path) -> std::collections::BTreeSet<PathBuf> {
-    let objects = v2::selected_object_directory(base)
-        .unwrap()
-        .join(v2::OBJECTS_DIRECTORY);
+    let objects = v2::namespace_directory(base).join(v2::OBJECTS_DIRECTORY);
     std::fs::read_dir(objects)
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -2351,7 +2349,7 @@ fn compacted_lineage_push_pull_bootstrap_verify_and_behind_preflight() {
     let gen5_ref = replica_a.head.generation;
 
     // Compact Replica A (G_6, keep_generations: 0) and quarantine G_1..G_5 locally!
-    let report = crate::v2::compact_v2(
+    let report = crate::v2::compact(
         &replica_a.base,
         PASSPHRASE,
         crate::v2::CompactOptions {
@@ -2367,7 +2365,7 @@ fn compacted_lineage_push_pull_bootstrap_verify_and_behind_preflight() {
 
     let preview = crate::v2::gc_preview(&replica_a.base, PASSPHRASE).unwrap();
     assert!(preview.candidate_objects >= 5);
-    let plan_id = preview.plan_id.unwrap();
+    let plan_id = preview.plan_id;
     crate::v2::gc_quarantine(&replica_a.base, PASSPHRASE, &plan_id).unwrap();
     assert!(
         !crate::v2::replica::object_exists(&replica_a.base, &replica_a.pin, &gen5_ref).unwrap(),
@@ -2405,7 +2403,6 @@ fn compacted_lineage_push_pull_bootstrap_verify_and_behind_preflight() {
         "fresh bootstrap at G_7 must not download pre-checkpoint G_5"
     );
     let gc_c = crate::v2::gc_preview(&replica_c.base, PASSPHRASE).unwrap();
-    assert!(gc_c.is_v2);
     assert_eq!(gc_c.candidate_objects, 0);
 
     // `remote verify` (shallow and full) passes cleanly on compacted lineage!

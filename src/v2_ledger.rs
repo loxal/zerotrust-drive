@@ -8,7 +8,7 @@
 //! moved non-destructively via descriptor-relative atomic `renameat_noreplace` into
 //! `<ns>/ledger/archive/seg-<seq:020>-<id>/`. No evidence file is ever unlinked.
 //!
-//! Offline `--compact-v2` optionally publishes a portable `OriginCheckpoint`
+//! Offline `--compact` optionally publishes a portable `OriginCheckpoint`
 //! generation (`previous: None`, `origin: None`, `checkpoint: Some(...)`) reusing the
 //! current index object, then folds all completed evidence transactions into the
 //! ledger. An optional replica-local `retained_prior_window` stored in `_tip.age`
@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use super::*;
 use crate::crypto::{
-    RecoveryFingerprint, V1_CIPHERTEXT_OVERHEAD, ciphertext_bytes_fingerprint, decrypt_bytes_owned,
+    CIPHERTEXT_OVERHEAD, RecoveryFingerprint, ciphertext_bytes_fingerprint, decrypt_bytes_owned,
     encrypt_bytes, load_kdf_with_fingerprint, try_derive_key,
 };
 use crate::fault::{self, DurabilityEvent};
@@ -41,9 +41,9 @@ const LEDGER_MANIFEST_READY_PREFIX: &str = "_z2-ledger-manifest-";
 const LEDGER_VERSION: u32 = 1;
 const LEDGER_MANIFEST_VERSION: u32 = 1;
 const MAX_LEDGER_SEGMENT_CIPHERTEXT: u64 = 16 * 1024 * 1024;
-const MAX_LEDGER_TIP_CIPHERTEXT: u64 = MAX_METADATA_OBJECT + V1_CIPHERTEXT_OVERHEAD;
+const MAX_LEDGER_TIP_CIPHERTEXT: u64 = MAX_METADATA_OBJECT + CIPHERTEXT_OVERHEAD;
 const MAX_LEDGER_MANIFEST_CIPHERTEXT: u64 = MAX_MANIFEST_CIPHERTEXT;
-const MAX_LEDGER_ARCHIVED_MARKER_CIPHERTEXT: u64 = MAX_METADATA_OBJECT + V1_CIPHERTEXT_OVERHEAD;
+const MAX_LEDGER_ARCHIVED_MARKER_CIPHERTEXT: u64 = MAX_METADATA_OBJECT + CIPHERTEXT_OVERHEAD;
 const MAX_LEDGER_SEGMENT_TRANSACTIONS: usize = 16_384;
 const EVIDENCE_AUTO_FOLD_THRESHOLD: usize = 4_096;
 pub(super) const AUTO_FOLD_BATCH_TRANSACTIONS: usize = 1_500;
@@ -136,7 +136,7 @@ pub(crate) struct EvidenceLedgerTip {
     /// Active lineage origin when this tip was recorded (`G_1` or `G_ckpt`).
     pub(crate) active_origin: ObjectRef,
     pub(crate) active_origin_number: u64,
-    /// Optional replica-local retention floor (from `--compact-v2 --keep-generations N`).
+    /// Optional replica-local retention floor (from `--compact --keep-generations N`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) retained_prior_window: Option<RetainedPriorWindow>,
 }
@@ -421,7 +421,7 @@ pub(super) fn ledger_exists(
             pin.verify(base_path)?;
             pin.namespace_path.clone()
         }
-        None => selected_object_directory(base_path)?,
+        None => namespace_directory(base_path),
     };
     backing_entry_exists(&ns_path.join(LEDGER_DIRECTORY))
 }
@@ -1277,7 +1277,7 @@ fn publish_ledger_tip_update(
 /// Collects the set of committed generations currently reachable in local
 /// `<ns>/objects/` starting from `current.generation`, walking across local
 /// `OriginCheckpoint.prior_head` pointers so pre-checkpoint transactions still
-/// sitting in `<ns>/evidence/` can be folded during `--compact-v2`.
+/// sitting in `<ns>/evidence/` can be folded during `--compact`.
 fn collect_local_committed_generations(
     base_path: &Path,
     key: &[u8; 32],
@@ -1321,7 +1321,7 @@ fn collect_local_committed_generations(
 /// authenticated `normal-<tx>-*` transactions whose `new_generation` belongs to
 /// `committed_generations` and `generation_number <= current.number`.
 /// Fails closed if any entry in `<ns>/evidence/` is non-UTF-8, untrusted,
-/// unexpected (other than recognized `migration-*`), or malformed.
+/// unexpected, or malformed.
 fn collect_foldable_transactions(
     base_path: &Path,
     key: &[u8; 32],
@@ -1343,9 +1343,6 @@ fn collect_foldable_transactions(
             return Err(io_invalid(format!(
                 "v2 evidence directory contains untrusted artifact {name:?}; refusing to fold"
             )));
-        }
-        if name.starts_with("migration-") {
-            return Ok(());
         }
         if let Some(rest) = name.strip_prefix("exchange-probe-")
             && let Some(hex_part) = rest.strip_suffix("-a").or_else(|| rest.strip_suffix("-b"))
@@ -1741,7 +1738,7 @@ pub(super) fn fold_completed_evidence_with_pin(
             };
             let plaintext = serde_json::to_vec(&seg)
                 .map_err(|e| io_invalid(format!("serialize v2 ledger segment: {e}")))?;
-            let max_plain = MAX_LEDGER_SEGMENT_CIPHERTEXT - V1_CIPHERTEXT_OVERHEAD;
+            let max_plain = MAX_LEDGER_SEGMENT_CIPHERTEXT - CIPHERTEXT_OVERHEAD;
             if plaintext.len() as u64 <= max_plain {
                 let aad = ledger_segment_aad(seg_seq, &segment_id);
                 let ciphertext =
@@ -2078,9 +2075,9 @@ pub(super) fn audit_ledger_for_gc(
     base_path: &Path,
     key: &[u8; 32],
     kdf_fingerprint: &RecoveryFingerprint,
-    budget: &mut crate::v2_migrate::GcScanBudget,
+    budget: &mut gc::GcScanBudget,
 ) -> std::io::Result<(Option<EvidenceLedgerTip>, Vec<gc::FileIdentity>)> {
-    let ns_path = selected_object_directory(base_path)?;
+    let ns_path = namespace_directory(base_path);
     if !backing_entry_exists(&ns_path.join(LEDGER_DIRECTORY))? {
         return Ok((None, Vec::new()));
     }
@@ -2093,7 +2090,7 @@ fn audit_ledger_inner(
     key: &[u8; 32],
     kdf_fingerprint: &RecoveryFingerprint,
     namespace_pin: Option<&V2NamespacePin>,
-    budget: &mut Option<&mut crate::v2_migrate::GcScanBudget>,
+    budget: &mut Option<&mut gc::GcScanBudget>,
     collect_anchors: bool,
 ) -> std::io::Result<(Option<EvidenceLedgerTip>, Vec<gc::FileIdentity>)> {
     let ns_path = match namespace_pin {
@@ -2101,7 +2098,7 @@ fn audit_ledger_inner(
             pin.verify(base_path)?;
             pin.namespace_path.clone()
         }
-        None => selected_object_directory(base_path)?,
+        None => namespace_directory(base_path),
     };
     let ledger_path = ns_path.join(LEDGER_DIRECTORY);
     let ledger_meta = fs::symlink_metadata(&ledger_path)?;
@@ -2109,9 +2106,7 @@ fn audit_ledger_inner(
         return Err(io_invalid("v2 ledger path is not a real directory"));
     }
 
-    let charge = |budget: &mut Option<&mut crate::v2_migrate::GcScanBudget>,
-                  ctx: &str|
-     -> std::io::Result<()> {
+    let charge = |budget: &mut Option<&mut gc::GcScanBudget>, ctx: &str| -> std::io::Result<()> {
         if let Some(b) = budget.as_deref_mut() {
             b.charge(ctx).map_err(io_invalid)?;
         }
@@ -2639,7 +2634,7 @@ fn walk_retention_floor(
     })
 }
 
-/// Offline v2 compaction (`--compact-v2`):
+/// Offline v2 compaction (`--compact`):
 /// 1. Recovers any interrupted ledger or normal-write transaction (with unbounded
 ///    evidence scan so stores exceeding `MAX_EVIDENCE_ENTRIES` can be rescued).
 /// 2. Verifies no active unrestored GC quarantine exists and checks locally
@@ -2650,7 +2645,7 @@ fn walk_retention_floor(
 /// 4. Phase 2: folds all completed `normal-<tx>-*` evidence into the hash-chained
 ///    authenticated evidence ledger and moves retired files into
 ///    `<ns>/ledger/archive/seg-*/` without unlinking.
-pub(crate) fn compact_v2(
+pub(crate) fn compact(
     base_path: &Path,
     passphrase: &str,
     options: CompactOptions,
@@ -2664,8 +2659,7 @@ pub(crate) fn compact_v2(
     if options.evidence_only && options.keep_generations > 0 {
         return Err("--evidence-only cannot be combined with --keep-generations".to_string());
     }
-    crate::fs::ensure_no_index_siblings(base_path).map_err(|e| e.to_string())?;
-    crate::fs::ensure_unambiguous_format_heads(base_path).map_err(|e| e.to_string())?;
+    crate::fs::ensure_no_head_siblings(base_path).map_err(|e| e.to_string())?;
     if !backing_entry_exists(&base_path.join(ROOT_FILE))
         .map_err(|e| format!("inspect v2 root: {e}"))?
     {
@@ -2682,7 +2676,7 @@ pub(crate) fn compact_v2(
     gc::ensure_no_active_gc_for_compaction(base_path, &key).map_err(|e| e.to_string())?;
 
     // Recover any interrupted ledger or normal-write transaction using unbounded
-    // evidence scan so an over-cap store can be rescued by `--compact-v2`.
+    // evidence scan so an over-cap store can be rescued by `--compact`.
     let mut validated_objects = ValidatedObjectCache::new();
     recover_with_optional_pin_inner(
         base_path,
@@ -2695,24 +2689,6 @@ pub(crate) fn compact_v2(
     .map_err(|e| e.to_string())?;
 
     let (_, mut current) = load_with_pin(base_path, &key, &pin).map_err(|e| e.to_string())?;
-
-    if backing_entry_exists(&base_path.join("_index.age"))
-        .map_err(|e| format!("inspect v1 index: {e}"))?
-    {
-        let valid = crate::v2_migrate::validate_completed_migration_evidence_with_pin(
-            base_path,
-            &key,
-            &kdf_fingerprint,
-            &current,
-            &pin,
-        )?;
-        if !valid {
-            return Err(
-                "simultaneous v1 and v2 heads lack authenticated completed-migration evidence"
-                    .to_string(),
-            );
-        }
-    }
 
     // Remote-safety preflight (pure local read of XDG state; zero network calls).
     if !options.evidence_only && !options.allow_behind_remote {
@@ -2999,7 +2975,7 @@ mod tests {
     }
 
     fn collect_normal_evidence_bytes(dir: &Path) -> BTreeMap<String, Vec<u8>> {
-        let ns = selected_object_directory(dir).unwrap();
+        let ns = namespace_directory(dir);
         let mut found = BTreeMap::new();
         let ev_dir = ns.join(EVIDENCE_DIRECTORY);
         if ev_dir.exists() {
@@ -3392,7 +3368,7 @@ mod tests {
         let _cap = evidence_entry_limit_override::Guard::set(12);
 
         let mut state: Option<CommitState> = None;
-        let ns = selected_object_directory(&dir).unwrap();
+        let ns = namespace_directory(&dir);
         let evidence_dir = ns.join(EVIDENCE_DIRECTORY);
 
         for i in 1..=10u64 {
@@ -3465,7 +3441,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_v2_evidence_only_rescues_over_cap_store() {
+    fn evidence_only_compaction_rescues_over_cap_store() {
         let (dir, key, kdf_fp) = setup_store("rescue-over-cap");
         let pin = V2NamespacePin::capture(&dir).unwrap();
 
@@ -3489,8 +3465,8 @@ mod tests {
                 .unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EFBIG));
 
-        // Rescue with compact_v2(evidence_only: true).
-        let report = compact_v2(
+        // Rescue with compact(evidence_only: true).
+        let report = compact(
             &dir,
             PASSPHRASE,
             CompactOptions {
@@ -3550,7 +3526,7 @@ mod tests {
             &pin,
         )
         .unwrap();
-        compact_v2(
+        compact(
             &dir,
             PASSPHRASE,
             CompactOptions {
@@ -3571,7 +3547,7 @@ mod tests {
             &pin,
         )
         .unwrap();
-        compact_v2(
+        compact(
             &dir,
             PASSPHRASE,
             CompactOptions {
@@ -3582,14 +3558,14 @@ mod tests {
         )
         .unwrap();
 
-        let ns = selected_object_directory(&dir).unwrap();
+        let ns = namespace_directory(&dir);
         let ledger_dir = ns.join(LEDGER_DIRECTORY);
 
         // Case 1: corrupt `_tip.age`.
         {
             let copy = test_dir("tamper-tip");
             copy_tree(&dir, &copy);
-            let copy_ns = selected_object_directory(&copy).unwrap();
+            let copy_ns = namespace_directory(&copy);
             let tip_path = copy_ns.join(LEDGER_DIRECTORY).join(LEDGER_TIP_FILE);
             let mut bytes = fs::read(&tip_path).unwrap();
             bytes[0] ^= 0xff;
@@ -3603,7 +3579,7 @@ mod tests {
         {
             let copy = test_dir("tamper-seg");
             copy_tree(&dir, &copy);
-            let copy_ns = selected_object_directory(&copy).unwrap();
+            let copy_ns = namespace_directory(&copy);
             let segs = copy_ns
                 .join(LEDGER_DIRECTORY)
                 .join(LEDGER_SEGMENTS_DIRECTORY);
@@ -3627,7 +3603,7 @@ mod tests {
         {
             let copy = test_dir("tamper-missing-marker");
             copy_tree(&dir, &copy);
-            let copy_ns = selected_object_directory(&copy).unwrap();
+            let copy_ns = namespace_directory(&copy);
             let segs = copy_ns
                 .join(LEDGER_DIRECTORY)
                 .join(LEDGER_SEGMENTS_DIRECTORY);
@@ -3649,7 +3625,7 @@ mod tests {
         {
             let copy = test_dir("tamper-unexpected");
             copy_tree(&dir, &copy);
-            let copy_ns = selected_object_directory(&copy).unwrap();
+            let copy_ns = namespace_directory(&copy);
             let rogue = copy_ns.join(LEDGER_DIRECTORY).join("rogue.txt");
             fs::write(&rogue, b"unexpected").unwrap();
             let copy_pin = V2NamespacePin::capture(&copy).unwrap();
@@ -3669,7 +3645,7 @@ mod tests {
         {
             let copy = test_dir("tamper-duplicate");
             copy_tree(&dir, &copy);
-            let copy_ns = selected_object_directory(&copy).unwrap();
+            let copy_ns = namespace_directory(&copy);
             let arch_root = copy_ns
                 .join(LEDGER_DIRECTORY)
                 .join(LEDGER_ARCHIVE_DIRECTORY);
@@ -3812,7 +3788,7 @@ mod tests {
     }
 
     #[test]
-    fn every_compact_v2_checkpoint_recovers_and_converges() {
+    fn every_compaction_checkpoint_recovers_and_converges() {
         let (base, key, kdf_fp) = setup_store("compact-crash-base");
         let base_pin = V2NamespacePin::capture(&base).unwrap();
 
@@ -3841,7 +3817,7 @@ mod tests {
         let probe = test_dir("compact-crash-probe");
         copy_tree(&base, &probe);
         let recorder = FaultInjectionGuard::record();
-        let report = compact_v2(
+        let report = compact(
             &probe,
             PASSPHRASE,
             CompactOptions {
@@ -3857,7 +3833,7 @@ mod tests {
         drop(recorder);
         assert!(
             checkpoints.len() >= 30,
-            "expected rich durability trace for compact_v2, got {}",
+            "expected rich durability trace for compact, got {}",
             checkpoints.len()
         );
         fs::remove_dir_all(probe).unwrap();
@@ -3866,7 +3842,7 @@ mod tests {
             let trial = test_dir(&format!("compact-crash-{cp}"));
             copy_tree(&base, &trial);
             let guard = FaultInjectionGuard::fail_at(cp);
-            let err = compact_v2(
+            let err = compact(
                 &trial,
                 PASSPHRASE,
                 CompactOptions {
@@ -3883,8 +3859,8 @@ mod tests {
                 checkpoints[cp - 1]
             );
 
-            // Re-running compact_v2 MUST recover and converge cleanly!
-            let resumed = compact_v2(
+            // Re-running compact MUST recover and converge cleanly!
+            let resumed = compact(
                 &trial,
                 PASSPHRASE,
                 CompactOptions {
@@ -3895,7 +3871,7 @@ mod tests {
             )
             .unwrap_or_else(|e| {
                 panic!(
-                    "compact_v2 resume failed after checkpoint {cp} ({:?}): {e}",
+                    "compact resume failed after checkpoint {cp} ({:?}): {e}",
                     checkpoints[cp - 1]
                 )
             });
@@ -3929,8 +3905,8 @@ mod tests {
                 );
             }
 
-            // Second compact_v2 must be a clean no-op (no duplicate checkpoint generation).
-            let second = compact_v2(
+            // Second compact must be a clean no-op (no duplicate checkpoint generation).
+            let second = compact(
                 &trial,
                 PASSPHRASE,
                 CompactOptions {

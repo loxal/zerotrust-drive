@@ -6,9 +6,8 @@
 //! A read-only preview authenticates every strong root and the complete object
 //! graph first. An explicitly confirmed operation can then move only proven
 //! unreachable objects into a plan-bound quarantine, and restore can return
-//! them. Destructive physical reclaim is disabled because current platforms
-//! provide no race-free exclusive-mutation primitive; `--gc-v2-purge`
-//! authenticates the plan and refuses without modifying the store.
+//! them. The collector never deletes an object: current platforms provide no
+//! race-free exclusive-mutation primitive for a physical reclaim.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -23,18 +22,14 @@ use serde::{Deserialize, Serialize};
 
 use super::*;
 use crate::crypto::{RecoveryFingerprint, load_kdf_with_fingerprint, try_derive_key};
-use crate::fs::{InodeKind, backing_entry_exists, validate_disk_index_v2};
+use crate::fs::{InodeKind, backing_entry_exists, validate_disk_index};
 
-const GC_VERSION_V1: u32 = 1;
-const GC_VERSION_V2: u32 = 2;
+const GC_VERSION: u32 = 2;
 const GC_DIRECTORY: &str = "gc";
 const GC_QUARANTINE_DIRECTORY: &str = "quarantine";
-const GC_PURGE_TOMBSTONE_DIRECTORY: &str = "purge-tombstones";
 const GC_PLAN_FILE: &str = "plan.age";
 const GC_QUARANTINE_COMPLETE_FILE: &str = "quarantine.complete.age";
 const GC_RESTORE_COMPLETE_FILE: &str = "restore.complete.age";
-const GC_PURGE_INTENT_FILE: &str = "purge.intent.age";
-const GC_PURGE_COMPLETE_FILE: &str = "purge.complete.age";
 const GC_STAGE_PREFIX: &str = "gc-stage-";
 const GC_STAGE_SUFFIX: &str = ".pending";
 const GC_PLAN_AAD_PREFIX: &[u8] = b"zerotrust-drive\0v2\0gc-plan\0";
@@ -49,6 +44,51 @@ const GC_SCAN_CHUNK_OBJECTS: usize = 65_536;
 const MAX_GC_PLAN_CANDIDATES: usize = 50_000;
 /// Maximum unidentified object records embedded verbatim in one plan (remainder still covered by digest).
 const MAX_GC_PLAN_UNIDENTIFIED_LISTED: usize = 50_000;
+/// Maximum control and evidence entries one scan may enumerate.
+const MAX_GC_SCAN_ENTRIES: usize = 250_000;
+
+pub(super) struct GcScanBudget {
+    consumed: usize,
+    maximum: usize,
+    enforce_objects: bool,
+}
+
+impl GcScanBudget {
+    pub(super) fn production() -> Self {
+        Self {
+            consumed: 0,
+            maximum: MAX_GC_SCAN_ENTRIES,
+            enforce_objects: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_limit(maximum: usize) -> Self {
+        Self {
+            consumed: 0,
+            maximum,
+            enforce_objects: true,
+        }
+    }
+
+    pub(super) fn charge(&mut self, context: &str) -> Result<(), String> {
+        if self.consumed >= self.maximum {
+            return Err(format!(
+                "{context} exceeds the shared fail-closed GC scan limit of {} entries",
+                self.maximum
+            ));
+        }
+        self.consumed += 1;
+        Ok(())
+    }
+
+    pub(super) fn charge_object(&mut self, context: &str) -> Result<(), String> {
+        if !self.enforce_objects {
+            return Ok(());
+        }
+        self.charge(context)
+    }
+}
 
 #[cfg(test)]
 mod gc_scan_chunk_override {
@@ -155,7 +195,7 @@ impl GcControlKind {
     fn maximum_ciphertext_len(self) -> u64 {
         match self {
             Self::Plan => MAX_GC_PLAN_CIPHERTEXT,
-            Self::Quarantine | Self::Restore => MAX_METADATA_OBJECT + V1_CIPHERTEXT_OVERHEAD,
+            Self::Quarantine | Self::Restore => MAX_METADATA_OBJECT + CIPHERTEXT_OVERHEAD,
         }
     }
 }
@@ -193,25 +233,14 @@ struct InventoryDigestSummary {
 #[serde(deny_unknown_fields)]
 struct GcPlanCore {
     format_version: u32,
-    /// Legacy plans included the machine-local absolute backing path in their
-    /// authenticated identity. Keep accepting that field, but omit it from new
-    /// plans so an exact store can be relocated without invalidating GC
-    /// evidence.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    canonical_drive_path: Option<String>,
     object_namespace: String,
     kdf_fingerprint: RecoveryFingerprint,
     anchors: Vec<FileIdentity>,
-    /// Populated ONLY in `gc_version == 1`; empty & omitted in `gc_version == 2`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    objects: Vec<ObjectIdentity>,
     /// Exact batch of candidates moved by this plan (up to `MAX_GC_PLAN_CANDIDATES`).
     candidates: Vec<ObjectIdentity>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     preserved_unidentified: Vec<ObjectIdentity>,
-    /// Present ONLY in `gc_version == 2`; omitted in `gc_version == 1`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    inventory_summary: Option<InventoryDigestSummary>,
+    inventory_summary: InventoryDigestSummary,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,8 +261,7 @@ struct GcMarker {
 
 #[derive(Clone, Debug)]
 pub(crate) struct GcPreview {
-    pub(crate) is_v2: bool,
-    pub(crate) plan_id: Option<String>,
+    pub(crate) plan_id: String,
     pub(crate) reachable_objects: usize,
     pub(crate) candidate_objects: usize,
     pub(crate) candidate_bytes: u64,
@@ -518,7 +546,7 @@ impl<'a> GraphWalker<'a> {
                 let index: DiskIndex = serde_json::from_slice(&bytes).map_err(|error| {
                     io_invalid(format!("parse authenticated v2 index: {error}"))
                 })?;
-                validate_disk_index_v2(&index).map_err(io_invalid)?;
+                validate_disk_index(&index).map_err(io_invalid)?;
                 for entry in index
                     .inodes
                     .values()
@@ -567,7 +595,7 @@ impl<'a> GraphWalker<'a> {
         ] {
             let max_ciphertext = kind
                 .max_plaintext_len()
-                .checked_add(V1_CIPHERTEXT_OVERHEAD)
+                .checked_add(CIPHERTEXT_OVERHEAD)
                 .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EFBIG))?;
             if ciphertext.len() as u64 > max_ciphertext {
                 continue;
@@ -807,9 +835,9 @@ fn for_each_object_streaming(
 /// charge `budget.charge_object(...)`, and build a 256-bin prefix histogram.
 fn validate_namespace_and_histogram(
     base_path: &Path,
-    budget: &mut crate::v2_migrate::GcScanBudget,
+    budget: &mut GcScanBudget,
 ) -> std::io::Result<(String, PathBuf, [usize; 256])> {
-    let namespace = selected_object_directory(base_path)?;
+    let namespace = namespace_directory(base_path);
     let namespace_name = namespace
         .file_name()
         .and_then(|value| value.to_str())
@@ -869,7 +897,7 @@ fn validate_namespace_and_histogram(
 #[cfg(test)]
 fn inventory_objects(
     base_path: &Path,
-    budget: &mut crate::v2_migrate::GcScanBudget,
+    budget: &mut GcScanBudget,
 ) -> std::io::Result<(String, BTreeMap<[u8; 16], ObjectIdentity>)> {
     let (namespace_name, objects, histogram) = validate_namespace_and_histogram(base_path, budget)?;
     let mut inventory = BTreeMap::new();
@@ -914,7 +942,7 @@ fn push_manifest_roots(manifest: &WriteManifest, roots: &mut Vec<ObjectRef>) {
 fn scan_staging_roots(
     base_path: &Path,
     key: &[u8; 32],
-    budget: &mut crate::v2_migrate::GcScanBudget,
+    budget: &mut GcScanBudget,
     anchors: &mut Vec<FileIdentity>,
     generation_roots: &mut Vec<ObjectRef>,
 ) -> std::io::Result<()> {
@@ -928,10 +956,8 @@ fn scan_staging_roots(
                 "backing directory contains non-UTF-8 conflict evidence",
             ));
         };
-        let root_ready = valid_transaction_name(&name, ROOT_READY_PREFIX, ".ready")
-            || valid_transaction_name(&name, LEGACY_ROOT_READY_PREFIX, ".ready");
-        let manifest_ready = valid_transaction_name(&name, MANIFEST_READY_PREFIX, ".ready")
-            || valid_transaction_name(&name, LEGACY_MANIFEST_READY_PREFIX, ".ready");
+        let root_ready = valid_transaction_name(&name, ROOT_READY_PREFIX, ".ready");
+        let manifest_ready = valid_transaction_name(&name, MANIFEST_READY_PREFIX, ".ready");
         if root_ready {
             let (identity, ciphertext) =
                 file_identity(base_path, &entry.path(), MAX_ROOT_CIPHERTEXT)?;
@@ -943,13 +969,7 @@ fn scan_staging_roots(
             anchors.push(identity);
             let manifest = decode_manifest_ciphertext(key, ciphertext)?;
             push_manifest_roots(&manifest, generation_roots);
-        } else if name.starts_with(ROOT_READY_PREFIX)
-            || name.starts_with(LEGACY_ROOT_READY_PREFIX)
-            || name.starts_with(MANIFEST_READY_PREFIX)
-            || name.starts_with(LEGACY_MANIFEST_READY_PREFIX)
-            || name.starts_with("_z2-migration-")
-            || name.starts_with("._z2-migration-")
-        {
+        } else if name.starts_with(ROOT_READY_PREFIX) || name.starts_with(MANIFEST_READY_PREFIX) {
             return Err(io_invalid(format!(
                 "unsupported or conflicted v2 staging evidence {name:?}; preserving it"
             )));
@@ -988,16 +1008,15 @@ fn evidence_kind(name: &str) -> Option<&'static str> {
 fn scan_evidence_roots(
     base_path: &Path,
     key: &[u8; 32],
-    budget: &mut crate::v2_migrate::GcScanBudget,
-    authenticated_migration_evidence: &HashSet<PathBuf>,
+    budget: &mut GcScanBudget,
     anchors: &mut Vec<FileIdentity>,
     generation_roots: &mut Vec<ObjectRef>,
 ) -> std::io::Result<()> {
-    let evidence = selected_object_directory(base_path)?.join(EVIDENCE_DIRECTORY);
+    let evidence = namespace_directory(base_path).join(EVIDENCE_DIRECTORY);
     for entry in fs::read_dir(&evidence)? {
         let entry = entry?;
         budget
-            .charge("normal-write and migration evidence inventory")
+            .charge("normal-write evidence inventory")
             .map_err(io_invalid)?;
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             return Err(io_invalid(
@@ -1008,9 +1027,6 @@ fn scan_evidence_roots(
             return Err(io_invalid(format!(
                 "v2 evidence contains untrusted artifact {name:?}; preserving every object"
             )));
-        }
-        if authenticated_migration_evidence.contains(&entry.path()) {
-            continue;
         }
         let Some(kind) = evidence_kind(&name) else {
             return Err(io_invalid(format!(
@@ -1099,7 +1115,7 @@ impl std::io::Write for GcPlanSizeLimiter {
 
 fn ensure_plan_fits(plan: &GcPlan) -> std::io::Result<()> {
     let maximum = MAX_GC_PLAN_CIPHERTEXT
-        .checked_sub(V1_CIPHERTEXT_OVERHEAD)
+        .checked_sub(CIPHERTEXT_OVERHEAD)
         .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EFBIG))?;
     let mut limiter = GcPlanSizeLimiter {
         written: 0,
@@ -1120,7 +1136,7 @@ fn collect_live_walk(
     kdf_fingerprint: &RecoveryFingerprint,
     resume_plan_id: Option<&str>,
 ) -> std::io::Result<LiveWalk> {
-    let mut scan_budget = crate::v2_migrate::GcScanBudget::production();
+    let mut scan_budget = GcScanBudget::production();
     collect_live_walk_with_budget(
         base_path,
         key,
@@ -1135,7 +1151,7 @@ fn collect_live_walk_with_budget(
     key: &[u8; 32],
     kdf_fingerprint: &RecoveryFingerprint,
     resume_plan_id: Option<&str>,
-    scan_budget: &mut crate::v2_migrate::GcScanBudget,
+    scan_budget: &mut GcScanBudget,
 ) -> std::io::Result<LiveWalk> {
     if backing_entry_exists(&base_path.join(WRITE_MANIFEST))? {
         return Err(io_invalid(
@@ -1149,7 +1165,6 @@ fn collect_live_walk_with_budget(
 
     let mut anchors = Vec::new();
     let mut generation_roots = Vec::new();
-    let mut migration_file_roots = Vec::new();
 
     anchors.extend(ledger_anchors);
 
@@ -1159,16 +1174,6 @@ fn collect_live_walk_with_budget(
     anchors.push(root_identity);
     generation_roots.push(decode_root_bytes(key, root_ciphertext)?);
     let (_, current) = load(base_path, key)?;
-    let migration = crate::v2_migrate::gc_completed_evidence_roots(
-        base_path,
-        key,
-        kdf_fingerprint,
-        &current,
-        scan_budget,
-    )
-    .map_err(io_invalid)?;
-    let authenticated_migration_evidence: HashSet<_> =
-        migration.anchor_paths.iter().cloned().collect();
     scan_staging_roots(
         base_path,
         key,
@@ -1180,16 +1185,9 @@ fn collect_live_walk_with_budget(
         base_path,
         key,
         scan_budget,
-        &authenticated_migration_evidence,
         &mut anchors,
         &mut generation_roots,
     )?;
-    generation_roots.extend(migration.generations);
-    migration_file_roots.extend(migration.file_roots);
-    for path in migration.anchor_paths {
-        let (identity, _) = file_identity(base_path, &path, MAX_INDEX_CIPHERTEXT)?;
-        anchors.push(identity);
-    }
     anchors.extend(audit_gc_operations_with_budget(
         base_path,
         key,
@@ -1209,10 +1207,6 @@ fn collect_live_walk_with_budget(
     for generation in generation_roots {
         walker.walk_live(generation, ExpectedObject::Generation)?;
     }
-    for (file_root, size) in migration_file_roots {
-        walker.walk_live(file_root, ExpectedObject::FileRoot(size))?;
-    }
-
     // Verify ledger tip lineage matches the canonical store root and honor
     // any replica-local retention window from `_tip.age`.
     if let Some(tip) = ledger_tip {
@@ -1377,18 +1371,16 @@ fn scan_v2_with_context(
 
     let core = GcPlanCore {
         format_version: FORMAT_VERSION,
-        canonical_drive_path: None,
         object_namespace,
         kdf_fingerprint: kdf_fingerprint.clone(),
         anchors,
-        objects: Vec::new(),
         candidates,
         preserved_unidentified,
-        inventory_summary: Some(summary),
+        inventory_summary: summary,
     };
     let id = plan_id(&core)?;
     let plan = GcPlan {
-        gc_version: GC_VERSION_V2,
+        gc_version: GC_VERSION,
         plan_id: id,
         core,
     };
@@ -1414,92 +1406,43 @@ fn load_key(base_path: &Path, passphrase: &str) -> Result<([u8; 32], RecoveryFin
     Ok((key, fingerprint))
 }
 
-fn scan_for_command(base_path: &Path, passphrase: &str) -> Result<Option<Scan>, String> {
-    crate::fs::ensure_no_index_siblings(base_path).map_err(|error| error.to_string())?;
-    crate::fs::ensure_unambiguous_format_heads(base_path).map_err(|error| error.to_string())?;
-    let root_exists = backing_entry_exists(&base_path.join(ROOT_FILE))
-        .map_err(|error| format!("inspect v2 root: {error}"))?;
-    if !root_exists {
-        if backing_entry_exists(&base_path.join("_index.age"))
-            .map_err(|error| format!("inspect v1 index: {error}"))?
-        {
-            return Ok(None);
-        }
-        return Err("no v1 or v2 drive head exists".to_string());
+fn scan_for_command(base_path: &Path, passphrase: &str) -> Result<Scan, String> {
+    crate::fs::ensure_no_head_siblings(base_path).map_err(|error| error.to_string())?;
+    if !backing_entry_exists(&base_path.join(ROOT_FILE))
+        .map_err(|error| format!("inspect the store root: {error}"))?
+    {
+        return Err("no store root exists; there is nothing to clean up".to_string());
     }
     let (key, kdf_fingerprint) = load_key(base_path, passphrase)?;
-    scan_v2(base_path, &key, &kdf_fingerprint)
-        .map(Some)
-        .map_err(|error| error.to_string())
+    scan_v2(base_path, &key, &kdf_fingerprint).map_err(|error| error.to_string())
 }
 
 fn preview_from_plan(plan: GcPlan) -> GcPreview {
-    let candidate_bytes = plan
-        .core
-        .candidates
-        .iter()
-        .map(|candidate| candidate.ciphertext_len)
-        .sum();
-    let candidate_names: Vec<String> = plan
-        .core
-        .candidates
-        .iter()
-        .map(|candidate| object_name(&candidate.reference.id))
-        .collect();
-    let preserved_unidentified_names: Vec<String> = plan
-        .core
-        .preserved_unidentified
-        .iter()
-        .map(|object| object_name(&object.reference.id))
-        .collect();
-    let (
-        reachable_objects,
-        total_candidate_objects,
-        total_candidate_bytes,
-        preserved_unidentified_objects,
-        preserved_unidentified_bytes,
-    ) = match &plan.core.inventory_summary {
-        Some(summary) => (
-            summary.protected_object_count as usize,
-            summary.total_candidate_objects,
-            summary.total_candidate_bytes,
-            summary.preserved_unidentified_count as usize,
-            summary.preserved_unidentified_bytes,
-        ),
-        None => {
-            let preserved_bytes = plan
-                .core
-                .preserved_unidentified
-                .iter()
-                .map(|object| object.ciphertext_len)
-                .sum();
-            let reachable = plan
-                .core
-                .objects
-                .len()
-                .saturating_sub(candidate_names.len() + preserved_unidentified_names.len());
-            (
-                reachable,
-                candidate_names.len() as u64,
-                candidate_bytes,
-                preserved_unidentified_names.len(),
-                preserved_bytes,
-            )
-        }
+    let names = |objects: &[ObjectIdentity]| -> Vec<String> {
+        objects
+            .iter()
+            .map(|object| object_name(&object.reference.id))
+            .collect()
     };
-    let has_more_candidates = total_candidate_objects > candidate_names.len() as u64;
+    let candidate_names = names(&plan.core.candidates);
+    let preserved_unidentified_names = names(&plan.core.preserved_unidentified);
+    let summary = plan.core.inventory_summary;
     GcPreview {
-        is_v2: true,
-        plan_id: Some(plan.plan_id),
-        reachable_objects,
+        plan_id: plan.plan_id,
+        reachable_objects: summary.protected_object_count as usize,
         candidate_objects: candidate_names.len(),
-        candidate_bytes,
-        total_candidate_objects,
-        total_candidate_bytes,
-        has_more_candidates,
+        candidate_bytes: plan
+            .core
+            .candidates
+            .iter()
+            .map(|candidate| candidate.ciphertext_len)
+            .sum(),
+        total_candidate_objects: summary.total_candidate_objects,
+        total_candidate_bytes: summary.total_candidate_bytes,
+        has_more_candidates: summary.total_candidate_objects > candidate_names.len() as u64,
         candidate_names,
-        preserved_unidentified_objects,
-        preserved_unidentified_bytes,
+        preserved_unidentified_objects: summary.preserved_unidentified_count as usize,
+        preserved_unidentified_bytes: summary.preserved_unidentified_bytes,
         preserved_unidentified_names,
     }
 }
@@ -1511,23 +1454,7 @@ fn preview_from_scan(scan: Scan) -> GcPreview {
 }
 
 pub(crate) fn gc_preview(base_path: &Path, passphrase: &str) -> Result<GcPreview, String> {
-    match scan_for_command(base_path, passphrase)? {
-        Some(scan) => Ok(preview_from_scan(scan)),
-        None => Ok(GcPreview {
-            is_v2: false,
-            plan_id: None,
-            reachable_objects: 0,
-            candidate_objects: 0,
-            candidate_bytes: 0,
-            total_candidate_objects: 0,
-            total_candidate_bytes: 0,
-            has_more_candidates: false,
-            candidate_names: Vec::new(),
-            preserved_unidentified_objects: 0,
-            preserved_unidentified_bytes: 0,
-            preserved_unidentified_names: Vec::new(),
-        }),
-    }
+    scan_for_command(base_path, passphrase).map(preview_from_scan)
 }
 
 fn validate_plan_id(value: &str) -> std::io::Result<()> {
@@ -1559,7 +1486,7 @@ enum GcOperationPhase {
 
 fn operation_paths(base_path: &Path, id: &str) -> std::io::Result<OperationPaths> {
     validate_plan_id(id)?;
-    let namespace = selected_object_directory(base_path)?;
+    let namespace = namespace_directory(base_path);
     let gc_root = namespace.join(GC_DIRECTORY);
     let operation = gc_root.join(id);
     Ok(OperationPaths {
@@ -1656,106 +1583,55 @@ fn marker_aad(id: &str, operation: &str) -> Vec<u8> {
     aad
 }
 
-fn validate_plan(plan: &GcPlan, expected_id: &str, _base_path: &Path) -> std::io::Result<()> {
+fn validate_plan(plan: &GcPlan, expected_id: &str) -> std::io::Result<()> {
     if plan.core.format_version != FORMAT_VERSION
         || plan.plan_id != expected_id
         || plan_id(&plan.core)? != expected_id
     {
         return Err(io_invalid("authenticated v2 GC plan is malformed"));
     }
-    match plan.gc_version {
-        GC_VERSION_V1 => {
-            if plan.core.inventory_summary.is_some() {
-                return Err(io_invalid("v1 GC plan must not contain inventory_summary"));
-            }
-            let mut prior = None;
-            let mut object_ids = HashMap::new();
-            for object in &plan.core.objects {
-                if prior.is_some_and(|id| id >= object.reference.id)
-                    || object_ids.insert(object.reference.id, object).is_some()
-                {
-                    return Err(io_invalid("v2 GC plan object inventory is not canonical"));
-                }
-                prior = Some(object.reference.id);
-            }
-            let mut prior = None;
-            let mut candidates = HashSet::new();
-            for candidate in &plan.core.candidates {
-                if prior.is_some_and(|id| id >= candidate.reference.id)
-                    || !candidates.insert(candidate.reference.id)
-                    || object_ids.get(&candidate.reference.id).copied() != Some(candidate)
-                {
-                    return Err(io_invalid("v2 GC candidate inventory is not canonical"));
-                }
-                prior = Some(candidate.reference.id);
-            }
-            let mut prior = None;
-            let mut preserved = HashSet::new();
-            for object in &plan.core.preserved_unidentified {
-                if prior.is_some_and(|id| id >= object.reference.id)
-                    || !preserved.insert(object.reference.id)
-                    || candidates.contains(&object.reference.id)
-                    || object_ids.get(&object.reference.id).copied() != Some(object)
-                {
-                    return Err(io_invalid(
-                        "v2 GC preserved-unidentified inventory is not canonical",
-                    ));
-                }
-                prior = Some(object.reference.id);
-            }
-            Ok(())
-        }
-        GC_VERSION_V2 => {
-            let Some(summary) = &plan.core.inventory_summary else {
-                return Err(io_invalid("v2 GC plan is missing inventory_summary"));
-            };
-            if !plan.core.objects.is_empty() {
-                return Err(io_invalid(
-                    "v2 GC plan must not carry a legacy full object list",
-                ));
-            }
-            let total = summary
-                .protected_object_count
-                .checked_add(summary.total_candidate_objects)
-                .and_then(|v| v.checked_add(summary.preserved_unidentified_count));
-            if total != Some(summary.inventory_object_count)
-                || plan.core.candidates.len() as u64 > summary.total_candidate_objects
-                || plan.core.preserved_unidentified.len() as u64
-                    > summary.preserved_unidentified_count
-            {
-                return Err(io_invalid(
-                    "v2 GC plan inventory summary counts are inconsistent",
-                ));
-            }
-            let mut prior = None;
-            let mut candidates = HashSet::new();
-            for candidate in &plan.core.candidates {
-                if prior.is_some_and(|id| id >= candidate.reference.id)
-                    || !candidates.insert(candidate.reference.id)
-                {
-                    return Err(io_invalid("v2 GC candidate inventory is not canonical"));
-                }
-                prior = Some(candidate.reference.id);
-            }
-            let mut prior = None;
-            let mut preserved = HashSet::new();
-            for object in &plan.core.preserved_unidentified {
-                if prior.is_some_and(|id| id >= object.reference.id)
-                    || !preserved.insert(object.reference.id)
-                    || candidates.contains(&object.reference.id)
-                {
-                    return Err(io_invalid(
-                        "v2 GC preserved-unidentified inventory is not canonical",
-                    ));
-                }
-                prior = Some(object.reference.id);
-            }
-            Ok(())
-        }
-        _ => Err(io_invalid(
+    if plan.gc_version != GC_VERSION {
+        return Err(io_invalid(
             "authenticated v2 GC plan has unsupported version",
-        )),
+        ));
     }
+    let summary = &plan.core.inventory_summary;
+    let total = summary
+        .protected_object_count
+        .checked_add(summary.total_candidate_objects)
+        .and_then(|v| v.checked_add(summary.preserved_unidentified_count));
+    if total != Some(summary.inventory_object_count)
+        || plan.core.candidates.len() as u64 > summary.total_candidate_objects
+        || plan.core.preserved_unidentified.len() as u64 > summary.preserved_unidentified_count
+    {
+        return Err(io_invalid(
+            "v2 GC plan inventory summary counts are inconsistent",
+        ));
+    }
+    let mut prior = None;
+    let mut candidates = HashSet::new();
+    for candidate in &plan.core.candidates {
+        if prior.is_some_and(|id| id >= candidate.reference.id)
+            || !candidates.insert(candidate.reference.id)
+        {
+            return Err(io_invalid("v2 GC candidate inventory is not canonical"));
+        }
+        prior = Some(candidate.reference.id);
+    }
+    let mut prior = None;
+    let mut preserved = HashSet::new();
+    for object in &plan.core.preserved_unidentified {
+        if prior.is_some_and(|id| id >= object.reference.id)
+            || !preserved.insert(object.reference.id)
+            || candidates.contains(&object.reference.id)
+        {
+            return Err(io_invalid(
+                "v2 GC preserved-unidentified inventory is not canonical",
+            ));
+        }
+        prior = Some(object.reference.id);
+    }
+    Ok(())
 }
 
 fn read_gc_plan(base_path: &Path, key: &[u8; 32], id: &str) -> std::io::Result<Option<GcPlan>> {
@@ -1770,8 +1646,7 @@ fn read_gc_plan(base_path: &Path, key: &[u8; 32], id: &str) -> std::io::Result<O
         &paths.operation,
         "v2 GC operation directory",
     )?;
-    let plan = open_authenticated_plan(&operation_directory, base_path, key, id)?
-        .map(|(plan, _file)| plan);
+    let plan = open_authenticated_plan(&operation_directory, key, id)?.map(|(plan, _file)| plan);
     verify_open_directory_path(
         &operation_directory,
         &paths.operation,
@@ -1819,7 +1694,7 @@ fn persist_gc_plan(base_path: &Path, key: &[u8; 32], plan: &GcPlan) -> std::io::
         "v2 GC operation directory",
     )?;
     if let Some((existing, file)) =
-        open_authenticated_plan(&operation_directory, base_path, key, &plan.plan_id)?
+        open_authenticated_plan(&operation_directory, key, &plan.plan_id)?
     {
         if existing != *plan {
             return Err(io_invalid(
@@ -1849,9 +1724,8 @@ fn persist_gc_plan(base_path: &Path, key: &[u8; 32], plan: &GcPlan) -> std::io::
         GcControlKind::Plan,
         &ciphertext,
     )?;
-    let (existing, file) =
-        open_authenticated_plan(&operation_directory, base_path, key, &plan.plan_id)?
-            .ok_or_else(|| io_invalid("published v2 GC plan disappeared before authentication"))?;
+    let (existing, file) = open_authenticated_plan(&operation_directory, key, &plan.plan_id)?
+        .ok_or_else(|| io_invalid("published v2 GC plan disappeared before authentication"))?;
     if existing != *plan {
         return Err(io_invalid(
             "raced authenticated v2 GC plan differs from this preview",
@@ -1917,7 +1791,6 @@ fn read_bounded_open_regular(file: &mut File, max_len: u64) -> std::io::Result<V
 
 fn open_authenticated_plan(
     operation_directory: &File,
-    base_path: &Path,
     key: &[u8; 32],
     id: &str,
 ) -> std::io::Result<Option<(GcPlan, File)>> {
@@ -1931,7 +1804,7 @@ fn open_authenticated_plan(
         .map_err(|error| io_invalid(format!("authenticate v2 GC plan: {error}")))?;
     let plan: GcPlan = serde_json::from_slice(&plaintext)
         .map_err(|error| io_invalid(format!("parse authenticated v2 GC plan: {error}")))?;
-    validate_plan(&plan, id, base_path)?;
+    validate_plan(&plan, id)?;
     Ok(Some((plan, file)))
 }
 
@@ -1947,15 +1820,12 @@ fn open_authenticated_marker(
         Err(error) => return Err(error),
     };
     let ciphertext =
-        read_bounded_open_regular(&mut file, MAX_METADATA_OBJECT + V1_CIPHERTEXT_OVERHEAD)?;
+        read_bounded_open_regular(&mut file, MAX_METADATA_OBJECT + CIPHERTEXT_OVERHEAD)?;
     let plaintext = decrypt_bytes_owned(key, ciphertext, &marker_aad(id, operation))
         .map_err(|error| io_invalid(format!("authenticate v2 GC {operation} marker: {error}")))?;
     let marker: GcMarker = serde_json::from_slice(&plaintext)
         .map_err(|error| io_invalid(format!("parse v2 GC {operation} marker: {error}")))?;
-    if !matches!(marker.gc_version, GC_VERSION_V1 | GC_VERSION_V2)
-        || marker.plan_id != id
-        || marker.operation != operation
-    {
+    if marker.gc_version != GC_VERSION || marker.plan_id != id || marker.operation != operation {
         return Err(io_invalid(format!(
             "authenticated v2 GC {operation} marker is inconsistent"
         )));
@@ -1987,7 +1857,7 @@ fn read_marker(
 fn validate_quarantine_inventory(
     paths: &OperationPaths,
     plan: &GcPlan,
-    budget: &mut crate::v2_migrate::GcScanBudget,
+    budget: &mut GcScanBudget,
 ) -> std::io::Result<()> {
     let metadata = fs::symlink_metadata(&paths.quarantine)?;
     if !metadata.file_type().is_dir() || metadata.file_type().is_symlink() {
@@ -2026,7 +1896,7 @@ fn operation_phase(
     paths: &OperationPaths,
     key: &[u8; 32],
     plan: &GcPlan,
-    budget: &mut crate::v2_migrate::GcScanBudget,
+    budget: &mut GcScanBudget,
 ) -> std::io::Result<GcOperationPhase> {
     validate_quarantine_inventory(paths, plan, budget)?;
     let quarantine_complete = read_marker(paths, key, &plan.plan_id, "quarantine")?;
@@ -2069,9 +1939,9 @@ fn audit_gc_operations_with_budget(
     base_path: &Path,
     key: &[u8; 32],
     resume_plan_id: Option<&str>,
-    budget: &mut crate::v2_migrate::GcScanBudget,
+    budget: &mut GcScanBudget,
 ) -> std::io::Result<Vec<FileIdentity>> {
-    let namespace = selected_object_directory(base_path)?;
+    let namespace = namespace_directory(base_path);
     let gc_root = namespace.join(GC_DIRECTORY);
     let metadata = match fs::symlink_metadata(&gc_root) {
         Ok(metadata) => metadata,
@@ -2128,14 +1998,6 @@ fn audit_gc_operations_with_budget(
             if !child_names.insert(name.clone()) {
                 return Err(io_invalid(format!(
                     "v2 GC operation {id} contains unexpected entry {name:?}; preserving it"
-                )));
-            }
-            if matches!(
-                name.as_str(),
-                GC_PURGE_TOMBSTONE_DIRECTORY | GC_PURGE_INTENT_FILE | GC_PURGE_COMPLETE_FILE
-            ) {
-                return Err(io_invalid(format!(
-                    "v2 GC operation {id} contains unsupported legacy purge evidence {name:?}; preserving it"
                 )));
             }
             if matches!(
@@ -2216,7 +2078,7 @@ fn audit_gc_operations_with_budget(
                 let (identity, _) = file_identity(
                     base_path,
                     &paths.operation.join(name),
-                    MAX_METADATA_OBJECT + V1_CIPHERTEXT_OVERHEAD,
+                    MAX_METADATA_OBJECT + CIPHERTEXT_OVERHEAD,
                 )?;
                 anchors.push(identity);
             }
@@ -2230,7 +2092,7 @@ fn audit_gc_operations(
     key: &[u8; 32],
     resume_plan_id: Option<&str>,
 ) -> std::io::Result<Vec<FileIdentity>> {
-    let mut budget = crate::v2_migrate::GcScanBudget::production();
+    let mut budget = GcScanBudget::production();
     audit_gc_operations_with_budget(base_path, key, resume_plan_id, &mut budget)
 }
 
@@ -2880,7 +2742,7 @@ fn revalidate_anchors_and_kdf(base_path: &Path, plan: &GcPlan) -> std::io::Resul
             "an authenticated normal-write manifest appeared during v2 GC; preserving the operation",
         ));
     }
-    let namespace = selected_object_directory(base_path)?;
+    let namespace = namespace_directory(base_path);
     let ledger_manifest = namespace
         .join(ledger::LEDGER_DIRECTORY)
         .join(ledger::LEDGER_MANIFEST_FILE);
@@ -2961,174 +2823,97 @@ fn validate_resume_snapshot(
         union_histogram[id[0] as usize] = union_histogram[id[0] as usize].saturating_add(1);
     }
 
-    match plan.gc_version {
-        GC_VERSION_V1 => {
-            let mut seen_candidates = 0usize;
-            let mut union_objects = Vec::new();
-            for_each_object_streaming(
-                &current.objects_dir,
-                Some(&paths.quarantine),
-                &union_histogram,
-                gc_scan_chunk_objects(),
-                |identity, is_quarantine| {
-                    if is_quarantine {
-                        let expected = candidate_map
-                            .get(&identity.reference.id)
-                            .copied()
-                            .ok_or_else(|| {
-                                io_invalid("v2 GC quarantine contains an unexpected object")
-                            })?;
-                        if expected != &identity {
-                            return Err(io_invalid(format!(
-                                "quarantined v2 GC object {} differs from authenticated plan",
-                                object_name(&identity.reference.id)
-                            )));
-                        }
-                        seen_candidates += 1;
-                    } else if let Some(expected) = candidate_map.get(&identity.reference.id) {
-                        if *expected != &identity {
-                            return Err(io_invalid(format!(
-                                "planned v2 GC object {} changed after preview",
-                                object_name(&identity.reference.id)
-                            )));
-                        }
-                        seen_candidates += 1;
-                    }
-                    union_objects.push(identity);
-                    Ok(())
-                },
-            )?;
-            if seen_candidates != candidate_map.len() {
-                return Err(io_invalid(
-                    "planned v2 GC object is missing from source and quarantine",
-                ));
-            }
-            let preserved_ids: HashSet<_> = plan
-                .core
-                .preserved_unidentified
-                .iter()
-                .map(|object| object.reference.id)
-                .collect();
-            let expected_protected: HashSet<_> = plan
-                .core
-                .objects
-                .iter()
-                .filter(|object| {
-                    !candidate_map.contains_key(&object.reference.id)
-                        && !preserved_ids.contains(&object.reference.id)
-                })
-                .map(|object| object.reference.id)
-                .collect();
-            if union_objects != plan.core.objects || current.protected != expected_protected {
-                return Err(io_invalid(
-                    "v2 object inventory changed after GC preview; refusing stale or provider-raced plan",
-                ));
-            }
-            Ok(())
-        }
-        GC_VERSION_V2 => {
-            let summary = plan
-                .core
-                .inventory_summary
-                .as_ref()
-                .ok_or_else(|| io_invalid("v2 GC plan is missing inventory_summary"))?;
-            let mut inventory_hasher = Blake2s256::new();
-            inventory_hasher.update(GC_INVENTORY_DIGEST_PREFIX);
-            let mut protected_hasher = Blake2s256::new();
-            protected_hasher.update(GC_PROTECTED_DIGEST_PREFIX);
-            let mut inventory_count = 0u64;
-            let mut protected_count = 0u64;
-            let mut seen_candidates = 0usize;
+    let summary = &plan.core.inventory_summary;
+    let mut inventory_hasher = Blake2s256::new();
+    inventory_hasher.update(GC_INVENTORY_DIGEST_PREFIX);
+    let mut protected_hasher = Blake2s256::new();
+    protected_hasher.update(GC_PROTECTED_DIGEST_PREFIX);
+    let mut inventory_count = 0u64;
+    let mut protected_count = 0u64;
+    let mut seen_candidates = 0usize;
 
-            for_each_object_streaming(
-                &current.objects_dir,
-                Some(&paths.quarantine),
-                &union_histogram,
-                gc_scan_chunk_objects(),
-                |identity, is_quarantine| {
-                    update_digest_stream(&mut inventory_hasher, &identity);
-                    inventory_count = inventory_count
+    for_each_object_streaming(
+        &current.objects_dir,
+        Some(&paths.quarantine),
+        &union_histogram,
+        gc_scan_chunk_objects(),
+        |identity, is_quarantine| {
+            update_digest_stream(&mut inventory_hasher, &identity);
+            inventory_count = inventory_count
+                .checked_add(1)
+                .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EOVERFLOW))?;
+            if is_quarantine {
+                let expected = candidate_map
+                    .get(&identity.reference.id)
+                    .copied()
+                    .ok_or_else(|| io_invalid("v2 GC quarantine contains an unexpected object"))?;
+                if expected != &identity {
+                    return Err(io_invalid(format!(
+                        "quarantined v2 GC object {} differs from authenticated plan",
+                        object_name(&identity.reference.id)
+                    )));
+                }
+                if current.protected.contains(&identity.reference.id) {
+                    return Err(io_invalid(format!(
+                        "quarantined v2 GC object {} became protected after preview",
+                        object_name(&identity.reference.id)
+                    )));
+                }
+                seen_candidates += 1;
+            } else {
+                if let Some(expected) = candidate_map.get(&identity.reference.id) {
+                    if *expected != &identity {
+                        return Err(io_invalid(format!(
+                            "planned v2 GC object {} changed after preview",
+                            object_name(&identity.reference.id)
+                        )));
+                    }
+                    seen_candidates += 1;
+                }
+                if current.protected.contains(&identity.reference.id) {
+                    let expected_digest = current
+                        .expectations
+                        .get(&identity.reference.id)
+                        .map(|(_, d)| *d)
+                        .ok_or_else(|| {
+                            io_invalid(
+                                "protected v2 object is missing its authenticated expectation",
+                            )
+                        })?;
+                    if expected_digest != identity.reference.digest {
+                        return Err(io_invalid(format!(
+                            "protected v2 object {} changed after GC preview",
+                            object_name(&identity.reference.id)
+                        )));
+                    }
+                    update_digest_stream(&mut protected_hasher, &identity);
+                    protected_count = protected_count
                         .checked_add(1)
                         .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EOVERFLOW))?;
-                    if is_quarantine {
-                        let expected = candidate_map
-                            .get(&identity.reference.id)
-                            .copied()
-                            .ok_or_else(|| {
-                                io_invalid("v2 GC quarantine contains an unexpected object")
-                            })?;
-                        if expected != &identity {
-                            return Err(io_invalid(format!(
-                                "quarantined v2 GC object {} differs from authenticated plan",
-                                object_name(&identity.reference.id)
-                            )));
-                        }
-                        if current.protected.contains(&identity.reference.id) {
-                            return Err(io_invalid(format!(
-                                "quarantined v2 GC object {} became protected after preview",
-                                object_name(&identity.reference.id)
-                            )));
-                        }
-                        seen_candidates += 1;
-                    } else {
-                        if let Some(expected) = candidate_map.get(&identity.reference.id) {
-                            if *expected != &identity {
-                                return Err(io_invalid(format!(
-                                    "planned v2 GC object {} changed after preview",
-                                    object_name(&identity.reference.id)
-                                )));
-                            }
-                            seen_candidates += 1;
-                        }
-                        if current.protected.contains(&identity.reference.id) {
-                            let expected_digest = current
-                                .expectations
-                                .get(&identity.reference.id)
-                                .map(|(_, d)| *d)
-                                .ok_or_else(|| {
-                                    io_invalid(
-                                        "protected v2 object is missing its authenticated expectation",
-                                    )
-                                })?;
-                            if expected_digest != identity.reference.digest {
-                                return Err(io_invalid(format!(
-                                    "protected v2 object {} changed after GC preview",
-                                    object_name(&identity.reference.id)
-                                )));
-                            }
-                            update_digest_stream(&mut protected_hasher, &identity);
-                            protected_count = protected_count.checked_add(1).ok_or_else(|| {
-                                std::io::Error::from_raw_os_error(libc::EOVERFLOW)
-                            })?;
-                        }
-                    }
-                    Ok(())
-                },
-            )?;
-
-            if seen_candidates != candidate_map.len() {
-                return Err(io_invalid(
-                    "planned v2 GC object is missing from source and quarantine",
-                ));
-            }
-            let inventory_digest: [u8; 32] = inventory_hasher.finalize().into();
-            let protected_digest: [u8; 32] = protected_hasher.finalize().into();
-            if inventory_count != summary.inventory_object_count
-                || inventory_digest != summary.inventory_digest
-                || protected_count != summary.protected_object_count
-                || protected_digest != summary.protected_digest
-                || protected_count != current.protected.len() as u64
-            {
-                return Err(io_invalid(
-                    "v2 object inventory changed after GC preview; refusing stale or provider-raced plan",
-                ));
+                }
             }
             Ok(())
-        }
-        _ => Err(io_invalid(
-            "authenticated v2 GC plan has unsupported version",
-        )),
+        },
+    )?;
+
+    if seen_candidates != candidate_map.len() {
+        return Err(io_invalid(
+            "planned v2 GC object is missing from source and quarantine",
+        ));
     }
+    let inventory_digest: [u8; 32] = inventory_hasher.finalize().into();
+    let protected_digest: [u8; 32] = protected_hasher.finalize().into();
+    if inventory_count != summary.inventory_object_count
+        || inventory_digest != summary.inventory_digest
+        || protected_count != summary.protected_object_count
+        || protected_digest != summary.protected_digest
+        || protected_count != current.protected.len() as u64
+    {
+        return Err(io_invalid(
+            "v2 object inventory changed after GC preview; refusing stale or provider-raced plan",
+        ));
+    }
+    Ok(())
 }
 
 fn sync_directory(path: &Path, context: &str) -> std::io::Result<()> {
@@ -3257,8 +3042,7 @@ pub(crate) fn gc_quarantine(
     expected_plan_id: &str,
 ) -> Result<GcPreview, String> {
     ensure_gc_mutation_supported()?;
-    crate::fs::ensure_no_index_siblings(base_path).map_err(|error| error.to_string())?;
-    crate::fs::ensure_unambiguous_format_heads(base_path).map_err(|error| error.to_string())?;
+    crate::fs::ensure_no_head_siblings(base_path).map_err(|error| error.to_string())?;
     let (key, kdf_fingerprint) = load_key(base_path, passphrase)?;
     validate_plan_id(expected_plan_id).map_err(|error| error.to_string())?;
     audit_gc_operations(base_path, &key, Some(expected_plan_id))
@@ -3296,22 +3080,14 @@ fn load_existing_operation(
     base_path: &Path,
     passphrase: &str,
     plan_id: &str,
-    require_exact_kdf: bool,
 ) -> Result<([u8; 32], RecoveryFingerprint, GcPlan, OperationPaths), String> {
-    crate::fs::ensure_no_index_siblings(base_path).map_err(|error| error.to_string())?;
-    crate::fs::ensure_unambiguous_format_heads(base_path).map_err(|error| error.to_string())?;
+    crate::fs::ensure_no_head_siblings(base_path).map_err(|error| error.to_string())?;
     let (key, kdf_fingerprint) = load_key(base_path, passphrase)?;
     validate_plan_id(plan_id).map_err(|error| error.to_string())?;
     audit_gc_operations(base_path, &key, Some(plan_id)).map_err(|error| error.to_string())?;
     let plan = read_gc_plan(base_path, &key, plan_id)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("no authenticated v2 GC plan {plan_id} exists"))?;
-    if require_exact_kdf && plan.core.kdf_fingerprint != kdf_fingerprint {
-        return Err(
-            "KDF metadata changed since the authenticated v2 GC plan; preserving the operation"
-                .to_string(),
-        );
-    }
     let paths = operation_paths(base_path, plan_id).map_err(|error| error.to_string())?;
     Ok((key, kdf_fingerprint, plan, paths))
 }
@@ -3322,7 +3098,7 @@ pub(crate) fn gc_restore(
     plan_id: &str,
 ) -> Result<usize, String> {
     ensure_gc_mutation_supported()?;
-    let (key, _, plan, paths) = load_existing_operation(base_path, passphrase, plan_id, false)?;
+    let (key, _, plan, paths) = load_existing_operation(base_path, passphrase, plan_id)?;
     let objects_directory =
         open_real_directory(&paths.objects).map_err(|error| error.to_string())?;
     let quarantine_directory =
@@ -3405,26 +3181,12 @@ pub(crate) fn gc_restore(
     Ok(plan.core.candidates.len())
 }
 
-pub(crate) fn gc_purge(
-    base_path: &Path,
-    passphrase: &str,
-    plan_id: &str,
-) -> Result<std::convert::Infallible, String> {
-    let _ = load_existing_operation(base_path, passphrase, plan_id, true)?;
-    Err(
-        "physical v2 GC reclaim is disabled: current platforms provide no primitive which can atomically authenticate an inode and exclude concurrent rename, write, or hard-link mutation; use --gc-v2-quarantine to isolate unreachable objects or --gc-v2-restore to return them; no bytes or names were changed"
-            .to_string(),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::{
-        KdfParams, SALT_LEN, derive_key, encrypt_blob, encrypt_index, kdf_path, save_kdf,
-    };
+    use crate::crypto::{KdfParams, SALT_LEN, kdf_path, save_kdf};
     use crate::fault::FaultInjectionGuard;
-    use crate::fs::{DirChild, InodeEntry, durable_write};
+    use crate::fs::{DirChild, InodeEntry};
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -3553,73 +3315,6 @@ mod tests {
         (scan.plan, paths, graph)
     }
 
-    fn create_v1_migration_store(label: &str, content: &[u8]) -> PathBuf {
-        let directory = test_directory(label);
-        fs::create_dir_all(&directory).unwrap();
-        let kdf = KdfParams {
-            format_version: crate::crypto::FORMAT_VERSION,
-            algorithm: "argon2id".to_string(),
-            salt: vec![0x6b; SALT_LEN],
-            m_cost: 8,
-            t_cost: 1,
-            p_cost: 1,
-        };
-        save_kdf(&directory, &kdf).unwrap();
-        let key = derive_key("migration-passphrase", &kdf);
-        let root = InodeEntry {
-            name: String::new(),
-            kind: InodeKind::Directory,
-            disk_filename: String::new(),
-            size: 0,
-            perm: 0o755,
-            uid: 501,
-            gid: 20,
-            atime_secs: 1,
-            mtime_secs: 1,
-            ctime_secs: 1,
-            nlink: 2,
-            parent: 1,
-        };
-        let file = InodeEntry {
-            name: "legacy.bin".to_string(),
-            kind: InodeKind::File,
-            disk_filename: "000001.age".to_string(),
-            size: content.len() as u64,
-            perm: 0o600,
-            uid: 501,
-            gid: 20,
-            atime_secs: 1,
-            mtime_secs: 1,
-            ctime_secs: 1,
-            nlink: 1,
-            parent: 1,
-        };
-        let index = DiskIndex {
-            next_inode: 3,
-            next_file_id: 2,
-            inodes: HashMap::from([(1, root), (2, file)]),
-            children: HashMap::from([(
-                1,
-                vec![DirChild {
-                    name: "legacy.bin".to_string(),
-                    inode: 2,
-                }],
-            )]),
-            child_names: HashMap::new(),
-        };
-        durable_write(
-            &directory.join("000001.age"),
-            &encrypt_blob(&key, "000001.age", content).unwrap(),
-        )
-        .unwrap();
-        durable_write(
-            &directory.join("_index.age"),
-            &encrypt_index(&key, &serde_json::to_vec(&index).unwrap()).unwrap(),
-        )
-        .unwrap();
-        directory
-    }
-
     fn write_test_object(
         directory: &Path,
         key: &[u8; 32],
@@ -3683,46 +3378,28 @@ mod tests {
     }
 
     #[test]
-    fn preview_is_mutation_free_and_v1_preview_is_a_noop() {
+    fn preview_is_mutation_free() {
         let (directory, key, _, _) = create_store("preview");
         let orphan = add_orphan(&directory, &key, b"orphan");
         let before = tree_snapshot(&directory);
 
         let first = gc_preview(&directory, PASSPHRASE).unwrap();
         let second = gc_preview(&directory, PASSPHRASE).unwrap();
-        assert!(first.is_v2);
         assert_eq!(first.plan_id, second.plan_id);
         assert_eq!(first.candidate_objects, 1);
         assert_eq!(first.candidate_names, vec![object_name(&orphan.id)]);
         assert_eq!(tree_snapshot(&directory), before);
-        assert!(
-            !selected_object_directory(&directory)
-                .unwrap()
-                .join(GC_DIRECTORY)
-                .exists()
-        );
-
-        let v1 = test_directory("v1-preview");
-        fs::create_dir_all(&v1).unwrap();
-        fs::write(v1.join("_index.age"), b"v1-only").unwrap();
-        let v1_before = tree_snapshot(&v1);
-        let report = gc_preview(&v1, PASSPHRASE).unwrap();
-        assert!(!report.is_v2);
-        assert_eq!(tree_snapshot(&v1), v1_before);
+        assert!(!namespace_directory(&directory).join(GC_DIRECTORY).exists());
 
         fs::remove_dir_all(directory).unwrap();
-        fs::remove_dir_all(v1).unwrap();
     }
 
     #[test]
-    fn quarantine_restore_and_purge_preserve_the_authenticated_root() {
+    fn quarantine_and_restore_preserve_the_authenticated_root() {
         let (restore_dir, key, _, index) = create_store("restore");
         let orphan = add_orphan(&restore_dir, &key, b"restore-orphan");
         let root_before = fs::read(restore_dir.join(ROOT_FILE)).unwrap();
-        let id = gc_preview(&restore_dir, PASSPHRASE)
-            .unwrap()
-            .plan_id
-            .unwrap();
+        let id = gc_preview(&restore_dir, PASSPHRASE).unwrap().plan_id;
         gc_quarantine(&restore_dir, PASSPHRASE, &id).unwrap();
         let paths = operation_paths(&restore_dir, &id).unwrap();
         assert!(!paths.objects.join(object_name(&orphan.id)).exists());
@@ -3733,78 +3410,14 @@ mod tests {
         assert!(!paths.quarantine.join(object_name(&orphan.id)).exists());
         assert_eq!(fs::read(restore_dir.join(ROOT_FILE)).unwrap(), root_before);
 
-        let (purge_dir, purge_key, _, purge_index) = create_store("purge");
-        let purge_orphan = add_orphan(&purge_dir, &purge_key, b"purge-orphan");
-        let purge_root = fs::read(purge_dir.join(ROOT_FILE)).unwrap();
-        let purge_id = gc_preview(&purge_dir, PASSPHRASE).unwrap().plan_id.unwrap();
-        gc_quarantine(&purge_dir, PASSPHRASE, &purge_id).unwrap();
-        let purge_paths = operation_paths(&purge_dir, &purge_id).unwrap();
-        let quarantine_path = purge_paths.quarantine.join(object_name(&purge_orphan.id));
-        let quarantine_before = fs::read(&quarantine_path).unwrap();
-        let purge_before = tree_snapshot(&purge_dir);
-        let error = gc_purge(&purge_dir, PASSPHRASE, &purge_id).unwrap_err();
-        assert!(
-            error.contains("physical v2 GC reclaim is disabled"),
-            "{error}"
-        );
-        assert!(error.contains("--gc-v2-quarantine"), "{error}");
-        assert!(error.contains("--gc-v2-restore"), "{error}");
-        assert!(
-            !purge_paths
-                .objects
-                .join(object_name(&purge_orphan.id))
-                .exists()
-        );
-        assert!(purge_paths.operation.join(GC_PLAN_FILE).exists());
-        assert_eq!(fs::read(&quarantine_path).unwrap(), quarantine_before);
-        assert!(
-            !purge_paths
-                .operation
-                .join(GC_PURGE_TOMBSTONE_DIRECTORY)
-                .exists()
-        );
-        assert!(!purge_paths.operation.join(GC_PURGE_INTENT_FILE).exists());
-        assert!(!purge_paths.operation.join(GC_PURGE_COMPLETE_FILE).exists());
-        assert_eq!(tree_snapshot(&purge_dir), purge_before);
-        assert_eq!(load(&purge_dir, &purge_key).unwrap().0, purge_index);
-        assert_eq!(fs::read(purge_dir.join(ROOT_FILE)).unwrap(), purge_root);
-
         fs::remove_dir_all(restore_dir).unwrap();
-        fs::remove_dir_all(purge_dir).unwrap();
-    }
-
-    #[test]
-    fn disabled_fresh_purge_does_not_scan_the_complete_live_store() {
-        let (directory, key, _, id) = quarantined_store("purge-disabled-fast");
-        let (_, kdf_fingerprint) = load_kdf_with_fingerprint(&directory).unwrap().unwrap();
-        let paths = operation_paths(&directory, &id).unwrap();
-        let (_, current) = load(&directory, &key).unwrap();
-        fs::remove_file(object_path(&directory, &current.generation).unwrap()).unwrap();
-        assert!(
-            collect_live_walk(&directory, &key, &kdf_fingerprint, Some(&id)).is_err(),
-            "the fixture must force a complete live-store scan to fail"
-        );
-        let before = tree_snapshot(&directory);
-
-        let error = gc_purge(&directory, PASSPHRASE, &id).unwrap_err();
-
-        assert!(
-            error.contains("physical v2 GC reclaim is disabled"),
-            "{error}"
-        );
-        assert_eq!(tree_snapshot(&directory), before);
-        assert!(!paths.operation.join(GC_PURGE_INTENT_FILE).exists());
-        assert!(!paths.operation.join(GC_PURGE_COMPLETE_FILE).exists());
-
-        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
     fn untrusted_evidence_and_hardlinked_objects_fail_closed() {
         let (directory, key, kdf_fingerprint, _) = create_store("fail-closed");
         let orphan = add_orphan(&directory, &key, b"evidence");
-        let evidence = selected_object_directory(&directory)
-            .unwrap()
+        let evidence = namespace_directory(&directory)
             .join(EVIDENCE_DIRECTORY)
             .join("provider-conflict.untrusted");
         fs::write(&evidence, b"preserve").unwrap();
@@ -3825,7 +3438,7 @@ mod tests {
     fn stale_preview_refuses_quarantine_without_creating_gc_state() {
         let (directory, key, kdf_fingerprint, _) = create_store("stale-preview");
         let orphan = add_orphan(&directory, &key, b"stale-orphan");
-        let stale_id = gc_preview(&directory, PASSPHRASE).unwrap().plan_id.unwrap();
+        let stale_id = gc_preview(&directory, PASSPHRASE).unwrap().plan_id;
 
         let (_, old_state) = load(&directory, &key).unwrap();
         let changed_index = test_index("changed.txt");
@@ -3850,12 +3463,7 @@ mod tests {
             fs::read(object_path(&directory, &orphan).unwrap()).unwrap(),
             object_before_attempt
         );
-        assert!(
-            !selected_object_directory(&directory)
-                .unwrap()
-                .join(GC_DIRECTORY)
-                .exists()
-        );
+        assert!(!namespace_directory(&directory).join(GC_DIRECTORY).exists());
 
         fs::remove_dir_all(directory).unwrap();
     }
@@ -3976,8 +3584,8 @@ mod tests {
 
         gc_restore(&directory, PASSPHRASE, &first_plan.plan_id).unwrap();
         let second = gc_preview(&directory, PASSPHRASE).unwrap();
-        assert_ne!(second.plan_id.as_deref(), Some(first_plan.plan_id.as_str()));
-        let namespace = selected_object_directory(&directory).unwrap();
+        assert_ne!(second.plan_id, first_plan.plan_id);
+        let namespace = namespace_directory(&directory);
 
         for conflict_name in ["objects 2", "gc 2"] {
             let conflict = namespace.join(conflict_name);
@@ -4010,12 +3618,6 @@ mod tests {
         assert!(invalid_operation.exists());
         fs::remove_dir(&invalid_operation).unwrap();
 
-        let orphan_progress = directory.join(crate::v2_migrate::PROGRESS_DIRECTORY);
-        fs::create_dir(&orphan_progress).unwrap();
-        let error = gc_preview(&directory, PASSPHRASE).unwrap_err();
-        assert!(error.contains("progress exists without an authenticated plan"));
-        assert!(orphan_progress.exists());
-
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -4024,7 +3626,7 @@ mod tests {
         let (directory, key, _, _) = create_store("partial-staged-plan");
         add_orphan(&directory, &key, b"partial staged plan orphan");
         let preview = gc_preview(&directory, PASSPHRASE).unwrap();
-        let id = preview.plan_id.unwrap();
+        let id = preview.plan_id;
         let paths = operation_paths(&directory, &id).unwrap();
         ensure_operation_directories(&paths).unwrap();
         let partial_name = control_stage_name(GcControlKind::Plan, &[0x41; 16]);
@@ -4138,10 +3740,9 @@ mod tests {
             GcControlKind::Plan.final_name(),
         )
         .unwrap();
-        let (_, winning_file) =
-            open_authenticated_plan(&operation_directory, &directory, &key, &plan.plan_id)
-                .unwrap()
-                .unwrap();
+        let (_, winning_file) = open_authenticated_plan(&operation_directory, &key, &plan.plan_id)
+            .unwrap()
+            .unwrap();
         finish_control_publication(
             &operation_directory,
             &paths.operation,
@@ -4159,7 +3760,7 @@ mod tests {
         .unwrap();
         assert_eq!(raced, ControlPublication::Existing);
         let (authenticated, raced_file) =
-            open_authenticated_plan(&operation_directory, &directory, &key, &plan.plan_id)
+            open_authenticated_plan(&operation_directory, &key, &plan.plan_id)
                 .unwrap()
                 .unwrap();
         assert_eq!(authenticated, plan);
@@ -4189,9 +3790,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(outcome, ControlPublication::Existing);
-        let error =
-            open_authenticated_plan(&invalid_operation, &invalid_directory, &key, &plan.plan_id)
-                .unwrap_err();
+        let error = open_authenticated_plan(&invalid_operation, &key, &plan.plan_id).unwrap_err();
         assert!(error.to_string().contains("authenticate v2 GC plan"));
         assert!(invalid_paths.operation.join(retained_name).exists());
         assert_eq!(
@@ -4204,53 +3803,28 @@ mod tests {
     }
 
     #[test]
-    fn relocated_stores_accept_active_completed_and_legacy_path_plans() {
+    fn relocated_stores_accept_active_and_completed_plans() {
         let (completed_source, key, _, _) = create_store("relocate-completed-source");
         add_orphan(&completed_source, &key, b"completed relocation orphan");
-        let completed_id = gc_preview(&completed_source, PASSPHRASE)
-            .unwrap()
-            .plan_id
-            .unwrap();
+        let completed_id = gc_preview(&completed_source, PASSPHRASE).unwrap().plan_id;
         gc_quarantine(&completed_source, PASSPHRASE, &completed_id).unwrap();
         gc_restore(&completed_source, PASSPHRASE, &completed_id).unwrap();
         let completed_copy = test_directory("relocate-completed-copy");
         copy_directory(&completed_source, &completed_copy);
-        assert!(gc_preview(&completed_copy, PASSPHRASE).unwrap().is_v2);
+        gc_preview(&completed_copy, PASSPHRASE).unwrap();
 
         let (active_source, active_key, _, _) = create_store("relocate-active-source");
         add_orphan(&active_source, &active_key, b"active relocation orphan");
-        let active_id = gc_preview(&active_source, PASSPHRASE)
-            .unwrap()
-            .plan_id
-            .unwrap();
+        let active_id = gc_preview(&active_source, PASSPHRASE).unwrap().plan_id;
         gc_quarantine(&active_source, PASSPHRASE, &active_id).unwrap();
         let active_copy = test_directory("relocate-active-copy");
         copy_directory(&active_source, &active_copy);
         gc_restore(&active_copy, PASSPHRASE, &active_id).unwrap();
 
-        let (legacy_source, legacy_key, legacy_kdf, _) = create_store("relocate-legacy-source");
-        add_orphan(&legacy_source, &legacy_key, b"legacy path plan orphan");
-        let mut legacy_plan = scan_v2(&legacy_source, &legacy_key, &legacy_kdf)
-            .unwrap()
-            .plan;
-        legacy_plan.core.canonical_drive_path = Some(
-            fs::canonicalize(&legacy_source)
-                .unwrap()
-                .to_string_lossy()
-                .into_owned(),
-        );
-        legacy_plan.plan_id = plan_id(&legacy_plan.core).unwrap();
-        persist_gc_plan(&legacy_source, &legacy_key, &legacy_plan).unwrap();
-        let legacy_copy = test_directory("relocate-legacy-copy");
-        copy_directory(&legacy_source, &legacy_copy);
-        gc_restore(&legacy_copy, PASSPHRASE, &legacy_plan.plan_id).unwrap();
-
         fs::remove_dir_all(completed_source).unwrap();
         fs::remove_dir_all(completed_copy).unwrap();
         fs::remove_dir_all(active_source).unwrap();
         fs::remove_dir_all(active_copy).unwrap();
-        fs::remove_dir_all(legacy_source).unwrap();
-        fs::remove_dir_all(legacy_copy).unwrap();
     }
 
     #[test]
@@ -4260,7 +3834,7 @@ mod tests {
         let plan = scan_v2(&directory, &key, &kdf_fingerprint).unwrap().plan;
         persist_gc_plan(&directory, &key, &plan).unwrap();
 
-        let mut staging_budget = crate::v2_migrate::GcScanBudget::with_limit(0);
+        let mut staging_budget = GcScanBudget::with_limit(0);
         let mut anchors = Vec::new();
         let mut generations = Vec::new();
         let error = scan_staging_roots(
@@ -4279,7 +3853,7 @@ mod tests {
         assert!(anchors.is_empty());
         assert!(generations.is_empty());
 
-        let mut operation_budget = crate::v2_migrate::GcScanBudget::with_limit(0);
+        let mut operation_budget = GcScanBudget::with_limit(0);
         let error = audit_gc_operations_with_budget(
             &directory,
             &key,
@@ -4299,7 +3873,7 @@ mod tests {
     #[test]
     fn shared_scan_budget_combines_object_and_evidence_entries() {
         let (directory, key, _, _) = create_store("combined-object-evidence-budget");
-        let namespace = selected_object_directory(&directory).unwrap();
+        let namespace = namespace_directory(&directory);
         let evidence = namespace.join(EVIDENCE_DIRECTORY);
         let retained = evidence.join("provider-added-evidence.keep");
         fs::write(&retained, b"retained conflict evidence").unwrap();
@@ -4307,7 +3881,7 @@ mod tests {
             + fs::read_dir(namespace.join(OBJECTS_DIRECTORY))
                 .unwrap()
                 .count();
-        let mut budget = crate::v2_migrate::GcScanBudget::with_limit(already_consumed);
+        let mut budget = GcScanBudget::with_limit(already_consumed);
         let (_, inventory) = inventory_objects(&directory, &mut budget).unwrap();
         assert!(!inventory.is_empty());
 
@@ -4317,7 +3891,6 @@ mod tests {
             &directory,
             &key,
             &mut budget,
-            &HashSet::new(),
             &mut anchors,
             &mut generations,
         )
@@ -4364,153 +3937,31 @@ mod tests {
     }
 
     #[test]
-    fn purge_preserves_a_newly_hardlinked_quarantine_candidate() {
-        let (directory, key, _, id) = quarantined_store("purge-hardlink-race");
-        let paths = operation_paths(&directory, &id).unwrap();
-        let plan = read_gc_plan(&directory, &key, &id).unwrap().unwrap();
-        let candidate = &plan.core.candidates[0];
-        let quarantine = paths.quarantine.join(object_name(&candidate.reference.id));
-        let conflict = directory.join("provider-hardlink-conflict.keep");
-        if fs::hard_link(&quarantine, &conflict).is_err() {
-            fs::remove_dir_all(directory).unwrap();
-            return;
-        }
-        let before = fs::read(&quarantine).unwrap();
-
-        let error = gc_purge(&directory, PASSPHRASE, &id).unwrap_err();
-        assert!(error.contains("hard links"), "{error}");
-        assert_eq!(fs::read(&quarantine).unwrap(), before);
-        assert_eq!(fs::read(&conflict).unwrap(), before);
-        assert!(!paths.operation.join(GC_PURGE_INTENT_FILE).exists());
-        assert!(!paths.operation.join(GC_PURGE_COMPLETE_FILE).exists());
-
-        fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn fabricated_legacy_purge_artifacts_fail_closed_and_stay_untouched() {
-        let (directory, _, _, id) = quarantined_store("legacy-purge-tombstones");
+    fn unknown_operation_entries_fail_closed_and_stay_untouched() {
+        let (directory, _, _, id) = quarantined_store("unknown-operation-entries");
         let paths = operation_paths(&directory, &id).unwrap();
 
-        let tombstones_dir = paths.operation.join(GC_PURGE_TOMBSTONE_DIRECTORY);
-        fs::create_dir(&tombstones_dir).unwrap();
-        fs::write(
-            tombstones_dir.join("purge-00000000000000000000000000000001.tombstone"),
-            b"",
-        )
-        .unwrap();
-        let before_tombstones = tree_snapshot(&directory);
-
-        for error in [
-            gc_preview(&directory, PASSPHRASE).unwrap_err(),
-            gc_quarantine(&directory, PASSPHRASE, &id).unwrap_err(),
-            gc_restore(&directory, PASSPHRASE, &id).unwrap_err(),
-            gc_purge(&directory, PASSPHRASE, &id).unwrap_err(),
+        for name in [
+            "purge-tombstones",
+            "purge.intent.age",
+            "gc-stage-purge-intent-00000000000000000000000000000001.pending",
         ] {
-            assert!(
-                error.contains(GC_PURGE_TOMBSTONE_DIRECTORY) && error.contains("preserving it"),
-                "{error}"
-            );
-            assert_eq!(tree_snapshot(&directory), before_tombstones);
-        }
-        fs::remove_dir_all(&tombstones_dir).unwrap();
-
-        for marker_name in [GC_PURGE_INTENT_FILE, GC_PURGE_COMPLETE_FILE] {
-            let marker_path = paths.operation.join(marker_name);
-            fs::write(&marker_path, b"legacy-purge-evidence").unwrap();
-            let before_marker = tree_snapshot(&directory);
+            let artifact = paths.operation.join(name);
+            fs::write(&artifact, b"unknown evidence").unwrap();
+            let before = tree_snapshot(&directory);
             for error in [
                 gc_preview(&directory, PASSPHRASE).unwrap_err(),
                 gc_quarantine(&directory, PASSPHRASE, &id).unwrap_err(),
                 gc_restore(&directory, PASSPHRASE, &id).unwrap_err(),
-                gc_purge(&directory, PASSPHRASE, &id).unwrap_err(),
             ] {
                 assert!(
-                    error.contains(marker_name) && error.contains("preserving it"),
+                    error.contains(name) && error.contains("unexpected entry"),
                     "{error}"
                 );
-                assert_eq!(tree_snapshot(&directory), before_marker);
+                assert_eq!(tree_snapshot(&directory), before);
             }
-            fs::remove_file(&marker_path).unwrap();
+            fs::remove_file(&artifact).unwrap();
         }
-
-        let staged_purge = paths
-            .operation
-            .join("gc-stage-purge-intent-00000000000000000000000000000001.pending");
-        fs::write(&staged_purge, b"staged-legacy-purge").unwrap();
-        let before_staged = tree_snapshot(&directory);
-        for error in [
-            gc_preview(&directory, PASSPHRASE).unwrap_err(),
-            gc_quarantine(&directory, PASSPHRASE, &id).unwrap_err(),
-            gc_restore(&directory, PASSPHRASE, &id).unwrap_err(),
-            gc_purge(&directory, PASSPHRASE, &id).unwrap_err(),
-        ] {
-            assert!(error.contains("unexpected entry"), "{error}");
-            assert_eq!(tree_snapshot(&directory), before_staged);
-        }
-        fs::remove_file(&staged_purge).unwrap();
-        fs::remove_dir_all(directory).unwrap();
-
-        let (incomplete_dir, _, _, _) = create_store("legacy-purge-incomplete-op");
-        let incomplete_id = "1".repeat(64);
-        let incomplete_paths = operation_paths(&incomplete_dir, &incomplete_id).unwrap();
-        fs::create_dir_all(
-            incomplete_paths
-                .operation
-                .join(GC_PURGE_TOMBSTONE_DIRECTORY),
-        )
-        .unwrap();
-        let before_incomplete = tree_snapshot(&incomplete_dir);
-        for error in [
-            gc_preview(&incomplete_dir, PASSPHRASE).unwrap_err(),
-            gc_quarantine(&incomplete_dir, PASSPHRASE, &incomplete_id).unwrap_err(),
-        ] {
-            assert!(
-                error.contains(GC_PURGE_TOMBSTONE_DIRECTORY) && error.contains("preserving it"),
-                "{error}"
-            );
-            assert_eq!(tree_snapshot(&incomplete_dir), before_incomplete);
-        }
-        fs::remove_dir_all(incomplete_dir).unwrap();
-    }
-
-    #[test]
-    fn purge_authenticates_plan_before_unconditional_refusal() {
-        let (directory, _, _, id) = quarantined_store("purge-auth-refusal");
-        let before = tree_snapshot(&directory);
-
-        let wrong_passphrase = gc_purge(&directory, "wrong-passphrase", &id).unwrap_err();
-        assert!(
-            !wrong_passphrase.contains("physical v2 GC reclaim is disabled"),
-            "{wrong_passphrase}"
-        );
-        assert_eq!(tree_snapshot(&directory), before);
-
-        let missing_plan = "a".repeat(64);
-        let unknown_plan = gc_purge(&directory, PASSPHRASE, &missing_plan).unwrap_err();
-        assert!(
-            !unknown_plan.contains("physical v2 GC reclaim is disabled"),
-            "{unknown_plan}"
-        );
-        assert_eq!(tree_snapshot(&directory), before);
-
-        gc_restore(&directory, PASSPHRASE, &id).unwrap();
-        let before_restored = tree_snapshot(&directory);
-        let restored_refusal = gc_purge(&directory, PASSPHRASE, &id).unwrap_err();
-        assert!(
-            restored_refusal.contains("physical v2 GC reclaim is disabled"),
-            "{restored_refusal}"
-        );
-        assert!(
-            restored_refusal.contains("--gc-v2-quarantine"),
-            "{restored_refusal}"
-        );
-        assert!(
-            restored_refusal.contains("--gc-v2-restore"),
-            "{restored_refusal}"
-        );
-        assert_eq!(tree_snapshot(&directory), before_restored);
-
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -4576,62 +4027,10 @@ mod tests {
     }
 
     #[test]
-    fn completed_migration_evidence_is_accepted_and_anchored_by_gc() {
-        let directory = create_v1_migration_store(
-            "completed-migration-gc",
-            b"authenticated legacy migration content",
-        );
-        crate::v2_migrate::migrate_v1_to_v2("migration-passphrase", &directory).unwrap();
-        let (kdf, _) = load_kdf_with_fingerprint(&directory).unwrap().unwrap();
-        let key = derive_key("migration-passphrase", &kdf);
-        let orphan = add_orphan(&directory, &key, b"post-migration orphan");
-
-        let preview = gc_preview(&directory, "migration-passphrase").unwrap();
-        assert_eq!(preview.candidate_objects, 1);
-        assert_eq!(preview.candidate_names, vec![object_name(&orphan.id)]);
-        let id = preview.plan_id.unwrap();
-        gc_quarantine(&directory, "migration-passphrase", &id).unwrap();
-        gc_restore(&directory, "migration-passphrase", &id).unwrap();
-        assert!(object_path(&directory, &orphan).unwrap().exists());
-        assert!(directory.join(crate::v2_migrate::PLAN_FILE).exists());
-        assert!(directory.join(crate::v2_migrate::COMPLETION_FILE).exists());
-
-        fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn completed_migration_gc_scan_obeys_the_shared_low_budget() {
-        let directory = create_v1_migration_store(
-            "completed-migration-low-budget",
-            b"bounded completed migration content",
-        );
-        crate::v2_migrate::migrate_v1_to_v2("migration-passphrase", &directory).unwrap();
-        let (kdf, kdf_fingerprint) = load_kdf_with_fingerprint(&directory).unwrap().unwrap();
-        let key = derive_key("migration-passphrase", &kdf);
-        let (_, current) = load(&directory, &key).unwrap();
-        let mut budget = crate::v2_migrate::GcScanBudget::with_limit(0);
-        let error = crate::v2_migrate::gc_completed_evidence_roots(
-            &directory,
-            &key,
-            &kdf_fingerprint,
-            &current,
-            &mut budget,
-        )
-        .err()
-        .unwrap();
-        assert!(
-            error.contains("shared fail-closed GC scan limit"),
-            "{error}"
-        );
-
-        fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
     fn quarantine_resumes_after_every_durability_checkpoint() {
         let (trace, key, _, _) = create_store("fault-trace");
         add_orphan(&trace, &key, b"checkpoint-orphan");
-        let trace_id = gc_preview(&trace, PASSPHRASE).unwrap().plan_id.unwrap();
+        let trace_id = gc_preview(&trace, PASSPHRASE).unwrap().plan_id;
         let recorder = FaultInjectionGuard::record();
         gc_quarantine(&trace, PASSPHRASE, &trace_id).unwrap();
         let events = recorder.events();
@@ -4647,7 +4046,7 @@ mod tests {
             let (directory, key, _, index) = create_store(&format!("fault-{checkpoint}"));
             add_orphan(&directory, &key, b"checkpoint-orphan");
             let root_before = fs::read(directory.join(ROOT_FILE)).unwrap();
-            let id = gc_preview(&directory, PASSPHRASE).unwrap().plan_id.unwrap();
+            let id = gc_preview(&directory, PASSPHRASE).unwrap().plan_id;
             let injector = FaultInjectionGuard::fail_at(checkpoint);
             let result = gc_quarantine(&directory, PASSPHRASE, &id);
             drop(injector);
@@ -4664,13 +4063,13 @@ mod tests {
     fn quarantined_store(label: &str) -> (PathBuf, [u8; 32], DiskIndex, String) {
         let (directory, key, _, index) = create_store(label);
         add_orphan(&directory, &key, b"operation-checkpoint-orphan");
-        let id = gc_preview(&directory, PASSPHRASE).unwrap().plan_id.unwrap();
+        let id = gc_preview(&directory, PASSPHRASE).unwrap().plan_id;
         gc_quarantine(&directory, PASSPHRASE, &id).unwrap();
         (directory, key, index, id)
     }
 
     #[test]
-    fn restore_and_purge_resume_after_every_durability_checkpoint() {
+    fn restore_resumes_after_every_durability_checkpoint() {
         let (restore_trace, _, _, restore_trace_id) = quarantined_store("restore-trace");
         let recorder = FaultInjectionGuard::record();
         gc_restore(&restore_trace, PASSPHRASE, &restore_trace_id).unwrap();
@@ -4696,35 +4095,6 @@ mod tests {
             assert!(read_marker(&paths, &key, &id, "restore").unwrap());
             fs::remove_dir_all(directory).unwrap();
         }
-
-        let (purge_trace, _, _, purge_trace_id) = quarantined_store("purge-trace");
-        let purge_trace_paths = operation_paths(&purge_trace, &purge_trace_id).unwrap();
-        let candidate = fs::read_dir(&purge_trace_paths.quarantine)
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        let before = fs::read(&candidate).unwrap();
-        let error = gc_purge(&purge_trace, PASSPHRASE, &purge_trace_id).unwrap_err();
-        assert!(
-            error.contains("physical v2 GC reclaim is disabled"),
-            "{error}"
-        );
-        assert_eq!(fs::read(candidate).unwrap(), before);
-        assert!(
-            !purge_trace_paths
-                .operation
-                .join(GC_PURGE_TOMBSTONE_DIRECTORY)
-                .exists()
-        );
-        assert!(
-            !purge_trace_paths
-                .operation
-                .join(GC_PURGE_INTENT_FILE)
-                .exists()
-        );
-        fs::remove_dir_all(purge_trace).unwrap();
     }
 
     #[test]
@@ -4735,9 +4105,7 @@ mod tests {
         assert_eq!(baseline.preserved_unidentified_objects, 0);
 
         let valid_orphan = add_orphan(&directory, &key, b"valid authenticatable orphan");
-        let objects_dir = selected_object_directory(&directory)
-            .unwrap()
-            .join(OBJECTS_DIRECTORY);
+        let objects_dir = namespace_directory(&directory).join(OBJECTS_DIRECTORY);
 
         let zero_id = [0x11; 16];
         let zero_name = object_name(&zero_id);
@@ -4768,7 +4136,6 @@ mod tests {
 
         let before = tree_snapshot(&directory);
         let preview = gc_preview(&directory, PASSPHRASE).unwrap();
-        assert!(preview.is_v2);
         assert_eq!(preview.reachable_objects, baseline.reachable_objects);
         assert_eq!(preview.candidate_objects, 1);
         assert_eq!(preview.candidate_names, vec![object_name(&valid_orphan.id)]);
@@ -4780,7 +4147,7 @@ mod tests {
         assert_eq!(preview.preserved_unidentified_names, expected_preserved);
         assert_eq!(tree_snapshot(&directory), before);
 
-        let plan_id = preview.plan_id.unwrap();
+        let plan_id = preview.plan_id;
         let quarantined = gc_quarantine(&directory, PASSPHRASE, &plan_id).unwrap();
         assert_eq!(quarantined.reachable_objects, baseline.reachable_objects);
         assert_eq!(quarantined.candidate_objects, 1);
@@ -4816,9 +4183,7 @@ mod tests {
         // quarantine refuses to touch them.
         let (only_torn_dir, only_torn_key, _, _) = create_store("torn-orphans-only");
         let only_baseline = gc_preview(&only_torn_dir, PASSPHRASE).unwrap();
-        let only_objects = selected_object_directory(&only_torn_dir)
-            .unwrap()
-            .join(OBJECTS_DIRECTORY);
+        let only_objects = namespace_directory(&only_torn_dir).join(OBJECTS_DIRECTORY);
         let only_zero = only_objects.join(&zero_name);
         let only_short = only_objects.join(&short_name);
         let only_torn_file = only_objects.join(&torn_name);
@@ -4834,15 +4199,14 @@ mod tests {
         assert_eq!(only_torn.preserved_unidentified_objects, 3);
         assert_eq!(only_torn.preserved_unidentified_names, expected_preserved);
 
-        let only_torn_plan = only_torn.plan_id.unwrap();
+        let only_torn_plan = only_torn.plan_id;
         let error = gc_quarantine(&only_torn_dir, PASSPHRASE, &only_torn_plan).unwrap_err();
         assert!(error.contains("no orphan candidates"), "{error}");
         assert_eq!(fs::read(&only_zero).unwrap(), b"");
         assert_eq!(fs::read(&only_short).unwrap(), short_bytes);
         assert_eq!(fs::read(&only_torn_file).unwrap(), torn_bytes);
         assert!(
-            !selected_object_directory(&only_torn_dir)
-                .unwrap()
+            !namespace_directory(&only_torn_dir)
                 .join(GC_DIRECTORY)
                 .exists()
         );
@@ -4854,7 +4218,7 @@ mod tests {
     fn identify_orphan_propagates_io_errors_and_digest_changes() {
         let (directory, key, _, _) = create_store("identify-orphan-io");
         let orphan = add_orphan(&directory, &key, b"orphan for io error check");
-        let mut budget = crate::v2_migrate::GcScanBudget::production();
+        let mut budget = GcScanBudget::production();
         let (_, inventory) = inventory_objects(&directory, &mut budget).unwrap();
         let identity = inventory.get(&orphan.id).unwrap().clone();
         let walker = GraphWalker::new(&directory, &key);
@@ -4897,20 +4261,13 @@ mod tests {
     }
 
     #[test]
-    fn kat_gc_plan_v2_digest_summary_and_v1_legacy_compat() {
-        let (directory, key, kdf_fingerprint, _) = create_store("gc-v2-kat-and-v1-compat");
-        let orphan = add_orphan(&directory, &key, b"kat orphan payload");
+    fn gc_plan_carries_a_consistent_inventory_summary() {
+        let (directory, key, kdf_fingerprint, _) = create_store("gc-plan-summary");
+        add_orphan(&directory, &key, b"kat orphan payload");
 
-        // 1. New plans emit gc_version = 2 with inventory_summary and empty objects list.
         let scan = scan_v2(&directory, &key, &kdf_fingerprint).unwrap();
-        assert_eq!(scan.plan.gc_version, GC_VERSION_V2);
-        assert!(scan.plan.core.objects.is_empty());
-        let summary = scan
-            .plan
-            .core
-            .inventory_summary
-            .as_ref()
-            .expect("v2 plan must carry inventory_summary");
+        assert_eq!(scan.plan.gc_version, GC_VERSION);
+        let summary = &scan.plan.core.inventory_summary;
         assert_eq!(summary.total_candidate_objects, 1);
         assert_eq!(
             summary.protected_object_count
@@ -4920,34 +4277,6 @@ mod tests {
         );
         // Deterministic plan_id is invariant to re-serialization.
         assert_eq!(plan_id(&scan.plan.core).unwrap(), scan.plan.plan_id);
-
-        // 2. Legacy gc_version = 1 plan still validates, quarantines, and restores cleanly.
-        let mut budget = crate::v2_migrate::GcScanBudget::production();
-        let (ns, inventory) = inventory_objects(&directory, &mut budget).unwrap();
-        let legacy_core = GcPlanCore {
-            format_version: FORMAT_VERSION,
-            canonical_drive_path: None,
-            object_namespace: ns,
-            kdf_fingerprint: kdf_fingerprint.clone(),
-            anchors: scan.plan.core.anchors.clone(),
-            objects: inventory.into_values().collect(),
-            candidates: scan.plan.core.candidates.clone(),
-            preserved_unidentified: Vec::new(),
-            inventory_summary: None,
-        };
-        let legacy_id = plan_id(&legacy_core).unwrap();
-        let legacy_plan = GcPlan {
-            gc_version: GC_VERSION_V1,
-            plan_id: legacy_id.clone(),
-            core: legacy_core,
-        };
-        validate_plan(&legacy_plan, &legacy_id, &directory).unwrap();
-        persist_gc_plan(&directory, &key, &legacy_plan).unwrap();
-        let quarantined = gc_quarantine(&directory, PASSPHRASE, &legacy_id).unwrap();
-        assert_eq!(quarantined.candidate_objects, 1);
-        assert_eq!(quarantined.candidate_names, vec![object_name(&orphan.id)]);
-        assert_eq!(gc_restore(&directory, PASSPHRASE, &legacy_id).unwrap(), 1);
-        assert!(object_path(&directory, &orphan).unwrap().exists());
 
         fs::remove_dir_all(directory).unwrap();
     }
@@ -4979,7 +4308,7 @@ mod tests {
         }
 
         // Compact with keep_generations: 3 -> retains gens 8, 9, 10; gens 1..=7 become candidates!
-        let report_keep = ledger::compact_v2(
+        let report_keep = ledger::compact(
             &directory,
             PASSPHRASE,
             ledger::CompactOptions {
@@ -5009,8 +4338,8 @@ mod tests {
             );
         }
 
-        // Now clear retention window via compact_v2(keep_generations: 0) -> no new checkpoint, gens 1..=10 all candidates!
-        let report_clear = ledger::compact_v2(
+        // Now clear retention window via compact(keep_generations: 0) -> no new checkpoint, gens 1..=10 all candidates!
+        let report_clear = ledger::compact(
             &directory,
             PASSPHRASE,
             ledger::CompactOptions {
@@ -5032,7 +4361,7 @@ mod tests {
                 object_name(&g.id)
             );
         }
-        let plan_id = preview_all.plan_id.clone().unwrap();
+        let plan_id = preview_all.plan_id.clone();
         gc_quarantine(&directory, PASSPHRASE, &plan_id).unwrap();
 
         // Remount recovery + full live file scrub MUST succeed WITHOUT generations 1..=10!
@@ -5046,8 +4375,7 @@ mod tests {
         );
         let (loaded_idx, loaded_state) = load_with_pin(&directory, &key, &pin).unwrap();
         assert_eq!(loaded_state.number, 11);
-        validate_reachable_v2_files_with_pin(&directory, &key, &loaded_idx, &pin, &mut cache)
-            .unwrap();
+        validate_reachable_files_with_pin(&directory, &key, &loaded_idx, &pin, &mut cache).unwrap();
 
         // Restore brings all prior generations back cleanly.
         gc_restore(&directory, PASSPHRASE, &plan_id).unwrap();
@@ -5067,7 +4395,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s12.number, 12);
-        let report_seq2 = ledger::compact_v2(
+        let report_seq2 = ledger::compact(
             &directory,
             PASSPHRASE,
             ledger::CompactOptions {
@@ -5087,81 +4415,6 @@ mod tests {
         assert_eq!(ckpt2.genesis_origin, gen_refs[0]);
         assert_eq!(ckpt2.prior_origin, loaded_state.generation);
         assert_eq!(ckpt2.prior_origin_number, 11);
-
-        drop(pin);
-        fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn migrated_v1_to_v2_store_compacts_and_quarantines_pre_checkpoint_objects() {
-        let directory =
-            create_v1_migration_store("migrated-compact-gc", b"initial legacy blob migrated to v2");
-        crate::v2_migrate::migrate_v1_to_v2("migration-passphrase", &directory).unwrap();
-        let (kdf, kdf_fingerprint) = load_kdf_with_fingerprint(&directory).unwrap().unwrap();
-        let key = derive_key("migration-passphrase", &kdf);
-        let pin = V2NamespacePin::capture(&directory).unwrap();
-        let (_, gen1) = load_with_pin(&directory, &key, &pin).unwrap();
-
-        // Commit a new generation overwriting the migrated content.
-        let idx2 = test_index("post-migration.txt");
-        let gen2 = commit_with_phase_pinned(
-            &directory,
-            &key,
-            &serde_json::to_vec(&idx2).unwrap(),
-            Some(&gen1),
-            &kdf_fingerprint,
-            &pin,
-        )
-        .unwrap();
-        assert_eq!(gen2.number, 2);
-
-        // Compact past migration gen 1.
-        let report = ledger::compact_v2(
-            &directory,
-            "migration-passphrase",
-            ledger::CompactOptions {
-                keep_generations: 0,
-                evidence_only: false,
-                allow_behind_remote: false,
-            },
-        )
-        .unwrap();
-        assert!(report.checkpoint_created);
-        assert_eq!(report.head_generation, 3);
-
-        // GC must now mark gen 1 and its migrated objects as quarantine candidates!
-        let preview = gc_preview(&directory, "migration-passphrase").unwrap();
-        assert!(
-            preview
-                .candidate_names
-                .contains(&object_name(&gen1.generation.id)),
-            "compacted migrated store must allow quarantining gen 1"
-        );
-        let plan_id = preview.plan_id.unwrap();
-        gc_quarantine(&directory, "migration-passphrase", &plan_id).unwrap();
-        assert!(!object_path(&directory, &gen1.generation).unwrap().exists());
-
-        // Completed migration validation still succeeds via genesis_origin binding,
-        // and v1 `_index.age` + migration plan/completion/receipts remain intact!
-        let (_, head3) = load_with_pin(&directory, &key, &pin).unwrap();
-        assert!(
-            crate::v2_migrate::validate_completed_migration_evidence_with_pin(
-                &directory,
-                &key,
-                &kdf_fingerprint,
-                &head3,
-                &pin,
-            )
-            .unwrap()
-        );
-        assert!(directory.join("_index.age").exists());
-        assert!(directory.join(crate::v2_migrate::PLAN_FILE).exists());
-        assert!(directory.join(crate::v2_migrate::COMPLETION_FILE).exists());
-        assert!(
-            directory
-                .join(crate::v2_migrate::PROGRESS_DIRECTORY)
-                .exists()
-        );
 
         drop(pin);
         fs::remove_dir_all(directory).unwrap();
@@ -5203,7 +4456,7 @@ mod tests {
         // Mid-quarantine tamper of a live object under chunk = 4 must fail closed.
         {
             let _chunk = gc_scan_chunk_override::Guard::set(4);
-            let fresh_id = gc_preview(&directory, PASSPHRASE).unwrap().plan_id.unwrap();
+            let fresh_id = gc_preview(&directory, PASSPHRASE).unwrap().plan_id;
             let fresh_plan = scan_v2(&directory, &key, &kdf_fingerprint).unwrap().plan;
             persist_gc_plan(&directory, &key, &fresh_plan).unwrap();
             let (_, current) = load(&directory, &key).unwrap();
@@ -5234,7 +4487,7 @@ mod tests {
         assert_eq!(p1.candidate_objects, 3);
         assert_eq!(p1.total_candidate_objects, 8);
         assert!(p1.has_more_candidates);
-        let id1 = p1.plan_id.unwrap();
+        let id1 = p1.plan_id;
         gc_quarantine(&directory, PASSPHRASE, &id1).unwrap();
 
         // Batch 2: 3 of 5.
@@ -5242,7 +4495,7 @@ mod tests {
         assert_eq!(p2.candidate_objects, 3);
         assert_eq!(p2.total_candidate_objects, 5);
         assert!(p2.has_more_candidates);
-        let id2 = p2.plan_id.unwrap();
+        let id2 = p2.plan_id;
         gc_quarantine(&directory, PASSPHRASE, &id2).unwrap();
 
         // Batch 3: 2 of 2.
@@ -5250,7 +4503,7 @@ mod tests {
         assert_eq!(p3.candidate_objects, 2);
         assert_eq!(p3.total_candidate_objects, 2);
         assert!(!p3.has_more_candidates);
-        let id3 = p3.plan_id.unwrap();
+        let id3 = p3.plan_id;
         gc_quarantine(&directory, PASSPHRASE, &id3).unwrap();
 
         // After all 3 batches: 0 candidates remaining.
@@ -5290,9 +4543,7 @@ mod tests {
         // Verify for_each_object_streaming still sees an object in prefix 0x00
         // even when Pass 0 histogram reported 0 for prefix 0x00.
         let (directory, key, _, _) = create_store("streaming-leading-zero-coverage");
-        let objects_dir = selected_object_directory(&directory)
-            .unwrap()
-            .join(OBJECTS_DIRECTORY);
+        let objects_dir = namespace_directory(&directory).join(OBJECTS_DIRECTORY);
         let low_id = [0x00u8; 16];
         let low_name = object_name(&low_id);
         let ct =
@@ -5319,7 +4570,7 @@ mod tests {
         // (same key and KDF fingerprint) but different random lineage_ids.
         let (store_a, _, _, _) = create_store("gc-ledger-lineage-a");
         let (store_b, _, _, _) = create_store("gc-ledger-lineage-b");
-        ledger::compact_v2(
+        ledger::compact(
             &store_a,
             PASSPHRASE,
             ledger::CompactOptions {
@@ -5344,12 +4595,8 @@ mod tests {
                 }
             }
         }
-        let ledger_a = selected_object_directory(&store_a)
-            .unwrap()
-            .join(ledger::LEDGER_DIRECTORY);
-        let ledger_b = selected_object_directory(&store_b)
-            .unwrap()
-            .join(ledger::LEDGER_DIRECTORY);
+        let ledger_a = namespace_directory(&store_a).join(ledger::LEDGER_DIRECTORY);
+        let ledger_b = namespace_directory(&store_b).join(ledger::LEDGER_DIRECTORY);
         copy_dir_recursive(&ledger_a, &ledger_b);
 
         let err = gc_preview(&store_b, PASSPHRASE).unwrap_err();

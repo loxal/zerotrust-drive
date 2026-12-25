@@ -542,7 +542,7 @@ fn edit(ztfs: &ZeroTrustFs, number: usize, file_len: usize) {
 }
 
 fn mount(base: &Path) -> ZeroTrustFs {
-    let mut ztfs = ZeroTrustFs::new_v2(PASSPHRASE, base.to_path_buf());
+    let mut ztfs = ZeroTrustFs::new(PASSPHRASE, base.to_path_buf());
     ztfs.stop_debounce_thread_for_test();
     ztfs
 }

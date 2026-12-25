@@ -252,7 +252,6 @@ fn setup(args: SetupArgs) -> Result<Vec<String>, String> {
                 StoreArgs {
                     remote: plan.name.as_str().to_string(),
                     encrypted_dir: store.clone(),
-                    passphrase: None,
                     passphrase_file: None,
                 },
                 action,
@@ -545,14 +544,11 @@ fn initial_step(
     display: &str,
 ) -> Result<Initial, String> {
     match (remote, local) {
-        (_, StoreKind::V1) => Err(format!(
-            "{display} is a v1 store; migrate it first with `zdrive --migrate-v2 --encrypted-dir {display}`"
-        )),
         (RemoteStore::Unknown(error), _) => Err(format!(
             "remote {name} is signed in, but its Drive folder could not be read ({error}); run setup again when Drive is reachable"
         )),
         (RemoteStore::Present, _) => Ok(Initial::Pull),
-        (RemoteStore::Absent, StoreKind::V2) => Ok(Initial::Push),
+        (RemoteStore::Absent, StoreKind::Ready) => Ok(Initial::Push),
         (RemoteStore::Absent, StoreKind::Absent) => Ok(Initial::CreateOnMount),
         (RemoteStore::Absent, StoreKind::PendingBootstrap) => Err(format!(
             "{display} holds an interrupted first pull, but the Drive folder of remote {name} holds no store; empty {display} or choose another --store"
@@ -955,18 +951,23 @@ mod tests {
             step(RemoteStore::Present, StoreKind::Absent),
             Ok(Initial::Pull)
         );
-        assert_eq!(step(RemoteStore::Present, StoreKind::V2), Ok(Initial::Pull));
+        assert_eq!(
+            step(RemoteStore::Present, StoreKind::Ready),
+            Ok(Initial::Pull)
+        );
         assert_eq!(
             step(RemoteStore::Present, StoreKind::PendingBootstrap),
             Ok(Initial::Pull)
         );
-        assert_eq!(step(RemoteStore::Absent, StoreKind::V2), Ok(Initial::Push));
+        assert_eq!(
+            step(RemoteStore::Absent, StoreKind::Ready),
+            Ok(Initial::Push)
+        );
         assert_eq!(
             step(RemoteStore::Absent, StoreKind::Absent),
             Ok(Initial::CreateOnMount)
         );
         assert!(step(RemoteStore::Absent, StoreKind::PendingBootstrap).is_err());
-        assert!(step(RemoteStore::Present, StoreKind::V1).is_err());
         let unknown = step(RemoteStore::Unknown("timeout".into()), StoreKind::Absent);
         assert!(unknown.unwrap_err().contains("timeout"));
     }

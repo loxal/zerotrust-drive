@@ -18,6 +18,7 @@ pub(crate) enum DurabilityEvent {
     Recovery,
 }
 
+#[cfg(test)]
 const INJECTED_CRASH: &str = "deterministic injected crash";
 
 #[cfg(test)]
@@ -91,6 +92,7 @@ pub(crate) fn checkpoint(event: DurabilityEvent, context: &str) -> io::Result<()
     }
 }
 
+#[cfg(test)]
 pub(crate) fn is_injected_crash(error: &io::Error) -> bool {
     error.to_string().starts_with(INJECTED_CRASH)
 }

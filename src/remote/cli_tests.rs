@@ -48,7 +48,6 @@ fn remote_commands_parse_and_leave_the_mount_default_alone() {
         RemoteCommand::Push(args) => {
             assert_eq!(args.remote, "gd");
             assert_eq!(args.encrypted_dir, Path::new("/s"));
-            assert!(args.passphrase.is_none());
         }
         other => panic!("{other:?}"),
     }
@@ -126,7 +125,7 @@ fn push_bootstrap_pull_status_and_verify_run_through_execute() {
         cloned.lines[0].starts_with("new replica at generation"),
         "{cloned:?}"
     );
-    assert_eq!(inspect_store(&base, "replica").unwrap(), StoreKind::V2);
+    assert_eq!(inspect_store(&base, "replica").unwrap(), StoreKind::Ready);
     let status = run_command(&env, Action::Status, &base, &replica_state).unwrap();
     assert!(status.healthy);
     assert!(
@@ -209,18 +208,11 @@ fn only_pull_may_enter_an_unfinished_or_missing_store() {
 
     std::fs::remove_file(base.join(sync::PULL_PENDING_FILE)).unwrap();
     std::fs::write(base.join("_index.age"), b"v1").unwrap();
-    assert_eq!(inspect_store(base, "d").unwrap(), StoreKind::V1);
-    for action in [Action::Push, Action::Pull] {
-        let error = admit(action, StoreKind::V1, &name, "d").unwrap_err();
-        assert!(error.to_string().contains("--migrate-v2"), "{error}");
-    }
-
-    std::fs::write(base.join("_rekey.lock"), b"").unwrap();
-    assert!(
-        inspect_store(base, "d")
-            .unwrap_err()
-            .contains("_rekey.lock")
-    );
+    let error = inspect_store(base, "d").unwrap_err();
+    assert!(error.contains("store format v0"), "{error}");
+    std::fs::write(base.join("_kdf.json"), b"{}").unwrap();
+    let error = inspect_store(base, "d").unwrap_err();
+    assert!(error.contains("store format v1"), "{error}");
 }
 
 #[test]
@@ -898,11 +890,6 @@ fn remote_gc_cli_flags_validation_and_passphrase_refusal() {
     };
     let err = perm_only.options().validate().unwrap_err();
     assert!(err.contains("--apply"), "{err}");
-
-    // --passphrase is refused with exit code 2.
-    let with_pass = remote_command(&["remote", "gc", "--remote", "gd", "--passphrase", "secret"]);
-    assert!(refused_passphrase_flag(&with_pass).is_some());
-    assert_eq!(run(with_pass), 2);
 }
 
 #[test]

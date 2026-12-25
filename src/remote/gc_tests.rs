@@ -575,7 +575,7 @@ fn origin_checkpoint_default_preserves_lagging_replicas_and_prune_reclaims_pre_c
         assert!(matches!(err, RemoteError::Integrity(_)), "{label}: {err}");
 
         // Compact locally (creating OriginCheckpoint at gen 6) and push 6 and 7.
-        let compact = crate::v2::compact_v2(
+        let compact = crate::v2::compact(
             &replica_a.base,
             PASSPHRASE,
             crate::v2::CompactOptions {
@@ -984,7 +984,7 @@ fn a_repair_stops_at_history_that_local_gc_removed() {
             env.pull(store).unwrap();
             compact_keeping(store, 0);
             let plan = crate::v2::gc_preview(&store.base, PASSPHRASE).unwrap();
-            crate::v2::gc_quarantine(&store.base, PASSPHRASE, &plan.plan_id.unwrap()).unwrap();
+            crate::v2::gc_quarantine(&store.base, PASSPHRASE, &plan.plan_id).unwrap();
         },
         false,
     );
@@ -1017,7 +1017,7 @@ fn compact(store: &mut Store) {
 }
 
 fn compact_keeping(store: &mut Store, keep_generations: u64) {
-    let report = crate::v2::compact_v2(
+    let report = crate::v2::compact(
         &store.base,
         PASSPHRASE,
         crate::v2::CompactOptions {
@@ -1379,7 +1379,7 @@ fn optional_repack_compacts_partially_live_pack_and_recovers_from_faults() {
         // mostly live even after G_2 becomes dead at checkpoint 3), push, then compact!
         store.write("big.bin", content(3, 8 * 1024));
         assert_eq!(env.push(&store).unwrap().number, 2);
-        let compact = crate::v2::compact_v2(
+        let compact = crate::v2::compact(
             &store.base,
             PASSPHRASE,
             crate::v2::CompactOptions {
@@ -1477,7 +1477,7 @@ fn mid_delete_faults_in_phase_6a_and_6b_preserve_integrity_and_recover() {
         env.push(&store).unwrap();
         store.write("f.txt", content(2, 2048));
         env.push(&store).unwrap();
-        let compact = crate::v2::compact_v2(
+        let compact = crate::v2::compact(
             &store.base,
             PASSPHRASE,
             crate::v2::CompactOptions {

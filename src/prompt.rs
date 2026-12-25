@@ -158,15 +158,6 @@ fn read_line(reader: &mut impl Read) -> io::Result<Vec<u8>> {
     Ok(line)
 }
 
-/// Refusal shown when `--passphrase` is passed on the command line.
-pub(crate) const REFUSED_PASSPHRASE_FLAG: &str = "--passphrase is no longer accepted because command-line arguments are visible to other local users in the process list; provide the passphrase via ZEROTRUST_PASSPHRASE, $CREDENTIALS_DIRECTORY/zdrive-passphrase, --passphrase-file, or the interactive terminal prompt";
-
-/// Refusal shown when `--new-passphrase` is passed on the command line.
-pub(crate) const REFUSED_NEW_PASSPHRASE_FLAG: &str = "--new-passphrase is no longer accepted because command-line arguments are visible to other local users in the process list; use --rekey with ZEROTRUST_NEW_PASSPHRASE or the interactive terminal prompt";
-
-/// Refusal shown when both `--passphrase` and `--new-passphrase` are passed.
-pub(crate) const REFUSED_BOTH_PASSPHRASE_FLAGS: &str = "--passphrase and --new-passphrase are no longer accepted because command-line arguments are visible to other local users in the process list; provide the current passphrase via ZEROTRUST_PASSPHRASE, $CREDENTIALS_DIRECTORY/zdrive-passphrase, --passphrase-file, or the interactive terminal prompt, and use --rekey with ZEROTRUST_NEW_PASSPHRASE or the interactive terminal prompt for the new passphrase";
-
 /// Where a resolved passphrase came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PassphraseSource {
@@ -299,8 +290,9 @@ pub(crate) fn resolve_current(
     }
 }
 
-/// Resolve the passphrase a rekey rotates to. It is always confirmed when
-/// prompted, and there is no fallback: rotation needs an explicit secret.
+/// Resolve the passphrase a store is changed to. It is always confirmed when
+/// prompted, and there is no fallback: a change needs an explicit secret.
+#[cfg(test)]
 pub(crate) fn resolve_new(
     from_env: Option<String>,
     reader: Option<&mut dyn SecretReader>,
@@ -315,7 +307,7 @@ pub(crate) fn resolve_new(
             "zerotrust-drive: repeat the new passphrase: ",
         ),
         None => Err(
-            "passphrase rotation needs a new passphrase: set ZEROTRUST_NEW_PASSPHRASE or run from a terminal to be prompted"
+            "changing the passphrase needs a new one: set ZEROTRUST_NEW_PASSPHRASE or run from a terminal to be prompted"
                 .to_string(),
         ),
     }

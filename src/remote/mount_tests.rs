@@ -26,7 +26,7 @@ fn name() -> RemoteName {
 }
 
 fn mount(store: &Store) -> ZeroTrustFs {
-    let mut ztfs = ZeroTrustFs::new_v2(PASSPHRASE, store.base.clone());
+    let mut ztfs = ZeroTrustFs::new(PASSPHRASE, store.base.clone());
     ztfs.stop_debounce_thread_for_test();
     ztfs
 }
@@ -239,9 +239,6 @@ fn a_foreign_root_seen_while_idle_blocks_writes_until_remount() {
     other.write("b.txt", content(5, 50));
     env.push(&other).unwrap();
     wait_until("the write block", || blocked(&ztfs));
-    // Restoring writes after a healthy flush keeps the remote block.
-    ztfs.inner.restore_writes_if_healthy();
-    assert!(blocked(&ztfs));
 
     let outcome = replicator.finish(LIMIT);
     assert!(
@@ -466,7 +463,7 @@ fn startup_catch_up_goes_offline_within_shared_deadline() {
             name: name(),
             folder_id: env.folder.clone(),
             folder_hint: "ZeroTrust Drive",
-            kind: StoreKind::V2,
+            kind: StoreKind::Ready,
             base: &store.base,
             display: "test-store".to_string(),
             passphrase: PASSPHRASE.to_string(),
@@ -497,7 +494,7 @@ fn startup_catch_up_goes_offline_within_shared_deadline() {
             name: name(),
             folder_id: env.folder.clone(),
             folder_hint: "ZeroTrust Drive",
-            kind: StoreKind::V2,
+            kind: StoreKind::Ready,
             base: &store.base,
             display: "test-store".to_string(),
             passphrase: PASSPHRASE.to_string(),
@@ -577,7 +574,7 @@ fn mount_replicates_commits_and_releases_lease_through_non_drive_provider() {
             name: name(),
             folder_id: folder.clone(),
             folder_hint: "Memory Remote",
-            kind: StoreKind::V2,
+            kind: StoreKind::Ready,
             base: &store.base,
             display: "mem-store".to_string(),
             passphrase: PASSPHRASE.to_string(),
@@ -640,7 +637,7 @@ fn mount_replicates_commits_and_releases_lease_against_yandex_disk_http() {
             name: name(),
             folder_id: folder.to_string(),
             folder_hint: folder,
-            kind: StoreKind::V2,
+            kind: StoreKind::Ready,
             base: &store.base,
             display: "yandex-store".to_string(),
             passphrase: PASSPHRASE.to_string(),
