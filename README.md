@@ -42,10 +42,9 @@ work, and on every `fsync`. Opening files, or `fsync` without a change, writes n
 
 1. Install zdrive. On Linux, install the `.deb` or the tarball from a
    [release](https://github.com/loxal/zerotrust-drive/releases), see
-   [Linux installation](#linux-installation). On macOS, install
-   [macFUSE](https://macfuse.github.io/) and the release's `zdrive-macos-aarch64` binary as
-   `zdrive` on your `PATH`; with macFUSE 5 no kernel extension is needed (see
-   [Prerequisites](#prerequisites)).
+   [Linux installation](#linux-installation). On macOS 27 or newer, install and enable macFUSE
+   (see [Prerequisites](#prerequisites)) and put the release's `zdrive-macos-aarch64` binary on
+   your `PATH` as `zdrive`.
 2. Run the guided setup with your Google account:
 
        zdrive setup --account you@gmail.com
@@ -673,8 +672,8 @@ instance is refused.
 
 - **macOS:** a LaunchAgent `~/Library/LaunchAgents/net.loxal.zerotrust-drive.<name>.plist` starts
   the drive at login and restarts it after a failure. Its log is
-  `~/Library/Logs/zerotrust-drive/<name>.log`. The mount relies on the macFUSE approval you gave
-  when installing macFUSE.
+  `~/Library/Logs/zerotrust-drive/<name>.log`. The mount needs macFUSE enabled once, see
+  [Prerequisites](#prerequisites).
 - **Linux:** a systemd user unit `zerotrust-drive@<name>.service` (`Type=notify`, restarted on
   failure) starts the drive at boot. Boot start needs lingering for your user; zdrive enables it
   when polkit allows, and otherwise prints the exact `sudo loginctl enable-linger <user>` to run.
@@ -797,31 +796,23 @@ A quiet-host rerun is listed in `TODO.md`. The artifacts, by SHA-256 prefix:
 
 A FUSE implementation is required. Install the one for your OS:
 
-- **macOS** - [macFUSE](https://macfuse.github.io/)
+- **macOS** - macOS 27 or newer with [macFUSE](https://macfuse.github.io/) 5.5.0 or newer: run
+  `brew install --cask macfuse`, then enable macFUSE in System Settings > General > Login Items &
+  Extensions > File System Extensions
 - **Linux** - FUSE 3 (the `fuse3` package; the `.deb` below installs it for you)
 - **Windows** - not supported (would require [WinFSP](https://winfsp.dev/) and a different FUSE crate)
 
-[Plain mode](#plain-mode) needs no FUSE. `zdrive doctor` reports whether FUSE is ready, which
-macFUSE version is installed, and which backend a mount will use.
+[Plain mode](#plain-mode) needs no FUSE. `zdrive doctor` reports whether FUSE is ready and which
+macFUSE version is installed.
 
-On macOS, macFUSE offers two backends, chosen with `--fuse-backend auto|kext|fskit` on a mount,
-`zdrive setup` and `zdrive service install`:
+On macOS, zdrive mounts through macFUSE's FSKit module, which runs in user space; no kernel
+extension is involved. A mount on an older macOS or macFUSE is refused with the versions it needs.
+macOS does not tell whether the module is enabled: `zdrive doctor` then reports macFUSE as
+`unconfirmed`, and only a mount can tell. If macOS does not start the module, the mount warns after
+30 seconds and fails after two minutes with the setting to check.
 
-- `kext`: macFUSE's kernel extension, which loads at the first mount once macOS allows it under
-  System Settings > Privacy & Security; on Apple silicon, kernel extensions must first be enabled
-  in recoveryOS.
-- `fskit` (since 0.19.0): macFUSE 5's FSKit module (macOS 15.4 or newer), which runs in user
-  space and needs no kernel extension. Enable it under System Settings > General > Login Items &
-  Extensions > File System Extensions. On macFUSE before 5.5.0, a killed drive leaves its FSKit
-  volume hung; `zdrive doctor` warns about this and names the process to end.
-- `auto` (the default) uses the kernel extension when macOS has loaded it or loads it now, and
-  otherwise the FSKit module. A service stores the backend only when it is not `auto`.
-
-Some macOS versions, such as 27, do not list macFUSE's FSKit module even while it works. `zdrive
-doctor` then reports macFUSE as `unconfirmed`, and only a mount can tell. If macOS does not start
-the module, the mount warns after 30 seconds and fails after two minutes with the settings to check.
-
-Linux refuses the macOS backends.
+Since 0.30.0 there is no `--fuse-backend` option. A service that stored `fuse_backend` is refused
+until that line is deleted from its definition; the message names the file.
 
 #### Linux installation
 
