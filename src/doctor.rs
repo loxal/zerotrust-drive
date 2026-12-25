@@ -44,12 +44,25 @@ pub(crate) struct Report {
 struct Fuse {
     flavour: &'static str,
     ready: bool,
+    /// macOS: only a mount can tell whether macFUSE works here; `ready` is
+    /// false then.
+    unconfirmed: bool,
     detail: String,
     /// macOS: what `--fuse-backend auto` mounts through now, `kext` or
-    /// `fskit`.
+    /// `fskit`; absent when only a mount can tell.
     backend: Option<&'static str>,
     /// macOS: the installed macFUSE version.
     version: Option<String>,
+}
+
+impl Fuse {
+    fn readiness(self) -> Result<Option<String>, String> {
+        match (self.ready, self.unconfirmed) {
+            (true, _) => Ok(None),
+            (false, true) => Ok(Some(self.detail)),
+            (false, false) => Err(self.detail),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -250,10 +263,10 @@ fn gather(runner: &dyn Runner) -> Report {
     report
 }
 
-/// Whether this host can mount a drive now, and why not.
-pub(crate) fn fuse_readiness() -> (bool, String) {
-    let fuse = host_fuse(&service::SystemRunner);
-    (fuse.ready, fuse.detail)
+/// Whether this host can mount a drive now: the reason when it cannot, and a
+/// note when only a mount can tell.
+pub(crate) fn fuse_readiness() -> Result<Option<String>, String> {
+    host_fuse(&service::SystemRunner).readiness()
 }
 
 #[cfg(target_os = "linux")]
@@ -290,6 +303,7 @@ fn host_fuse(_runner: &dyn Runner) -> Fuse {
     Fuse {
         flavour: "none",
         ready: false,
+        unconfirmed: false,
         detail: "zdrive mounts only on Linux and macOS".to_string(),
         backend: None,
         version: None,
@@ -364,6 +378,7 @@ fn linux_fuse(
         return Fuse {
             flavour: "none",
             ready: false,
+            unconfirmed: false,
             detail,
             backend: None,
             version: None,
@@ -379,6 +394,7 @@ fn linux_fuse(
         return Fuse {
             flavour,
             ready: false,
+            unconfirmed: false,
             detail: format!(
                 "{} is missing: load the module with sudo modprobe fuse; a container needs --device /dev/fuse",
                 device.display()
@@ -393,6 +409,7 @@ fn linux_fuse(
         return Fuse {
             flavour,
             ready: false,
+            unconfirmed: false,
             detail: format!(
                 "{} is not setuid root, so only root can mount: reinstall fuse3",
                 helper.display()
@@ -404,6 +421,7 @@ fn linux_fuse(
     Fuse {
         flavour,
         ready: true,
+        unconfirmed: false,
         detail: format!("{} and {}", helper.display(), device.display()),
         backend: None,
         version: None,
@@ -414,14 +432,16 @@ fn linux_fuse(
 /// extension loads on the first mount once macOS allows it, so "not loaded"
 /// without FSKit is advice, not a failure. FSKit's own settings file is never
 /// read: it lives in another app's container, which can raise a privacy
-/// prompt, and pluginkit already shows whether the module is in use.
+/// prompt. pluginkit may leave a working module out, and doctor never loads
+/// the extension to find out.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn macos_fuse(bundle: &Path, dev: &Path, fskit_modules: Option<&str>) -> Fuse {
-    use crate::fskit;
+    use crate::fskit::{self, Backend, Module};
     if !bundle.is_dir() {
         return Fuse {
             flavour: "none",
             ready: false,
+            unconfirmed: false,
             detail: "macFUSE is not installed: get it from https://macfuse.github.io (plain sync mode needs no FUSE)"
                 .to_string(),
             backend: None,
@@ -432,27 +452,44 @@ fn macos_fuse(bundle: &Path, dev: &Path, fskit_modules: Option<&str>) -> Fuse {
         .ok()
         .and_then(|plist| fskit::bundle_version(&plist));
     let loaded = fskit::kext_loaded(dev);
-    let registered = fskit_modules.is_some_and(fskit::registered_in);
-    let backend = fskit::resolve(fskit::BackendArg::Auto, loaded, registered);
-    let detail = match (loaded, registered) {
-        (true, _) => "macFUSE kernel extension loaded".to_string(),
-        (false, true) => "macFUSE's kernel extension is not loaded; mounts go through its FSKit module".to_string(),
-        (false, false) => "macFUSE is installed but neither backend is usable yet: enable its FSKit module (macOS 15.4 or newer, no kernel extension) under System Settings > General > Login Items & Extensions > File System Extensions, or let the first mount load its kernel extension, which macOS must allow under System Settings > Privacy & Security (on Apple silicon after enabling kernel extensions in recoveryOS)".to_string(),
+    let module = fskit::module_state(fskit_modules, fskit::module_installed(bundle));
+    let advice = fskit::ENABLE_ADVICE;
+    let (backend, detail) = match (loaded, module) {
+        (true, _) => (
+            Some(Backend::Kernel),
+            "macFUSE kernel extension loaded".to_string(),
+        ),
+        (false, Module::Listed) => (
+            Some(Backend::Fskit),
+            "macFUSE's kernel extension is not loaded; mounts go through its FSKit module"
+                .to_string(),
+        ),
+        (false, Module::Unlisted) => (
+            None,
+            format!(
+                "macOS does not say whether macFUSE may mount: its kernel extension is not loaded and its FSKit module is not listed, which can happen while it works. A mount tries the kernel extension, then FSKit. If it fails, {advice}"
+            ),
+        ),
+        (false, Module::Unusable) => (
+            Some(Backend::Kernel),
+            format!("macFUSE is installed but neither backend is usable yet: {advice}"),
+        ),
     };
     Fuse {
         flavour: "macfuse",
-        ready: loaded || registered,
+        ready: loaded || module == Module::Listed,
+        unconfirmed: !loaded && module == Module::Unlisted,
         detail,
-        backend: Some(backend.as_str()),
+        backend: backend.map(Backend::as_str),
         version: version.map(|(major, minor, patch)| format!("{major}.{minor}.{patch}")),
     }
 }
 
-/// Advice when FSKit mounts with a macFUSE whose volumes hang after their
+/// Advice when FSKit mounts, or may, with a macFUSE whose volumes hang after their
 /// server is killed (macfuse/macfuse#1201).
 fn fskit_hang_note(fuse: &Fuse) -> Option<String> {
     let version = crate::fskit::parse_version(fuse.version.as_deref()?)?;
-    (fuse.backend == Some("fskit") && version < crate::fskit::RECOVERING_VERSION).then(|| {
+    (fuse.backend != Some("kext") && version < crate::fskit::RECOVERING_VERSION).then(|| {
         let (major, minor, patch) = crate::fskit::RECOVERING_VERSION;
         format!(
             "macFUSE {} leaves an FSKit volume hung when zdrive is killed instead of stopped: every access to it blocks until the volume's {} process ends (quit it in Activity Monitor) or you log out; macFUSE {major}.{minor}.{patch} or newer recovers on its own",
@@ -660,10 +697,10 @@ impl Report {
                 .version
                 .as_deref()
                 .map_or_else(String::new, |version| format!(" {version}")),
-            if self.fuse.ready {
-                "ready"
-            } else {
-                "not ready"
+            match (self.fuse.ready, self.fuse.unconfirmed) {
+                (true, _) => "ready",
+                (false, true) => "unconfirmed",
+                (false, false) => "not ready",
             },
             self.fuse
                 .backend
@@ -775,6 +812,7 @@ pub(crate) fn plain_report_for_tests(paths: &Paths) -> (String, serde_json::Valu
         fuse: Fuse {
             flavour: "macfuse",
             ready: true,
+            unconfirmed: false,
             detail: String::new(),
             backend: Some("kext"),
             version: None,
@@ -1069,19 +1107,37 @@ mod tests {
             idle.detail
         );
         assert_eq!(idle.version, None, "no Info.plist");
+        assert!(!idle.unconfirmed, "this macFUSE has no FSKit module");
+
+        std::fs::create_dir_all(
+            bundle
+                .join("Contents/Resources/macfuse.app/Contents/Extensions")
+                .join(format!("{}.appex", crate::fskit::MODULE_ID)),
+        )
+        .unwrap();
         // A module the user set to be ignored does not count.
         let ignored = "-    io.macfuse.app.fsmodule.macfuse((null))\n";
-        assert!(!macos_fuse(&bundle, &dev, Some(ignored)).ready);
-        // pluginkit failed or was not asked.
-        assert!(!macos_fuse(&bundle, &dev, None).ready);
+        let ignored = macos_fuse(&bundle, &dev, Some(ignored));
+        assert_eq!((ignored.ready, ignored.unconfirmed), (false, false));
+        assert!(ignored.readiness().is_err());
 
         std::fs::write(
             bundle.join("Contents/Info.plist"),
             "<dict>\n\t<key>CFBundleShortVersionString</key>\n\t<string>5.4.0</string>\n</dict>",
         )
         .unwrap();
+        // macOS 27 leaves an enabled module out of the list, and pluginkit
+        // may not answer: neither proves that mounts fail.
+        for unknown in [Some("     com.apple.fskit.exfat((null))\n"), None] {
+            let unknown = macos_fuse(&bundle, &dev, unknown);
+            assert_eq!((unknown.ready, unknown.unconfirmed), (false, true));
+            assert_eq!(unknown.backend, None);
+            assert!(fskit_hang_note(&unknown).is_some());
+            assert!(unknown.readiness().unwrap().is_some());
+        }
         let through_fskit = macos_fuse(&bundle, &dev, Some(fskit));
-        assert!(through_fskit.ready);
+        assert!(through_fskit.ready && !through_fskit.unconfirmed);
+        assert_eq!(macos_fuse(&bundle, &dev, Some(fskit)).readiness(), Ok(None));
         assert_eq!(through_fskit.backend, Some("fskit"));
         assert_eq!(through_fskit.version.as_deref(), Some("5.4.0"));
         assert!(through_fskit.detail.contains("FSKit module"));
@@ -1186,6 +1242,7 @@ mod tests {
             fuse: Fuse {
                 flavour: "fusermount3",
                 ready: true,
+                unconfirmed: false,
                 detail: String::new(),
                 backend: None,
                 version: None,
@@ -1233,6 +1290,7 @@ mod tests {
             fuse: Fuse {
                 flavour: "fusermount3",
                 ready: true,
+                unconfirmed: false,
                 detail: String::new(),
                 backend: None,
                 version: None,
@@ -1319,6 +1377,7 @@ mod tests {
             fuse: Fuse {
                 flavour: "macfuse",
                 ready: true,
+                unconfirmed: false,
                 detail: String::new(),
                 backend: Some("kext"),
                 version: Some("5.5.0".to_string()),

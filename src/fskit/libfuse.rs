@@ -94,8 +94,9 @@ impl FskitChannel {
         }
         if channel.is_null() {
             return Err(io::Error::other(format!(
-                "macFUSE could not mount {} through FSKit; enable macFUSE under System Settings > General > Login Items & Extensions > File System Extensions",
-                mountpoint.display()
+                "macFUSE could not mount {} through FSKit; {}",
+                mountpoint.display(),
+                super::ENABLE_ADVICE
             )));
         }
         let mut ops = SessionOps {

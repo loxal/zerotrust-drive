@@ -1177,7 +1177,16 @@ fn serve(
     let mut config = Config::default();
     config.mount_options = mount_options(remote);
     let started = std::time::Instant::now();
-    let session = fuser::Session::new(filesystem, mountpoint, &config)?;
+    let session = fuser::Session::new(filesystem, mountpoint, &config).map_err(|error| {
+        if cfg!(target_os = "macos") && !fskit::kext_loaded(Path::new("/dev")) {
+            std::io::Error::other(format!(
+                "{error}: macOS did not load macFUSE's kernel extension; {}",
+                fskit::ENABLE_ADVICE
+            ))
+        } else {
+            error
+        }
+    })?;
     shutdown::mounted(mountpoint);
     telemetry::event(
         telemetry::Level::Standard,

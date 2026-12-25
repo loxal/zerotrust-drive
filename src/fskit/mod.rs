@@ -44,6 +44,17 @@ const ATTACH_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 /// When a volume that has not appeared yet is reported as slow.
 #[cfg(target_os = "macos")]
 const ATTACH_WARNING: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long macOS may take to start macFUSE's module. A module that is not
+/// enabled never answers, and nothing else reports that.
+#[cfg(target_os = "macos")]
+const START_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+/// macFUSE's own loader for its kernel extension, which its mount program
+/// runs as well.
+#[cfg(target_os = "macos")]
+const KEXT_LOADER: &str = "/Library/Filesystems/macfuse.fs/Contents/Resources/load_macfuse";
+/// How to make each backend usable.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) const ENABLE_ADVICE: &str = "enable macFUSE's FSKit module (macOS 15.4 or newer, no kernel extension) under System Settings > General > Login Items & Extensions > File System Extensions, or allow its kernel extension under System Settings > Privacy & Security (on Apple silicon after enabling kernel extensions in recoveryOS)";
 
 /// Set once this process serves through FSKit, for telemetry.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -51,7 +62,7 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// `--fuse-backend`: how macOS mounts the drive.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum BackendArg {
-    /// The kernel extension when it is loaded or FSKit is unavailable, else
+    /// The kernel extension when macOS has loaded it or loads it now, else
     /// FSKit
     #[default]
     Auto,
@@ -95,15 +106,36 @@ impl Backend {
     }
 }
 
+/// What is known about macFUSE's FSKit module without reading FSKit's own
+/// settings, which live in another app's container.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Module {
+    /// pluginkit lists it.
+    Listed,
+    /// It is installed, but pluginkit does not list it. macOS 27 leaves it
+    /// out even while it works, so only a mount can tell.
+    Unlisted,
+    /// Not installed, set to be ignored, or macOS has no FSKit.
+    Unusable,
+}
+
 /// The backend `arg` selects. `auto` keeps the kernel extension wherever it
-/// can work: when it is loaded, and when FSKit is not registered, because
-/// the extension loads on the first mount once macOS allows it.
-pub(crate) fn resolve(arg: BackendArg, kext_loaded: bool, fskit_registered: bool) -> Backend {
-    match arg {
-        BackendArg::Kext => Backend::Kernel,
-        BackendArg::Fskit => Backend::Fskit,
-        BackendArg::Auto if kext_loaded || !fskit_registered => Backend::Kernel,
-        BackendArg::Auto => Backend::Fskit,
+/// works: when it is loaded, and when macOS loads it now. `load_kext` tries
+/// that and is asked only when nothing else decides.
+pub(crate) fn resolve(
+    arg: BackendArg,
+    kext_loaded: bool,
+    module: Module,
+    load_kext: impl FnOnce() -> bool,
+) -> Backend {
+    match (arg, module) {
+        (BackendArg::Kext, _) => Backend::Kernel,
+        (BackendArg::Fskit, _) => Backend::Fskit,
+        (BackendArg::Auto, _) if kext_loaded => Backend::Kernel,
+        (BackendArg::Auto, Module::Listed) => Backend::Fskit,
+        (BackendArg::Auto, Module::Unusable) => Backend::Kernel,
+        (BackendArg::Auto, Module::Unlisted) if load_kext() => Backend::Kernel,
+        (BackendArg::Auto, Module::Unlisted) => Backend::Fskit,
     }
 }
 
@@ -117,18 +149,36 @@ pub(crate) fn kext_loaded(dev: &Path) -> bool {
     })
 }
 
-/// Whether `pluginkit -m -p com.apple.fskit.fsmodule` lists macFUSE's module
-/// without the user having set it to be ignored. Lines look like
-/// `+    io.macfuse.app.fsmodule.macfuse((null))`.
-pub(crate) fn registered_in(pluginkit: &str) -> bool {
-    pluginkit.lines().any(|line| {
-        let line = line.trim_start();
-        if line.starts_with('-') {
-            return false;
+/// The module's state from the output of `pluginkit -m -p
+/// com.apple.fskit.fsmodule`, `None` when pluginkit did not answer. Lines
+/// look like `+    io.macfuse.app.fsmodule.macfuse((null))`; `-` marks a
+/// module the user set to be ignored.
+pub(crate) fn module_state(pluginkit: Option<&str>, installed: bool) -> Module {
+    let mut ignored = false;
+    let mut any = pluginkit.is_none();
+    for line in pluginkit.unwrap_or_default().lines().map(str::trim_start) {
+        let name = line.trim_start_matches(['+', '-', '=', '!', ' ', '\t']);
+        any |= !name.is_empty();
+        if name.split('(').next() == Some(MODULE_ID) {
+            if !line.starts_with('-') {
+                return Module::Listed;
+            }
+            ignored = true;
         }
-        let name = line.trim_start_matches(['+', '=', '!', ' ', '\t']);
-        name.split('(').next() == Some(MODULE_ID)
-    })
+    }
+    if installed && any && !ignored {
+        Module::Unlisted
+    } else {
+        Module::Unusable
+    }
+}
+
+/// Whether the macFUSE at `bundle` brings its FSKit module.
+pub(crate) fn module_installed(bundle: &Path) -> bool {
+    bundle
+        .join("Contents/Resources/macfuse.app/Contents/Extensions")
+        .join(format!("{MODULE_ID}.appex"))
+        .is_dir()
 }
 
 /// The `CFBundleShortVersionString` of macFUSE's `Info.plist`.
@@ -177,8 +227,15 @@ pub(crate) fn select(arg: BackendArg) -> Result<Backend, String> {
     }
     let loaded = kext_loaded(Path::new("/dev"));
     // Ask pluginkit only when its answer matters.
-    let registered = arg == BackendArg::Auto && !loaded && fskit_registered();
-    let backend = resolve(arg, loaded, registered);
+    let module = if arg == BackendArg::Auto && !loaded {
+        module_state(
+            pluginkit_modules().as_deref(),
+            module_installed(Path::new(MACFUSE_BUNDLE)),
+        )
+    } else {
+        Module::Unusable
+    };
+    let backend = resolve(arg, loaded, module, load_kext);
     ACTIVE.store(backend == Backend::Fskit, Ordering::SeqCst);
     Ok(backend)
 }
@@ -188,24 +245,46 @@ pub(crate) fn active() -> bool {
     ACTIVE.load(Ordering::SeqCst)
 }
 
-/// pluginkit's list of FSKit modules. A pluginkit that fails, hangs or is
-/// missing counts as no FSKit, which keeps the kernel extension path.
-fn fskit_registered() -> bool {
+/// Ask macOS to load macFUSE's kernel extension, as the mount itself would,
+/// but without macFUSE's "System Extension Blocked" alert: FSKit may still
+/// serve the drive.
+#[cfg(target_os = "macos")]
+fn load_kext() -> bool {
+    use std::process::{Command, Stdio};
+    let ran = Command::new(KEXT_LOADER)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let loaded = kext_loaded(Path::new("/dev"));
+    if !loaded {
+        let reason = ran.map_or_else(|error| format!(" ({error})"), |_| String::new());
+        eprintln!(
+            "zerotrust-drive: macOS did not load macFUSE's kernel extension{reason}; trying its FSKit module (--fuse-backend fskit skips this step)"
+        );
+    }
+    loaded
+}
+
+#[cfg(not(target_os = "macos"))]
+fn load_kext() -> bool {
+    false
+}
+
+/// pluginkit's list of FSKit modules, `None` when it fails, hangs or is
+/// missing.
+fn pluginkit_modules() -> Option<String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
-    let Ok(mut child) = Command::new("/usr/bin/pluginkit")
+    let mut child = Command::new("/usr/bin/pluginkit")
         .args(["-m", "-p", "com.apple.fskit.fsmodule"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-    else {
-        return false;
-    };
-    let Some(mut stdout) = child.stdout.take() else {
-        return false;
-    };
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
         let mut text = String::new();
         stdout.read_to_string(&mut text).map(|_| text)
@@ -216,17 +295,15 @@ fn fskit_registered() -> bool {
             Ok(Some(status)) => break status.success(),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
             _ => {
-                eprintln!(
-                    "zerotrust-drive: warning: pluginkit did not answer; using macFUSE's kernel extension"
-                );
+                eprintln!("zerotrust-drive: warning: pluginkit did not answer");
                 let _ = child.kill();
                 let _ = child.wait();
                 break false;
             }
         }
     };
-    let text = reader.join().ok().and_then(Result::ok).unwrap_or_default();
-    succeeded && registered_in(&text)
+    let text = reader.join().ok().and_then(Result::ok)?;
+    succeeded.then_some(text)
 }
 
 /// The bridge limit as the file system's transfer bound, refusing one FSKit
@@ -285,14 +362,45 @@ pub(crate) fn serve(
             }
         }),
     );
+    // The watcher runs before the handshake: a module that macOS never starts
+    // hangs exactly there.
+    let watch = Arc::new(Watch::default());
+    let watcher = {
+        let watch = Arc::clone(&watch);
+        let abandoned = Arc::clone(&abandoned);
+        let abandon = bridge.abandoner();
+        let mountpoint = mountpoint.to_path_buf();
+        std::thread::Builder::new()
+            .name("zdrive-fskit-attach".to_string())
+            .spawn(move || {
+                watch_attach(&mountpoint, &table_path, started, &watch, || {
+                    if !abandoned.load(Ordering::SeqCst) {
+                        abandon();
+                    }
+                })
+            })?
+    };
+    let stop_watcher = || {
+        watch.ended.store(true, Ordering::SeqCst);
+        if watcher.join().is_err() {
+            eprintln!("zerotrust-drive: warning: the FSKit attach watcher panicked");
+        }
+    };
     let mut config = fuser::Config::default();
     config.acl = fuser::SessionACL::RootAndOwner;
     let session =
         match fuser::Session::from_fd(filesystem, fd, fuser::SessionACL::RootAndOwner, config) {
             Ok(session) => session,
             Err(error) => {
+                stop_watcher();
                 bridge.finish();
                 crate::shutdown::session_ended();
+                if watch.gave_up.load(Ordering::SeqCst) {
+                    return Err(std::io::Error::other(format!(
+                        "macOS did not start macFUSE's FSKit module within {} s; {ENABLE_ADVICE}",
+                        START_LIMIT.as_secs()
+                    )));
+                }
                 if abandoned.load(Ordering::SeqCst) {
                     return Ok(());
                 }
@@ -301,49 +409,51 @@ pub(crate) fn serve(
                 )));
             }
         };
+    watch.started.store(true, Ordering::SeqCst);
 
-    let ended = Arc::new(AtomicBool::new(false));
-    let appeared = Arc::new(AtomicBool::new(false));
-    let watcher = {
-        let ended = Arc::clone(&ended);
-        let appeared = Arc::clone(&appeared);
-        let mountpoint = mountpoint.to_path_buf();
-        std::thread::Builder::new()
-            .name("zdrive-fskit-attach".to_string())
-            .spawn(move || watch_attach(&mountpoint, &table_path, started, &ended, &appeared))?
-    };
     let result = session.run();
-    ended.store(true, Ordering::SeqCst);
-    if watcher.join().is_err() {
-        eprintln!("zerotrust-drive: warning: the FSKit attach watcher panicked");
-    }
+    stop_watcher();
     bridge.finish();
     crate::shutdown::session_ended();
     crate::report_to_service_manager(crate::service::notify::stopping());
     result?;
-    if !appeared.load(Ordering::SeqCst) && !abandoned.load(Ordering::SeqCst) {
+    if !watch.appeared.load(Ordering::SeqCst) && !abandoned.load(Ordering::SeqCst) {
         return Err(std::io::Error::other(format!(
-            "the FSKit volume at {} never appeared; enable macFUSE under System Settings > General > Login Items & Extensions > File System Extensions, or mount with --fuse-backend kext if macOS allows macFUSE's kernel extension",
+            "the FSKit volume at {} never appeared; {ENABLE_ADVICE}",
             mountpoint.display()
         )));
     }
     Ok(())
 }
 
+/// What [`serve`] and its attach watcher tell each other.
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct Watch {
+    /// The module answered the handshake.
+    started: AtomicBool,
+    /// The session is over.
+    ended: AtomicBool,
+    /// The volume was in the mount table.
+    appeared: AtomicBool,
+    /// The module did not answer within [`START_LIMIT`].
+    gave_up: AtomicBool,
+}
+
 /// Report the volume once it is in the mount table, and route signals to an
-/// unmount from then on.
+/// unmount from then on. Calls `give_up` when macOS never starts the module.
 #[cfg(target_os = "macos")]
 fn watch_attach(
     mountpoint: &Path,
     table_path: &Path,
     started: std::time::Instant,
-    ended: &AtomicBool,
-    appeared: &AtomicBool,
+    watch: &Watch,
+    give_up: impl Fn(),
 ) {
     let mut warned = false;
-    while !ended.load(Ordering::SeqCst) {
+    while !watch.ended.load(Ordering::SeqCst) {
         if attached(table_path) {
-            appeared.store(true, Ordering::SeqCst);
+            watch.appeared.store(true, Ordering::SeqCst);
             if !crate::shutdown::attached(mountpoint) {
                 // A signal abandoned the mount first.
                 return;
@@ -371,6 +481,11 @@ fn watch_attach(
                 mountpoint.display(),
                 ATTACH_WARNING.as_secs()
             );
+        }
+        if !watch.started.load(Ordering::SeqCst) && started.elapsed() >= START_LIMIT {
+            watch.gave_up.store(true, Ordering::SeqCst);
+            give_up();
+            return;
         }
         std::thread::sleep(ATTACH_POLL);
     }
@@ -408,21 +523,29 @@ mod tests {
     fn auto_keeps_the_kernel_extension_wherever_it_can_work() {
         use Backend::{Fskit, Kernel};
         use BackendArg::{Auto, Fskit as WantFskit, Kext};
-        for (arg, loaded, registered, expected) in [
-            (Auto, true, true, Kernel),
-            (Auto, true, false, Kernel),
-            (Auto, false, false, Kernel),
-            (Auto, false, true, Fskit),
-            (Kext, false, true, Kernel),
-            (Kext, true, false, Kernel),
-            (WantFskit, true, true, Fskit),
-            (WantFskit, false, false, Fskit),
+        use Module::{Listed, Unlisted, Unusable};
+        // `loads` is None where nobody may ask macOS to load the extension.
+        for (arg, loaded, module, loads, expected) in [
+            (Auto, true, Listed, None, Kernel),
+            (Auto, true, Unlisted, None, Kernel),
+            (Auto, true, Unusable, None, Kernel),
+            (Auto, false, Listed, None, Fskit),
+            (Auto, false, Unusable, None, Kernel),
+            (Auto, false, Unlisted, Some(true), Kernel),
+            (Auto, false, Unlisted, Some(false), Fskit),
+            (Kext, false, Listed, None, Kernel),
+            (Kext, false, Unlisted, None, Kernel),
+            (WantFskit, true, Listed, None, Fskit),
+            (WantFskit, false, Unusable, None, Fskit),
         ] {
-            assert_eq!(
-                resolve(arg, loaded, registered),
-                expected,
-                "{arg:?} loaded={loaded} registered={registered}"
-            );
+            let mut asked = false;
+            let backend = resolve(arg, loaded, module, || {
+                asked = true;
+                loads == Some(true)
+            });
+            let case = format!("{arg:?} loaded={loaded} {module:?} {loads:?}");
+            assert_eq!(backend, expected, "{case}");
+            assert_eq!(asked, loads.is_some(), "{case}");
         }
     }
 
@@ -438,21 +561,44 @@ mod tests {
     }
 
     #[test]
-    fn pluginkit_listing_counts_only_the_fuse_module_not_ignored() {
-        let listed = "     com.apple.fskit.ftp((null))\n\
-                      +    io.macfuse.app.fsmodule.macfuse-local((null))\n\
-                      +    io.macfuse.app.fsmodule.macfuse((null))\n";
-        assert!(registered_in(listed));
-        assert!(registered_in(
-            "     io.macfuse.app.fsmodule.macfuse(5.5.0)\n"
-        ));
-        assert!(!registered_in(
-            "+    io.macfuse.app.fsmodule.macfuse-local((null))\n     com.apple.fskit.exfat((null))\n"
-        ));
-        assert!(!registered_in(
-            "-    io.macfuse.app.fsmodule.macfuse((null))\n"
-        ));
-        assert!(!registered_in(""));
+    fn pluginkit_listing_tells_a_missing_module_from_an_ignored_one() {
+        use Module::{Listed, Unlisted, Unusable};
+        let apple = "     com.apple.fskit.exfat((null))\n";
+        let sibling = "+    io.macfuse.app.fsmodule.macfuse-local((null))\n";
+        let used = "+    io.macfuse.app.fsmodule.macfuse((null))\n";
+        let unset = "     io.macfuse.app.fsmodule.macfuse(5.5.0)\n";
+        let ignored = "-    io.macfuse.app.fsmodule.macfuse((null))\n";
+        for (listing, installed, expected) in [
+            (Some(format!("{apple}{sibling}{used}")), true, Listed),
+            (Some(unset.to_string()), true, Listed),
+            // macOS 27 lists only Apple's modules, whatever is enabled.
+            (Some(format!("{apple}{sibling}")), true, Unlisted),
+            (Some(apple.to_string()), false, Unusable),
+            (Some(format!("{apple}{ignored}")), true, Unusable),
+            // No FSKit at all.
+            (Some(String::new()), true, Unusable),
+            // pluginkit did not answer.
+            (None, true, Unlisted),
+            (None, false, Unusable),
+        ] {
+            assert_eq!(
+                module_state(listing.as_deref(), installed),
+                expected,
+                "{listing:?} installed={installed}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_module_is_installed_only_with_its_own_bundle() {
+        let dir = TestDir::new("fskit-module-installed");
+        let extensions = dir
+            .path()
+            .join("Contents/Resources/macfuse.app/Contents/Extensions");
+        std::fs::create_dir_all(extensions.join(format!("{MODULE_ID}-local.appex"))).unwrap();
+        assert!(!module_installed(dir.path()));
+        std::fs::create_dir(extensions.join(format!("{MODULE_ID}.appex"))).unwrap();
+        assert!(module_installed(dir.path()));
     }
 
     #[test]

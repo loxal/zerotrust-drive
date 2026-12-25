@@ -811,11 +811,15 @@ On macOS, macFUSE offers two backends, chosen with `--fuse-backend auto|kext|fsk
   System Settings > Privacy & Security; on Apple silicon, kernel extensions must first be enabled
   in recoveryOS.
 - `fskit` (since 0.19.0): macFUSE 5's FSKit module (macOS 15.4 or newer), which runs in user
-  space and needs no kernel extension. Enable it under System Settings > General > Login Items & Extensions > File System
-  Extensions. On macFUSE before 5.5.0, a killed drive leaves its FSKit volume hung; `zdrive
-  doctor` warns about this and names the process to end.
-- `auto` (the default) uses the kernel extension when it is loaded and otherwise the FSKit module
-  when macOS lists it as enabled. A service stores the backend only when it is not `auto`.
+  space and needs no kernel extension. Enable it under System Settings > General > Login Items &
+  Extensions > File System Extensions. On macFUSE before 5.5.0, a killed drive leaves its FSKit
+  volume hung; `zdrive doctor` warns about this and names the process to end.
+- `auto` (the default) uses the kernel extension when macOS has loaded it or loads it now, and
+  otherwise the FSKit module. A service stores the backend only when it is not `auto`.
+
+Some macOS versions, such as 27, do not list macFUSE's FSKit module even while it works. `zdrive
+doctor` then reports macFUSE as `unconfirmed`, and only a mount can tell. If macOS does not start
+the module, the mount warns after 30 seconds and fails after two minutes with the settings to check.
 
 Linux refuses the macOS backends.
 

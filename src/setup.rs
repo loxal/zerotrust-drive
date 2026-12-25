@@ -165,10 +165,13 @@ fn setup(args: SetupArgs) -> Result<Vec<String>, String> {
         plan.account = ask_account(terminal)?;
     }
     if plan.mode == RemoteMode::Encrypted && plan.autostart {
-        let (ready, detail) = crate::doctor::fuse_readiness();
-        if !ready {
-            plan.autostart = false;
-            plan.autostart_skipped = Some(format!("FUSE is not ready: {detail}"));
+        match crate::doctor::fuse_readiness() {
+            Ok(None) => {}
+            Ok(Some(note)) => remote_cli::note(&note),
+            Err(detail) => {
+                plan.autostart = false;
+                plan.autostart_skipped = Some(format!("FUSE is not ready: {detail}"));
+            }
         }
     }
     let telemetry = telemetry_notice(&paths);
