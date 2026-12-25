@@ -115,7 +115,8 @@ pub(crate) struct InstallArgs {
     pub(crate) fuse_backend: Option<BackendArg>,
 
     /// Store the passphrase again even if the custody already holds one,
-    /// for example after the passphrase was changed on another computer
+    /// for example because that one is wrong. It does not change the
+    /// passphrase of the store; `zdrive change-passphrase` does
     #[arg(long)]
     pub(crate) replace_passphrase: bool,
 }

@@ -886,6 +886,8 @@ fn main() {
         ));
     }
 
+    crypto::remove_staged_key_files(&base_path).unwrap_or_else(|e| exit_with_error(e));
+
     // Cloud providers can preserve conflicting copies under sibling names
     // such as `_root 2.age`. There is no safe automatic merge for an
     // encrypted head, so detect them before recovery or any other write.

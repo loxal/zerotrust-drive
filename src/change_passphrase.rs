@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 use clap::Args;
 
 use crate::crypto::{
-    KdfParams, KeyFile, StoredKeyFile, UnlockError, load_key_file, replace_key_file,
+    KdfParams, KeyFile, StoredKeyFile, UnlockError, load_key_file, remove_staged_key_files,
+    replace_key_file,
 };
 use crate::prompt::{self, PassphraseSource, SecretReader, TerminalReader};
 use crate::remote::RemoteError;
@@ -128,6 +129,7 @@ impl<'a> Store<'a> {
     ) -> Result<Self, String> {
         let display = canonical.display().to_string();
         crate::upgrade::ensure_current_store(base, &display)?;
+        remove_staged_key_files(base)?;
         if sync::bootstrap_pending(base).map_err(|error| error.to_string())? {
             return Err(format!(
                 "an interrupted first pull left {display} incomplete; finish it with `zdrive remote pull --remote NAME --encrypted-dir {}`",
@@ -141,7 +143,9 @@ impl<'a> Store<'a> {
             let Some(bytes) = keys::foreign_key(&dir).map_err(|error| error.to_string())? else {
                 continue;
             };
-            let known = bytes == key_file.bytes || published.iter().any(|kept| kept.bytes == bytes);
+            let known = bytes == key_file.bytes
+                || key_file.replaced(&bytes)
+                || published.iter().any(|kept| kept.bytes == bytes);
             let file = KeyFile::parse(&bytes)
                 .map_err(|error| format!("the key file kept in {}: {error}", dir.display()))?;
             if !known && file.store_id == key_file.file.store_id {
@@ -251,7 +255,7 @@ impl<'a> Store<'a> {
                 "the new passphrase needs at least {MIN_NEW_PASSPHRASE_CHARS} characters and must not be the built-in demo passphrase. Nothing was changed"
             ));
         }
-        let changed = KeyFile::lock(new, &key, settings)?;
+        let changed = own.relock(new, &key, settings)?;
         replace_key_file(self.base, &own.bytes, &changed.to_bytes()?)?;
         Ok(format!("changed the passphrase of {display}"))
     }

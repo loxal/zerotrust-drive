@@ -272,6 +272,46 @@ fn a_second_change_replaces_the_first_everywhere() {
 }
 
 #[test]
+fn a_change_made_right_after_taking_one_over_is_published() {
+    const THIRD: &str = "a passphrase chosen after that";
+    both_backends(|env, label| {
+        let mut a = Computer::first(&format!("chain-a-{label}"));
+        a.push(&env).unwrap();
+        let mut b = Computer::joining(&env, &format!("chain-b-{label}"), PASSPHRASE).unwrap();
+        a.change(PASSPHRASE, NEW).unwrap();
+        a.push(&env).unwrap();
+        assert_eq!(b.pull(&env).unwrap(), KeyStatus::ChangedElsewhere);
+
+        // No sync tells B in between that it agrees with A.
+        b.change(PASSPHRASE, NEW).unwrap();
+        b.change(NEW, OTHER).unwrap();
+        b.change(OTHER, THIRD).unwrap();
+        assert!(b.opens_with(THIRD) && !b.opens_with(NEW));
+        assert_eq!(b.status(&env).1, KeyStatus::Unpublished);
+        assert_eq!(b.push(&env).unwrap(), KeyStatus::Agreed);
+        assert_only_record(&env, 3, &b.key_file());
+
+        assert_eq!(a.push(&env).unwrap(), KeyStatus::ChangedElsewhere);
+        a.change(NEW, THIRD).unwrap();
+        assert_eq!(a.push(&env).unwrap(), KeyStatus::Agreed);
+        assert_eq!(a.key_file(), b.key_file());
+    });
+}
+
+/// `zdrive remote remove` and a new sign-in start with an empty sync state.
+#[test]
+fn a_new_sign_in_still_publishes_an_earlier_passphrase_change() {
+    both_backends(|env, label| {
+        let mut a = Computer::first(&format!("fresh-a-{label}"));
+        a.push(&env).unwrap();
+        a.change(PASSPHRASE, NEW).unwrap();
+        std::fs::remove_dir_all(a.paths.replica_state(&remote_name(), &a.canonical)).unwrap();
+        assert_eq!(a.push(&env).unwrap(), KeyStatus::Agreed);
+        assert_only_record(&env, 2, &a.key_file());
+    });
+}
+
+#[test]
 fn a_damaged_key_record_is_replaced_by_the_next_push() {
     both_backends(|env, label| {
         let a = Computer::first(&format!("damaged-key-a-{label}"));

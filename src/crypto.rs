@@ -192,7 +192,14 @@ pub(crate) struct KeyFile {
     p_cost: u32,
     pub(crate) store_id: [u8; 16],
     locked_data_key: Vec<u8>,
+    /// MD5 of the key files this one replaced, oldest first. It tells an older
+    /// key record of a remote from a change made on another computer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    replaces: Vec<String>,
 }
+
+/// How many replaced key files are remembered.
+const MAX_REPLACED_KEY_FILES: usize = 16;
 
 impl KeyFile {
     /// Locks `key` with a passphrase.
@@ -200,6 +207,15 @@ impl KeyFile {
         passphrase: &str,
         key: &StoreKey,
         settings: KdfParams,
+    ) -> Result<Self, String> {
+        Self::lock_replacing(passphrase, key, settings, Vec::new())
+    }
+
+    fn lock_replacing(
+        passphrase: &str,
+        key: &StoreKey,
+        settings: KdfParams,
+        replaces: Vec<String>,
     ) -> Result<Self, String> {
         let passphrase_key = try_derive_key(passphrase, &settings)?;
         let mut file = Self {
@@ -211,6 +227,7 @@ impl KeyFile {
             p_cost: settings.p_cost,
             store_id: key.store_id,
             locked_data_key: Vec::new(),
+            replaces,
         };
         file.locked_data_key = encrypt_bytes(&passphrase_key, &key.data_key, &file.aad())?;
         Ok(file)
@@ -247,6 +264,14 @@ impl KeyFile {
         if file.locked_data_key.len() as u64 != 32 + CIPHERTEXT_OVERHEAD {
             return Err("the locked data key has a wrong length".to_string());
         }
+        if file.replaces.len() > MAX_REPLACED_KEY_FILES
+            || file
+                .replaces
+                .iter()
+                .any(|md5| crate::remote::unhex::<16>(md5).is_none())
+        {
+            return Err("the list of replaced key files is malformed".to_string());
+        }
         Ok(file)
     }
 
@@ -275,6 +300,7 @@ impl KeyFile {
             &self.m_cost.to_le_bytes(),
             &self.t_cost.to_le_bytes(),
             &self.p_cost.to_le_bytes(),
+            self.replaces.concat().as_bytes(),
         ]
         .concat()
     }
@@ -285,6 +311,38 @@ impl KeyFile {
 pub(crate) struct StoredKeyFile {
     pub(crate) file: KeyFile,
     pub(crate) bytes: Vec<u8>,
+}
+
+impl StoredKeyFile {
+    /// Locks the same data key with another passphrase.
+    pub(crate) fn relock(
+        &self,
+        passphrase: &str,
+        key: &StoreKey,
+        settings: KdfParams,
+    ) -> Result<KeyFile, String> {
+        let mut replaces = self.file.replaces.clone();
+        replaces.push(key_file_md5(&self.bytes));
+        let forgotten = replaces.len().saturating_sub(MAX_REPLACED_KEY_FILES);
+        replaces.drain(..forgotten);
+        KeyFile::lock_replacing(passphrase, key, settings, replaces)
+    }
+
+    /// Whether this key file came later than the one in `bytes`.
+    pub(crate) fn replaced(&self, bytes: &[u8]) -> bool {
+        self.file.replaced(&key_file_md5(bytes))
+    }
+}
+
+impl KeyFile {
+    /// Whether this key file came later than the one with this MD5.
+    pub(crate) fn replaced(&self, md5: &str) -> bool {
+        self.replaces.iter().any(|replaced| replaced == md5)
+    }
+}
+
+fn key_file_md5(bytes: &[u8]) -> String {
+    crate::remote::hex(&crate::remote::md5_bytes(bytes))
 }
 
 /// Reads `_kdf.json` without checking its contents. `Ok(None)` means there is
@@ -344,11 +402,6 @@ pub(crate) fn load_key_file(base_path: &std::path::Path) -> Result<Option<Stored
     Ok(Some(StoredKeyFile { file, bytes }))
 }
 
-/// Identity of the store in `base_path`, or `None` without a `_kdf.json`.
-pub(crate) fn load_store_id(base_path: &std::path::Path) -> Result<Option<[u8; 16]>, String> {
-    Ok(load_key_file(base_path)?.map(|stored| stored.file.store_id))
-}
-
 /// Publish a new `_kdf.json` without ever replacing an existing one. A delayed
 /// cloud copy appearing during initialization must win rather than becoming
 /// undecryptable. A hard-link publication keeps the fully fsynced
@@ -384,6 +437,46 @@ fn create_key_file_temp(
             Err(e) => return Err(format!("create {}: {e}", tmp.display())),
         }
     }
+}
+
+/// Deletes the staging files `._kdf.json.<process>.<number>.tmp` that an
+/// interrupted write left beside a complete `_kdf.json`. A file that belongs to
+/// another store stays, and so do all names a sync program would make. The
+/// caller holds the operation lock of the store.
+pub(crate) fn remove_staged_key_files(base_path: &std::path::Path) -> Result<(), String> {
+    // A missing or damaged key file is reported by the checks that follow.
+    let Ok(Some(current)) = load_key_file(base_path) else {
+        return Ok(());
+    };
+    let describe = |error: std::io::Error| format!("read {}: {error}", base_path.display());
+    for entry in std::fs::read_dir(base_path).map_err(describe)? {
+        let entry = entry.map_err(describe)?;
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(is_staged_key_file_name) {
+            continue;
+        }
+        let path = entry.path();
+        let metadata = std::fs::symlink_metadata(&path).map_err(describe)?;
+        if !metadata.is_file() || metadata.len() > MAX_KDF_FILE_LEN {
+            continue;
+        }
+        let bytes =
+            std::fs::read(&path).map_err(|error| format!("read {}: {error}", path.display()))?;
+        if KeyFile::parse(&bytes).is_ok_and(|staged| staged.store_id != current.file.store_id) {
+            continue;
+        }
+        std::fs::remove_file(&path)
+            .map_err(|error| format!("remove {}: {error}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn is_staged_key_file_name(name: &str) -> bool {
+    let is_number = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    name.strip_prefix("._kdf.json.")
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+        .and_then(|rest| rest.split_once('.'))
+        .is_some_and(|(process, sequence)| is_number(process) && is_number(sequence))
 }
 
 /// Replaces the bytes of `_kdf.json` in one step, provided that they are still
@@ -929,14 +1022,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         assert!(load_key_file(&dir).unwrap().is_none());
-        assert!(load_store_id(&dir).unwrap().is_none());
 
         let (stored, key) = create_key_file(&dir, "pw", |_| Ok(())).unwrap();
         let loaded = load_key_file(&dir).unwrap().unwrap();
         assert_eq!(loaded.file, stored.file);
         assert_eq!(loaded.bytes, std::fs::read(kdf_path(&dir)).unwrap());
         assert_eq!(loaded.file.unlock("pw").unwrap(), key);
-        assert_eq!(load_store_id(&dir).unwrap(), Some(key.store_id));
+        assert_eq!(loaded.file.store_id, key.store_id);
         assert_ne!(StoreKey::random(), StoreKey::random());
 
         let before = std::fs::read(kdf_path(&dir)).unwrap();
@@ -971,6 +1063,72 @@ mod tests {
         assert!(load_key_file(&load_dir).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn staging_files_of_an_interrupted_key_change_are_removed() {
+        let dir = std::env::temp_dir().join(format!("zdrive-staged-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let staged = |name: &str| dir.join(name);
+        let own = StoreKey::random();
+        let lock = |key: &StoreKey| {
+            let file = KeyFile::lock("pw", key, test_kdf()).unwrap();
+            (file.to_bytes().unwrap(), file)
+        };
+        let ours = staged("._kdf.json.71.3.tmp");
+        std::fs::write(&ours, lock(&own).0).unwrap();
+
+        // Without a key file this one may be all that opens the data.
+        remove_staged_key_files(&dir).unwrap();
+        assert!(ours.exists());
+
+        save_key_file(&dir, &lock(&own).1).unwrap();
+        let torn = staged("._kdf.json.72.0.tmp");
+        std::fs::write(&torn, b"{\"version\":").unwrap();
+        let foreign = staged("._kdf.json.73.0.tmp");
+        std::fs::write(&foreign, lock(&StoreKey::random()).0).unwrap();
+        let conflict = staged("._kdf.json.74.0 (1).tmp");
+        std::fs::write(&conflict, b"").unwrap();
+        remove_staged_key_files(&dir).unwrap();
+        assert!(!ours.exists() && !torn.exists());
+        assert!(foreign.exists() && conflict.exists());
+
+        // The same with a damaged key file as without one.
+        std::fs::write(&ours, lock(&own).0).unwrap();
+        std::fs::write(kdf_path(&dir), b"damaged").unwrap();
+        remove_staged_key_files(&dir).unwrap();
+        assert!(ours.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_key_file_remembers_a_bounded_number_of_replaced_ones() {
+        let key = StoreKey::random();
+        let mut stored = Vec::new();
+        for _ in 0..MAX_REPLACED_KEY_FILES + 3 {
+            let file = match stored.last() {
+                None => KeyFile::lock("pw", &key, test_kdf()),
+                Some(last) => StoredKeyFile::relock(last, "pw", &key, test_kdf()),
+            }
+            .unwrap();
+            let bytes = file.to_bytes().unwrap();
+            let file = KeyFile::parse(&bytes).unwrap();
+            assert_eq!(file.unlock("pw").unwrap(), key);
+            stored.push(StoredKeyFile { file, bytes });
+        }
+        let newest = stored.pop().unwrap();
+        let remembered: Vec<bool> = stored
+            .iter()
+            .map(|older| newest.replaced(&older.bytes))
+            .collect();
+        assert_eq!(remembered[..2], [false; 2]);
+        assert!(remembered[2..].iter().all(|known| *known));
+
+        // Whoever can write the store cannot make a change look older.
+        let mut forged = newest.file.clone();
+        forged.replaces.pop();
+        assert!(forged.unlock("pw").is_err());
     }
 
     #[test]

@@ -435,9 +435,11 @@ pub(crate) fn prepare_bootstrap(staging: &Path, kdf_bytes: &[u8]) -> std::io::Re
             staging.display()
         )));
     }
+    crate::crypto::remove_staged_key_files(staging).map_err(io_invalid)?;
     match crate::crypto::load_key_file(staging).map_err(io_invalid)? {
-        None => write_new_file(
-            &staging.join(KDF_FILE_NAME),
+        None => install_whole(
+            staging,
+            KDF_FILE_NAME,
             kdf_bytes,
             "install replicated KDF metadata",
         )?,
@@ -457,6 +459,21 @@ pub(crate) fn prepare_bootstrap(staging: &Path, kdf_bytes: &[u8]) -> std::io::Re
     ensure_layout(staging)
 }
 
+/// Creates `name` with its complete content in one step, so that an
+/// interruption never leaves half of it under that name.
+fn install_whole(base: &Path, name: &str, bytes: &[u8], context: &str) -> std::io::Result<()> {
+    let staged = base.join(format!(".{name}.first-pull.tmp"));
+    match fs::remove_file(&staged) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    write_new_file(&staged, bytes, context)?;
+    fs::rename(&staged, base.join(name))?;
+    fault::checkpoint(DurabilityEvent::Rename, context)?;
+    File::open(base)?.sync_all()?;
+    fault::checkpoint(DurabilityEvent::DirectorySync, context)
+}
+
 /// Publishes the exact remote root record into a fully installed and
 /// validated bootstrap staging store, then reloads it as a mount would.
 pub(crate) fn finish_bootstrap(
@@ -471,7 +488,12 @@ pub(crate) fn finish_bootstrap(
             ));
         }
     } else {
-        write_new_file(&root_path, root_bytes, "publish replicated root")?;
+        install_whole(
+            objects.base_path,
+            ROOT_FILE,
+            root_bytes,
+            "publish replicated root",
+        )?;
     }
     let (index, state) = load(objects)?;
     validate_files(objects, &index, &mut Validation::default())?;

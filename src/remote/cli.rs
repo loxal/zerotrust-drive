@@ -1341,7 +1341,9 @@ pub(crate) fn replica_state(
 }
 
 /// Refuses every directory a remote command must not touch, before any
-/// passphrase is read. The local guards match those of offline GC.
+/// passphrase is read. The local guards match those of offline GC. Without
+/// the operation lock, it can at worst make a passphrase change that runs at
+/// this moment fail without effect.
 pub(crate) fn inspect_store(base: &Path, display: &str) -> Result<StoreKind, String> {
     crate::upgrade::ensure_current_store(base, display)?;
     // A half-filled first pull holds objects but no head; the store guards
@@ -1349,6 +1351,7 @@ pub(crate) fn inspect_store(base: &Path, display: &str) -> Result<StoreKind, Str
     if sync::bootstrap_pending(base).map_err(|error| error.to_string())? {
         return Ok(StoreKind::PendingBootstrap);
     }
+    crate::crypto::remove_staged_key_files(base)?;
     crate::fs::ensure_no_head_siblings(base).map_err(|error| error.to_string())?;
     crate::fs::ensure_controls_have_kdf(base)?;
     let has_root = crate::fs::backing_entry_exists(&base.join(store::ROOT_FILE))

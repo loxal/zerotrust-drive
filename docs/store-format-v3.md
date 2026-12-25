@@ -49,17 +49,19 @@ names nor the kind of object. The number of objects and their sizes are visible.
 | `algorithm`, `salt`, `m_cost`, `t_cost`, `p_cost` | Argon2id settings and a random 16-byte salt |
 | `store_id` | Random 16 bytes, fixed for the life of the store |
 | `locked_data_key` | The 32-byte data key, encrypted with the passphrase key |
+| `replaces` | MD5 of the key files this one replaced, oldest first, at most the last 16. Absent before the first passphrase change. |
 
 Argon2id turns the passphrase into the passphrase key. That key only opens
-`locked_data_key`. Its associated data covers `store_id` and all Argon2id
-settings, so parts of two files cannot be combined. The data key is random in a
+`locked_data_key`. Its associated data covers all other fields, so parts of two
+files cannot be combined. The data key is random in a
 new store. A store upgraded from v2 keeps its v2 key as data key, locked under a
 fresh salt, which is why its data chunks stay valid.
 
 A wrong passphrase fails to open `locked_data_key`. Nothing else is tried.
 
 Changing the passphrase locks the same data key under a new salt, replaces
-`_kdf.json` atomically, and touches no object.
+`_kdf.json` atomically, and touches no object. `replaces` tells a computer with a
+remote whether its key file or the published one is newer.
 Records that must belong to this store carry `store_id`, not the bytes of
 `_kdf.json`, so a passphrase change does not invalidate them. Someone who has
 the old passphrase and an old copy of `_kdf.json` can still open the data. After

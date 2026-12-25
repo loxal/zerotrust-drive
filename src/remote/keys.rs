@@ -265,6 +265,7 @@ pub(crate) fn sync_key(
 ) -> Result<KeyStatus, RemoteError> {
     let store_id = &local.key.store_id;
     let own = md5_bytes(local.kdf_bytes);
+    let own_file = KeyFile::parse(local.kdf_bytes).map_err(RemoteError::Local)?;
     let known = known(state);
     let records = records(remote, listing, store_id, &known)?;
     // Damaged records count, because their names are taken.
@@ -280,8 +281,8 @@ pub(crate) fn sync_key(
             agree(remote, state, &records, record, publish)?;
             return Ok(KeyStatus::Agreed);
         }
-        if known.iter().any(|known| record.is(known)) {
-            // This computer published it, so the change happened here.
+        if known.iter().any(|known| record.is(known)) || own_file.replaced(&hex(&record.md5)) {
+            // The passphrase of this computer came after it.
             if !publish {
                 return Ok(KeyStatus::Unpublished);
             }
@@ -297,7 +298,10 @@ pub(crate) fn sync_key(
     }
     // A changed passphrase seen earlier stays the newer one while its record is
     // missing from a lagging listing or damaged.
-    if foreign_key(state.dir())?.is_some_and(|bytes| md5_bytes(&bytes) != own) {
+    if foreign_key(state.dir())?.is_some_and(|bytes| {
+        let md5 = md5_bytes(&bytes);
+        md5 != own && !own_file.replaced(&hex(&md5))
+    }) {
         return Ok(KeyStatus::ChangedElsewhere);
     }
     if !publish {
