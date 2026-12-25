@@ -159,7 +159,7 @@ pub(crate) struct Store {
     pub(crate) key: [u8; 32],
     pub(crate) kdf_bytes: Vec<u8>,
     fingerprint: RecoveryFingerprint,
-    pub(crate) pin: V2NamespacePin,
+    pub(crate) pin: NamespacePin,
     pub(crate) head: CommitState,
     /// Name => (plaintext, encoded file root).
     files: BTreeMap<String, (Vec<u8>, String)>,
@@ -179,11 +179,11 @@ impl Store {
         let (_, fingerprint) = load_kdf_with_fingerprint(&base).unwrap().unwrap();
         let mut entries = BTreeMap::new();
         for (name, plaintext) in files {
-            let root = v2::import_authenticated_file(&base, &key, plaintext).unwrap();
+            let root = store::import_authenticated_file(&base, &key, plaintext).unwrap();
             entries.insert(name.to_string(), (plaintext.clone(), root));
         }
-        let head = v2::commit(&base, &key, &index_json(&entries), None, &fingerprint).unwrap();
-        let pin = V2NamespacePin::capture(&base).unwrap();
+        let head = store::commit(&base, &key, &index_json(&entries), None, &fingerprint).unwrap();
+        let pin = NamespacePin::capture(&base).unwrap();
         Self {
             kdf_bytes: std::fs::read(base.join("_kdf.json")).unwrap(),
             dir,
@@ -208,9 +208,9 @@ impl Store {
     pub(crate) fn open(dir: TestDir, key: [u8; 32]) -> Self {
         let base = dir.path().join("store");
         let (_, fingerprint) = load_kdf_with_fingerprint(&base).unwrap().unwrap();
-        let pin = V2NamespacePin::capture(&base).unwrap();
-        let mut validated_objects = v2::ValidatedObjectCache::new();
-        v2::recover_with_namespace_pin(&base, &key, &fingerprint, &pin, &mut validated_objects)
+        let pin = NamespacePin::capture(&base).unwrap();
+        let mut validated_objects = store::ValidatedObjectCache::new();
+        store::recover_with_namespace_pin(&base, &key, &fingerprint, &pin, &mut validated_objects)
             .unwrap();
         let (head, _) = replica::local_head(&base, &key, &pin).unwrap();
         let mut store = Self {
@@ -229,14 +229,14 @@ impl Store {
 
     /// Re-reads the head and files after a pull.
     pub(crate) fn reload(&mut self) {
-        let (index, head) = v2::load(&self.base, &self.key).unwrap();
+        let (index, head) = store::load(&self.base, &self.key).unwrap();
         self.head = head;
         self.files = index
             .inodes
             .values()
             .filter(|inode| matches!(inode.kind, InodeKind::File))
             .map(|inode| {
-                let plaintext = v2::read_file_range(
+                let plaintext = store::read_file_range(
                     &self.base,
                     &self.key,
                     &inode.disk_filename,
@@ -251,9 +251,9 @@ impl Store {
     }
 
     pub(crate) fn write(&mut self, name: &str, plaintext: Vec<u8>) {
-        let root = v2::import_authenticated_file(&self.base, &self.key, &plaintext).unwrap();
+        let root = store::import_authenticated_file(&self.base, &self.key, &plaintext).unwrap();
         self.files.insert(name.to_string(), (plaintext, root));
-        self.head = v2::commit(
+        self.head = store::commit(
             &self.base,
             &self.key,
             &index_json(&self.files),
@@ -761,7 +761,7 @@ fn a_bootstrap_without_an_intact_copy_fails_closed_and_resumes() {
 
 /// The local object files of the store at `base`.
 pub(crate) fn object_files(base: &Path) -> std::collections::BTreeSet<PathBuf> {
-    let objects = v2::namespace_directory(base).join(v2::OBJECTS_DIRECTORY);
+    let objects = store::namespace_directory(base).join(store::OBJECTS_DIRECTORY);
     std::fs::read_dir(objects)
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -1238,7 +1238,7 @@ fn yandex_bootstrap_uses_only_the_admitted_suffix() {
         let _low = FreeBytesGuard::new(needed - 1);
         let result = bootstrap(&remote, &base, "replica", &origin.key, &kdf, &mut state);
         assert!(matches!(result, Err(RemoteError::Local(_))), "{result:?}");
-        assert!(!base.join(v2::ROOT_FILE).exists());
+        assert!(!base.join(store::ROOT_FILE).exists());
         assert_eq!(std::fs::read(&path).unwrap(), &bytes[..prefix]);
     }
     fake.take_downloads(&pack.id);
@@ -2349,10 +2349,10 @@ fn compacted_lineage_push_pull_bootstrap_verify_and_behind_preflight() {
     let gen5_ref = replica_a.head.generation;
 
     // Compact Replica A (G_6, keep_generations: 0) and quarantine G_1..G_5 locally!
-    let report = crate::v2::compact(
+    let report = crate::store::compact(
         &replica_a.base,
         PASSPHRASE,
-        crate::v2::CompactOptions {
+        crate::store::CompactOptions {
             keep_generations: 0,
             evidence_only: false,
             allow_behind_remote: true,
@@ -2363,12 +2363,12 @@ fn compacted_lineage_push_pull_bootstrap_verify_and_behind_preflight() {
     assert_eq!(report.head_generation, 6);
     replica_a.reload();
 
-    let preview = crate::v2::gc_preview(&replica_a.base, PASSPHRASE).unwrap();
+    let preview = crate::store::gc_preview(&replica_a.base, PASSPHRASE).unwrap();
     assert!(preview.candidate_objects >= 5);
     let plan_id = preview.plan_id;
-    crate::v2::gc_quarantine(&replica_a.base, PASSPHRASE, &plan_id).unwrap();
+    crate::store::gc_quarantine(&replica_a.base, PASSPHRASE, &plan_id).unwrap();
     assert!(
-        !crate::v2::replica::object_exists(&replica_a.base, &replica_a.pin, &gen5_ref).unwrap(),
+        !crate::store::replica::object_exists(&replica_a.base, &replica_a.pin, &gen5_ref).unwrap(),
         "G_5 should be quarantined locally on Replica A before pushing G_6"
     );
 
@@ -2399,10 +2399,10 @@ fn compacted_lineage_push_pull_bootstrap_verify_and_behind_preflight() {
     assert_eq!(replica_c.head.number, 7);
     assert_eq!(replica_c.contents(), replica_a.contents());
     assert!(
-        !crate::v2::replica::object_exists(&replica_c.base, &replica_c.pin, &gen5_ref).unwrap(),
+        !crate::store::replica::object_exists(&replica_c.base, &replica_c.pin, &gen5_ref).unwrap(),
         "fresh bootstrap at G_7 must not download pre-checkpoint G_5"
     );
-    let gc_c = crate::v2::gc_preview(&replica_c.base, PASSPHRASE).unwrap();
+    let gc_c = crate::store::gc_preview(&replica_c.base, PASSPHRASE).unwrap();
     assert_eq!(gc_c.candidate_objects, 0);
 
     // `remote verify` (shallow and full) passes cleanly on compacted lineage!
@@ -2437,13 +2437,13 @@ fn compacted_lineage_push_pull_bootstrap_verify_and_behind_preflight() {
     assert_eq!(matched[0].synced.number, 6);
 
     // Local head at 9 with remote synced at 6 needs keep_generations >= 4.
-    let err = crate::v2::ledger::check_behind_remotes(9, 0, &matched).unwrap_err();
+    let err = crate::store::ledger::check_behind_remotes(9, 0, &matched).unwrap_err();
     assert!(
         err.contains("remote 'origin'") && err.contains("--keep-generations 4"),
         "unexpected behind-remote error: {err}"
     );
-    crate::v2::ledger::check_behind_remotes(9, 4, &matched).unwrap();
-    crate::v2::ledger::check_behind_remotes(6, 0, &matched).unwrap();
+    crate::store::ledger::check_behind_remotes(9, 4, &matched).unwrap();
+    crate::store::ledger::check_behind_remotes(6, 0, &matched).unwrap();
 
     // A pull records the head as synced while the push of it is unconfirmed.
     let tracked = RemoteState::open(&main_remote_dir, &env.folder).unwrap();
@@ -2456,14 +2456,15 @@ fn compacted_lineage_push_pull_bootstrap_verify_and_behind_preflight() {
         .unwrap();
     let heads = || crate::remote::state::synced_heads_for_store_in(&remotes_root, &canonical_a);
     for keep_generations in [0, 9] {
-        let err = crate::v2::ledger::check_behind_remotes(6, keep_generations, &heads().unwrap())
-            .unwrap_err();
+        let err =
+            crate::store::ledger::check_behind_remotes(6, keep_generations, &heads().unwrap())
+                .unwrap_err();
         assert!(err.contains("zdrive remote push origin"), "{err}");
     }
     std::fs::write(main_remote_dir.join("push-fence.json"), b"{").unwrap();
     assert!(heads().unwrap_err().contains("push-fence.json"));
     tracked.clear_push_fence().unwrap();
-    crate::v2::ledger::check_behind_remotes(6, 0, &heads().unwrap()).unwrap();
+    crate::store::ledger::check_behind_remotes(6, 0, &heads().unwrap()).unwrap();
 }
 
 #[test]

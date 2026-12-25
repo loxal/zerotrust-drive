@@ -18,8 +18,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{hex, unhex};
 use crate::crypto::{decrypt_bytes, encrypt_bytes};
-use crate::v2::ObjectRef;
-use crate::v2::replica::MAX_OBJECT_CIPHERTEXT;
+use crate::store::ObjectRef;
+use crate::store::replica::MAX_OBJECT_CIPHERTEXT;
 
 pub(crate) const MARKER_NAME: &str = "zdrive-remote.json";
 pub(crate) const KDF_NAME: &str = "_kdf.json";

@@ -13,7 +13,7 @@ use clap::{Args, Subcommand};
 
 use crate::crypto::{KdfParams, RecoveryFingerprint, load_kdf_with_fingerprint, try_derive_key};
 use crate::prompt::{self, PassphraseSource, SecretReader, TerminalReader};
-use crate::v2::{self, V2NamespacePin, replica};
+use crate::store::{self, NamespacePin, replica};
 
 use super::config::{
     self, ClientKind, Issuer, Paths, RemoteConfig, RemoteMode, RemoteName, RemoteProviderKind,
@@ -1331,8 +1331,8 @@ pub(crate) fn inspect_store(base: &Path, display: &str) -> Result<StoreKind, Str
     crate::upgrade::ensure_current_store(base, display)?;
     crate::fs::ensure_no_head_siblings(base).map_err(|error| error.to_string())?;
     crate::fs::ensure_controls_have_kdf(base)?;
-    let has_root = crate::fs::backing_entry_exists(&base.join(v2::ROOT_FILE))
-        .map_err(|error| format!("inspect {}: {error}", v2::ROOT_FILE))?;
+    let has_root = crate::fs::backing_entry_exists(&base.join(store::ROOT_FILE))
+        .map_err(|error| format!("inspect {}: {error}", store::ROOT_FILE))?;
     Ok(if has_root {
         StoreKind::Ready
     } else {
@@ -1393,9 +1393,9 @@ pub(crate) fn execute(
             "wrong passphrase: it does not open the root of {display}"
         ))
     })?;
-    let pin = V2NamespacePin::capture(base)?;
-    let mut validated_objects = v2::ValidatedObjectCache::new();
-    v2::recover_with_namespace_pin(base, &key, &fingerprint, &pin, &mut validated_objects)?;
+    let pin = NamespacePin::capture(base)?;
+    let mut validated_objects = store::ValidatedObjectCache::new();
+    store::recover_with_namespace_pin(base, &key, &fingerprint, &pin, &mut validated_objects)?;
     let local = LocalStore {
         base,
         key: &key,
@@ -1719,9 +1719,9 @@ pub(crate) fn execute_gc(
                 "wrong passphrase: it does not open the root of {display}"
             ))
         })?;
-        let pin = V2NamespacePin::capture(base)?;
-        let mut validated_objects = v2::ValidatedObjectCache::new();
-        v2::recover_with_namespace_pin(base, &key, &fingerprint, &pin, &mut validated_objects)?;
+        let pin = NamespacePin::capture(base)?;
+        let mut validated_objects = store::ValidatedObjectCache::new();
+        store::recover_with_namespace_pin(base, &key, &fingerprint, &pin, &mut validated_objects)?;
         let mut replica_state = RemoteState::open(state_dir, remote.folder_id)?;
         let expected_kdf_md5 = super::md5_bytes(&kdf_bytes);
         gc::run(

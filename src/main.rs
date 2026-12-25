@@ -16,9 +16,9 @@ mod setup;
 mod shutdown;
 #[allow(dead_code)]
 mod storage;
+mod store;
 mod telemetry;
 mod upgrade;
-mod v2;
 
 use std::path::{Path, PathBuf};
 
@@ -883,7 +883,7 @@ fn main() {
     // publicly-known key (effectively plaintext). Existing drives are
     // left alone (the operator may legitimately be opening a demo drive,
     // and refusing would lock them out).
-    let root_exists = fs::backing_entry_exists(&base_path.join(v2::ROOT_FILE))
+    let root_exists = fs::backing_entry_exists(&base_path.join(store::ROOT_FILE))
         .unwrap_or_else(|e| exit_with_error(format!("cannot inspect encrypted root: {e}")));
     let creating_store = !root_exists && !maintenance;
     let passphrase = match &prepared_remote {
@@ -932,7 +932,7 @@ fn main() {
             .unwrap_or_else(|e| exit_with_error(e));
         if cli.gc {
             let preview =
-                v2::gc_preview(&base_path, &passphrase).unwrap_or_else(|e| exit_with_error(e));
+                store::gc_preview(&base_path, &passphrase).unwrap_or_else(|e| exit_with_error(e));
             if preview.preserved_unidentified_objects == 0 {
                 eprintln!(
                     "zerotrust-drive: GC preview {}: {} reachable objects; {} quarantine candidates ({} ciphertext bytes)",
@@ -984,7 +984,7 @@ fn main() {
             return;
         }
         if let Some(plan_id) = cli.gc_quarantine.as_deref() {
-            let report = v2::gc_quarantine(&base_path, &passphrase, plan_id)
+            let report = store::gc_quarantine(&base_path, &passphrase, plan_id)
                 .unwrap_or_else(|e| exit_with_error(e));
             eprintln!(
                 "zerotrust-drive: quarantined {} exact unreachable objects ({} ciphertext bytes) under authenticated plan {plan_id}; object bytes were moved without being unlinked",
@@ -999,7 +999,7 @@ fn main() {
             return;
         }
         if let Some(plan_id) = cli.gc_restore.as_deref() {
-            let count = v2::gc_restore(&base_path, &passphrase, plan_id)
+            let count = store::gc_restore(&base_path, &passphrase, plan_id)
                 .unwrap_or_else(|e| exit_with_error(e));
             eprintln!(
                 "zerotrust-drive: restored {count} exact immutable objects from quarantine plan {plan_id}"
@@ -1018,10 +1018,10 @@ fn main() {
         drive_operation_lock
             .revalidate()
             .unwrap_or_else(|e| exit_with_error(e));
-        let report = v2::compact(
+        let report = store::compact(
             &base_path,
             &passphrase,
-            v2::CompactOptions {
+            store::CompactOptions {
                 keep_generations: cli.keep_generations,
                 evidence_only: cli.evidence_only,
                 allow_behind_remote: cli.allow_behind_remote,

@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::crypto::{
     CIPHERTEXT_OVERHEAD, RecoveryFingerprint, ciphertext_fingerprint_bounded, exact_fingerprint,
 };
-use crate::v2::{self, CommitState as V2CommitState};
+use crate::store::{self, CommitState as StoreCommit};
 
 macro_rules! trace {
     ($($arg:tt)*) => {{
@@ -43,9 +43,9 @@ const MAX_DIRTY_INTERVAL: Duration = Duration::from_secs(30);
 /// At most sixteen 4 MiB plaintext chunks are retained between durable v2
 /// generations. Budgeting a full slot per entry keeps the limit independent
 /// of sparse/tail chunk length and allocator behavior.
-const V2_DIRTY_CHUNK_LIMIT: usize = 16;
+const DIRTY_CHUNK_LIMIT: usize = 16;
 /// Truncate-only files consume no chunk slots, so cap their bookkeeping too.
-const V2_DIRTY_FILE_LIMIT: usize = 256;
+const DIRTY_FILE_LIMIT: usize = 256;
 #[derive(Clone, Copy, Debug)]
 struct DirtyTiming {
     first: Instant,
@@ -68,7 +68,7 @@ impl DirtyTiming {
 }
 
 #[derive(Debug)]
-struct V2DirtyFile {
+struct DirtyFile {
     base_root: String,
     base_size: u64,
     logical_size: u64,
@@ -83,7 +83,7 @@ struct V2DirtyFile {
     base_chunk_digests: BTreeMap<u64, [u8; 32]>,
 }
 
-impl V2DirtyFile {
+impl DirtyFile {
     fn new(base_root: String, base_size: u64) -> Self {
         Self {
             base_root,
@@ -102,8 +102,8 @@ impl V2DirtyFile {
 
     fn untouched_base_chunk_digest(&self, chunk_index: u64, base_chunk: &[u8]) -> Option<[u8; 32]> {
         let visible = self.visible_base_size();
-        if visible == self.base_size || chunk_index < visible / v2::CHUNK_SIZE as u64 {
-            Some(v2::canonical_chunk_digest(base_chunk))
+        if visible == self.base_size || chunk_index < visible / store::CHUNK_SIZE as u64 {
+            Some(store::canonical_chunk_digest(base_chunk))
         } else {
             None
         }
@@ -120,19 +120,19 @@ impl V2DirtyFile {
         base_path: &Path,
         key: &[u8; 32],
         chunk_index: u64,
-        namespace_pin: Option<&v2::V2NamespacePin>,
-        read_cache: Option<&v2::ReadCache>,
+        namespace_pin: Option<&store::NamespacePin>,
+        read_cache: Option<&store::ReadCache>,
     ) -> std::io::Result<Vec<u8>> {
         let offset = chunk_index
-            .checked_mul(v2::CHUNK_SIZE as u64)
+            .checked_mul(store::CHUNK_SIZE as u64)
             .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EFBIG))?;
         let visible = self.visible_base_size();
         if offset >= visible {
             return Ok(Vec::new());
         }
-        let requested = usize::try_from((visible - offset).min(v2::CHUNK_SIZE as u64))
+        let requested = usize::try_from((visible - offset).min(store::CHUNK_SIZE as u64))
             .map_err(|_| std::io::Error::from_raw_os_error(libc::EFBIG))?;
-        v2::read_file_range_with_pin_and_cache(
+        store::read_file_range_with_pin_and_cache(
             base_path,
             key,
             &self.base_root,
@@ -145,7 +145,7 @@ impl V2DirtyFile {
     }
 
     fn reserve_compact_chunk(chunk: &mut Vec<u8>, required_len: usize) -> std::io::Result<()> {
-        if required_len > v2::CHUNK_SIZE {
+        if required_len > store::CHUNK_SIZE {
             return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
         }
         if required_len == 0 {
@@ -160,7 +160,7 @@ impl V2DirtyFile {
         let target_capacity = required_len
             .max(4 * 1024)
             .max(chunk.capacity().saturating_mul(2))
-            .min(v2::CHUNK_SIZE);
+            .min(store::CHUNK_SIZE);
         chunk
             .try_reserve_exact(target_capacity.saturating_sub(chunk.len()))
             .map_err(|_| std::io::Error::from_raw_os_error(libc::ENOMEM))
@@ -172,23 +172,23 @@ impl V2DirtyFile {
         key: &[u8; 32],
         offset: u64,
         data: &[u8],
-        namespace_pin: Option<&v2::V2NamespacePin>,
-        read_cache: Option<&v2::ReadCache>,
+        namespace_pin: Option<&store::NamespacePin>,
+        read_cache: Option<&store::ReadCache>,
     ) -> std::io::Result<usize> {
         let end = offset
             .checked_add(data.len() as u64)
             .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EFBIG))?;
-        let first = offset / v2::CHUNK_SIZE as u64;
-        let last = (end - 1) / v2::CHUNK_SIZE as u64;
+        let first = offset / store::CHUNK_SIZE as u64;
+        let last = (end - 1) / store::CHUNK_SIZE as u64;
         let mut required_lengths = Vec::with_capacity(2);
         let mut planned = 0usize;
         while planned < data.len() {
             let absolute = offset
                 .checked_add(planned as u64)
                 .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EFBIG))?;
-            let chunk_index = absolute / v2::CHUNK_SIZE as u64;
-            let within = (absolute % v2::CHUNK_SIZE as u64) as usize;
-            let take = (v2::CHUNK_SIZE - within).min(data.len() - planned);
+            let chunk_index = absolute / store::CHUNK_SIZE as u64;
+            let within = (absolute % store::CHUNK_SIZE as u64) as usize;
+            let take = (store::CHUNK_SIZE - within).min(data.len() - planned);
             required_lengths.push((chunk_index, within + take));
             planned += take;
         }
@@ -246,9 +246,9 @@ impl V2DirtyFile {
             let absolute = offset
                 .checked_add(consumed as u64)
                 .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EFBIG))?;
-            let chunk_index = absolute / v2::CHUNK_SIZE as u64;
-            let within = (absolute % v2::CHUNK_SIZE as u64) as usize;
-            let take = (v2::CHUNK_SIZE - within).min(data.len() - consumed);
+            let chunk_index = absolute / store::CHUNK_SIZE as u64;
+            let within = (absolute % store::CHUNK_SIZE as u64) as usize;
+            let take = (store::CHUNK_SIZE - within).min(data.len() - consumed);
             let chunk = self
                 .chunks
                 .get_mut(&chunk_index)
@@ -271,19 +271,19 @@ impl V2DirtyFile {
                 .map_or(new_size, |discard| discard.min(new_size)),
         );
         self.logical_size = new_size;
-        let first_removed = new_size.div_ceil(v2::CHUNK_SIZE as u64);
+        let first_removed = new_size.div_ceil(store::CHUNK_SIZE as u64);
         let before = self.chunks.len();
         self.chunks.retain(|chunk, _| *chunk < first_removed);
         self.base_chunk_digests
             .retain(|chunk, _| *chunk < first_removed);
         let visible_base = self.visible_base_size();
         if visible_base < self.base_size {
-            let boundary = visible_base / v2::CHUNK_SIZE as u64;
+            let boundary = visible_base / store::CHUNK_SIZE as u64;
             self.base_chunk_digests.retain(|chunk, _| *chunk < boundary);
         }
         if new_size != 0 {
-            let last = (new_size - 1) / v2::CHUNK_SIZE as u64;
-            let tail = (new_size % v2::CHUNK_SIZE as u64) as usize;
+            let last = (new_size - 1) / store::CHUNK_SIZE as u64;
+            let tail = (new_size % store::CHUNK_SIZE as u64) as usize;
             if tail != 0
                 && let Some(chunk) = self.chunks.get_mut(&last)
             {
@@ -299,12 +299,12 @@ impl V2DirtyFile {
 }
 
 #[derive(Default, Debug)]
-struct V2DirtyOverlay {
-    files: BTreeMap<u64, V2DirtyFile>,
+struct DirtyOverlay {
+    files: BTreeMap<u64, DirtyFile>,
     chunk_count: usize,
 }
 
-impl V2DirtyOverlay {
+impl DirtyOverlay {
     fn clear(&mut self) {
         self.files.clear();
         self.chunk_count = 0;
@@ -532,7 +532,7 @@ pub(crate) fn validate_disk_index(index: &DiskIndex) -> Result<(), String> {
                         ));
                     }
                 } else {
-                    v2::decode_file_root(&entry.disk_filename).ok_or_else(|| {
+                    store::decode_file_root(&entry.disk_filename).ok_or_else(|| {
                         format!(
                             "encrypted index file inode {inode} has invalid file-root reference"
                         )
@@ -639,7 +639,7 @@ pub(crate) fn validate_reachable_files(
     key: &[u8; 32],
     index: &DiskIndex,
 ) -> Result<(), String> {
-    let mut validated_objects = v2::ValidatedObjectCache::new();
+    let mut validated_objects = store::ValidatedObjectCache::new();
     validate_reachable_files_with_cache(base_path, key, index, &mut validated_objects)
 }
 
@@ -647,7 +647,7 @@ pub(crate) fn validate_reachable_files_with_cache(
     base_path: &Path,
     key: &[u8; 32],
     index: &DiskIndex,
-    validated_objects: &mut v2::ValidatedObjectCache,
+    validated_objects: &mut store::ValidatedObjectCache,
 ) -> Result<(), String> {
     for (&inode, entry) in index
         .inodes
@@ -657,7 +657,7 @@ pub(crate) fn validate_reachable_files_with_cache(
         if entry.disk_filename.is_empty() {
             continue;
         }
-        v2::validate_reachable_file_with_cache(
+        store::validate_reachable_file_with_cache(
             base_path,
             key,
             &entry.disk_filename,
@@ -677,8 +677,8 @@ pub(crate) fn validate_reachable_files_with_pin(
     base_path: &Path,
     key: &[u8; 32],
     index: &DiskIndex,
-    namespace_pin: &v2::V2NamespacePin,
-    validated_objects: &mut v2::ValidatedObjectCache,
+    namespace_pin: &store::NamespacePin,
+    validated_objects: &mut store::ValidatedObjectCache,
 ) -> Result<(), String> {
     for (&inode, entry) in index
         .inodes
@@ -688,7 +688,7 @@ pub(crate) fn validate_reachable_files_with_pin(
         if entry.disk_filename.is_empty() {
             continue;
         }
-        v2::validate_reachable_file_with_pin_cached(
+        store::validate_reachable_file_with_pin_cached(
             base_path,
             key,
             &entry.disk_filename,
@@ -874,7 +874,7 @@ fn ensure_new_store_directory_empty(base_path: &std::path::Path) -> Result<(), S
 
 /// The exact names a commit stages its next root and manifest under.
 fn is_ready_name(name: &str) -> bool {
-    [v2::ROOT_READY_PREFIX, v2::MANIFEST_READY_PREFIX]
+    [store::ROOT_READY_PREFIX, store::MANIFEST_READY_PREFIX]
         .iter()
         .any(|prefix| {
             name.strip_prefix(prefix)
@@ -890,7 +890,7 @@ fn is_ready_name(name: &str) -> bool {
 
 fn is_possible_head_sibling_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower.contains("_index") || (name != v2::ROOT_FILE && lower.contains("_root"))
+    lower.contains("_index") || (name != store::ROOT_FILE && lower.contains("_root"))
 }
 
 fn is_possible_kdf_sibling_name(name: &str) -> bool {
@@ -898,11 +898,11 @@ fn is_possible_kdf_sibling_name(name: &str) -> bool {
 }
 
 fn is_possible_object_directory_sibling_name(name: &str) -> bool {
-    name != v2::OBJECT_DIRECTORY && name.to_ascii_lowercase().contains("zdrive-v")
+    name != store::OBJECT_DIRECTORY && name.to_ascii_lowercase().contains("zdrive-v")
 }
 
 fn is_possible_transaction_sibling_name(name: &str) -> bool {
-    if name == v2::WRITE_MANIFEST || is_ready_name(name) {
+    if name == store::WRITE_MANIFEST || is_ready_name(name) {
         return false;
     }
     let lower = name.to_ascii_lowercase();
@@ -1007,18 +1007,18 @@ pub(crate) struct FsInner {
     /// handle. Never serialized into `DiskIndex` or persisted; dropped on last
     /// `release`. Lock order: always acquired after `state` if both are held.
     pub(crate) orphan_inodes: RwLock<HashMap<u64, InodeEntry>>,
-    v2_commit: Mutex<Option<V2CommitState>>,
+    store_commit: Mutex<Option<StoreCommit>>,
     /// Exact immutable namespace held open for the lifetime of the mount.
     /// Immutable objects use its retained descriptor and each root
     /// publication revalidates the canonical namespace identities.
-    v2_namespace_pin: v2::V2NamespacePin,
+    namespace_pin: store::NamespacePin,
     /// Bounded mount-wide LRU cache of already-authenticated immutable
     /// data chunks, tree nodes, and file roots keyed by `ObjectRef`.
-    v2_read_cache: v2::ReadCache,
+    read_cache: store::ReadCache,
     /// Bounded plaintext write-back cache. Content becomes immutable
     /// objects only when the generation is flushed, avoiding one COW path per
     /// small write while retaining a hard file-size-independent memory limit.
-    v2_dirty: Mutex<V2DirtyOverlay>,
+    dirty_overlay: Mutex<DirtyOverlay>,
     /// Per-inode open reference count. The last `release` persists the inode's
     /// pending changes.
     pub(crate) open_counts: Mutex<HashMap<u64, u32>>,
@@ -1043,7 +1043,7 @@ pub(crate) struct FsInner {
     remote_write_block: Mutex<Option<String>>,
     /// Called after every root publication, with the persistence lock
     /// held; automatic remote sync only queues a push from it.
-    v2_commit_observer: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    commit_observer: OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// Set only when this mount's current commit may have published its own
     /// authenticated manifest before returning an error. Synchronous namespace
     /// handlers use it to decide whether rollback would contradict recovery.
@@ -1082,12 +1082,12 @@ struct ImmutableNamespaceSnapshot {
 
 impl ImmutableNamespaceSnapshot {
     fn capture(base_path: &Path) -> std::io::Result<Self> {
-        let namespace_path = base_path.join(v2::OBJECT_DIRECTORY);
+        let namespace_path = base_path.join(store::OBJECT_DIRECTORY);
         let namespace = optional_directory_identity(&namespace_path)?;
         let (objects, evidence) = if namespace.is_some() {
             (
-                optional_directory_identity(&namespace_path.join(v2::OBJECTS_DIRECTORY))?,
-                optional_directory_identity(&namespace_path.join(v2::EVIDENCE_DIRECTORY))?,
+                optional_directory_identity(&namespace_path.join(store::OBJECTS_DIRECTORY))?,
+                optional_directory_identity(&namespace_path.join(store::EVIDENCE_DIRECTORY))?,
             )
         } else {
             (None, None)
@@ -1111,13 +1111,13 @@ struct FormatControlSnapshot {
 impl FormatControlSnapshot {
     fn capture(base_path: &Path) -> std::io::Result<Self> {
         let snapshot = Self {
-            write_manifest: optional_control_fingerprint(base_path, v2::WRITE_MANIFEST)?,
+            write_manifest: optional_control_fingerprint(base_path, store::WRITE_MANIFEST)?,
             namespace: ImmutableNamespaceSnapshot::capture(base_path)?,
         };
         if snapshot.namespace.namespace.is_none() {
             return Err(control_topology_changed(format!(
                 "the store has no immutable-object directory {}",
-                v2::OBJECT_DIRECTORY
+                store::OBJECT_DIRECTORY
             )));
         }
         snapshot.verify(base_path)?;
@@ -1133,15 +1133,15 @@ impl FormatControlSnapshot {
         let changed = || {
             control_topology_changed(format!(
                 "canonical control {} changed, appeared, or disappeared after mount",
-                v2::WRITE_MANIFEST
+                store::WRITE_MANIFEST
             ))
         };
         if self.write_manifest.is_none()
-            && backing_entry_exists(&base_path.join(v2::WRITE_MANIFEST))?
+            && backing_entry_exists(&base_path.join(store::WRITE_MANIFEST))?
         {
             return Err(changed());
         }
-        if optional_control_fingerprint(base_path, v2::WRITE_MANIFEST)? != self.write_manifest {
+        if optional_control_fingerprint(base_path, store::WRITE_MANIFEST)? != self.write_manifest {
             return Err(changed());
         }
         Ok(())
@@ -1188,7 +1188,7 @@ fn optional_control_fingerprint(
     if !backing_entry_exists(&path)? {
         return Ok(None);
     }
-    ciphertext_fingerprint_bounded(&path, v2::MAX_ROOT_CIPHERTEXT)
+    ciphertext_fingerprint_bounded(&path, store::MAX_ROOT_CIPHERTEXT)
         .map(Some)
         .map_err(std::io::Error::other)
 }
@@ -1202,17 +1202,17 @@ fn control_topology_changed(message: impl Into<String>) -> std::io::Error {
 /// existence is checked without following symlinks so an ambiguous provider
 /// placeholder never looks like an absent file.
 pub(crate) fn ensure_controls_have_kdf(base_path: &Path) -> Result<(), String> {
-    let root_exists = backing_entry_exists(&base_path.join(v2::ROOT_FILE)).map_err(|error| {
+    let root_exists = backing_entry_exists(&base_path.join(store::ROOT_FILE)).map_err(|error| {
         format!(
             "cannot inspect the store root {}: {error}",
-            base_path.join(v2::ROOT_FILE).display()
+            base_path.join(store::ROOT_FILE).display()
         )
     })?;
-    let write_recovery_exists =
-        backing_entry_exists(&base_path.join(v2::WRITE_MANIFEST)).map_err(|error| {
+    let write_recovery_exists = backing_entry_exists(&base_path.join(store::WRITE_MANIFEST))
+        .map_err(|error| {
             format!(
                 "cannot inspect the recovery intent {}: {error}",
-                base_path.join(v2::WRITE_MANIFEST).display()
+                base_path.join(store::WRITE_MANIFEST).display()
             )
         })?;
     let kdf_exists = backing_entry_exists(&base_path.join("_kdf.json")).map_err(|error| {
@@ -1236,7 +1236,7 @@ pub(crate) fn ensure_controls_have_kdf(base_path: &Path) -> Result<(), String> {
 /// initial empty-directory inspection.
 fn ensure_new_kdf_publication_safe(base_path: &Path) -> Result<(), String> {
     let mut controls = Vec::new();
-    for name in [INDEX_FILE, v2::ROOT_FILE, v2::WRITE_MANIFEST] {
+    for name in [INDEX_FILE, store::ROOT_FILE, store::WRITE_MANIFEST] {
         if backing_entry_exists(&base_path.join(name)).map_err(|error| {
             format!(
                 "cannot inspect {} while guarding new KDF publication: {error}",
@@ -1295,8 +1295,8 @@ impl FsInner {
     }
 
     /// Registers the single commit observer. Returns false if one exists.
-    pub(crate) fn observe_v2_commits(&self, observer: Box<dyn Fn() + Send + Sync>) -> bool {
-        self.v2_commit_observer.set(observer).is_ok()
+    pub(crate) fn observe_commits(&self, observer: Box<dyn Fn() + Send + Sync>) -> bool {
+        self.commit_observer.set(observer).is_ok()
     }
 
     /// The exact `_kdf.json` this mount authenticated at startup.
@@ -1305,8 +1305,8 @@ impl FsInner {
     }
 
     /// The immutable namespace this mount holds open.
-    pub(crate) fn v2_namespace_pin(&self) -> &v2::V2NamespacePin {
-        &self.v2_namespace_pin
+    pub(crate) fn namespace_pin(&self) -> &store::NamespacePin {
+        &self.namespace_pin
     }
 
     fn ensure_writable(&self) -> std::io::Result<()> {
@@ -1352,7 +1352,7 @@ impl FsInner {
             )));
         }
         let expected = self.index_fingerprint.lock().unwrap().clone();
-        let index_path = self.base_path.join(v2::ROOT_FILE);
+        let index_path = self.base_path.join(store::ROOT_FILE);
         let Some(expected) = expected else {
             return match fs::symlink_metadata(&index_path) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1366,8 +1366,8 @@ impl FsInner {
                 ))),
             };
         };
-        let actual =
-            ciphertext_fingerprint_bounded(&index_path, v2::MAX_ROOT_CIPHERTEXT).map_err(|e| {
+        let actual = ciphertext_fingerprint_bounded(&index_path, store::MAX_ROOT_CIPHERTEXT)
+            .map_err(|e| {
                 std::io::Error::other(format!(
                     "cannot verify encrypted index {} before commit: {e}",
                     index_path.display()
@@ -1390,7 +1390,7 @@ impl FsInner {
 /// Minimum `max_write` accepted by fuser 0.19 and honored by the FUSE kernel
 /// ABI (`FUSE_MIN_MAX_WRITE` = 4 KiB).
 const FUSE_MIN_MAX_WRITE: u32 = 4096;
-const _: () = assert!(v2::CHUNK_SIZE >= FUSE_MIN_MAX_WRITE as usize);
+const _: () = assert!(store::CHUNK_SIZE >= FUSE_MIN_MAX_WRITE as usize);
 
 /// The `max_write` and `max_readahead` to negotiate at FUSE init: the store's
 /// chunk and read bounds, each capped by the transport's `limit` and floored to
@@ -1401,8 +1401,8 @@ fn transfer_bounds(limit: Option<u32>) -> (u32, u32) {
         limit.map_or(size, |limit| size.min(limit))
     };
     (
-        cap(v2::CHUNK_SIZE).max(FUSE_MIN_MAX_WRITE),
-        cap(v2::MAX_FUSE_READ_SIZE).max(1),
+        cap(store::CHUNK_SIZE).max(FUSE_MIN_MAX_WRITE),
+        cap(store::MAX_FUSE_READ_SIZE).max(1),
     )
 }
 
@@ -1416,8 +1416,8 @@ pub struct ZeroTrustFs {
 /// A refusal when `key` does not open the root of `base_path`. An absent
 /// or unreadable root is left to the checks that follow, which report it.
 fn wrong_passphrase(base_path: &Path, key: &[u8; 32]) -> Option<crate::refusal::Failure> {
-    let root = v2::replica::read_root_bytes(base_path).ok()??;
-    (!v2::replica::root_opens(key, &root)).then(|| {
+    let root = store::replica::read_root_bytes(base_path).ok()??;
+    (!store::replica::root_opens(key, &root)).then(|| {
         crate::refusal::Failure::refused(
             crate::refusal::Class::Passphrase,
             format!(
@@ -1446,7 +1446,7 @@ impl ZeroTrustFs {
     /// mount a store it could not authenticate completely.
     pub fn new(passphrase: &str, base_path: PathBuf) -> Self {
         fs::create_dir_all(&base_path).expect("failed to create base path");
-        if !v2::platform_supports_atomic_exchange() {
+        if !store::platform_supports_atomic_exchange() {
             startup_failure(
                 "writable mounts require an atomic exchange rename; this platform is unsupported",
             );
@@ -1454,7 +1454,7 @@ impl ZeroTrustFs {
 
         ensure_no_head_siblings(&base_path).unwrap_or_else(|error| startup_failure(error));
 
-        let root_path = base_path.join(v2::ROOT_FILE);
+        let root_path = base_path.join(store::ROOT_FILE);
         let root_exists = || {
             backing_entry_exists(&root_path).unwrap_or_else(|error| {
                 startup_failure(format!("cannot inspect {}: {error}", root_path.display()))
@@ -1463,7 +1463,7 @@ impl ZeroTrustFs {
         let had_root = root_exists();
         let stored_kdf = crate::crypto::load_kdf_with_fingerprint(&base_path)
             .unwrap_or_else(|error| startup_failure(format!("invalid KDF metadata: {error}")));
-        let write_recovery_exists = backing_entry_exists(&base_path.join(v2::WRITE_MANIFEST))
+        let write_recovery_exists = backing_entry_exists(&base_path.join(store::WRITE_MANIFEST))
             .unwrap_or_else(|error| {
                 startup_failure(format!("cannot inspect the recovery intent: {error}"))
             });
@@ -1502,15 +1502,15 @@ impl ZeroTrustFs {
         };
         let mut exchange_probed = false;
         let mut existing_pin = None;
-        let mut validated_objects = v2::ValidatedObjectCache::new();
+        let mut validated_objects = store::ValidatedObjectCache::new();
         if write_recovery_exists || had_root {
-            let namespace_pin = v2::V2NamespacePin::capture(&base_path).unwrap_or_else(|error| {
+            let namespace_pin = store::NamespacePin::capture(&base_path).unwrap_or_else(|error| {
                 startup_failure(format!(
                     "cannot pin the complete existing immutable namespace before audit/recovery: {error}"
                 ))
             });
             if write_recovery_exists {
-                v2::authenticate_recovery_intent_before_probe(
+                store::authenticate_recovery_intent_before_probe(
                     &base_path,
                     &key,
                     &kdf_fingerprint,
@@ -1522,7 +1522,7 @@ impl ZeroTrustFs {
                         "cannot authenticate the recovery intent before backing-store preflight: {error}"
                     ))
                 });
-                v2::probe_atomic_exchange_with_pin(&base_path, &namespace_pin)
+                store::probe_atomic_exchange_with_pin(&base_path, &namespace_pin)
                     .unwrap_or_else(|error| probe_failure(error));
                 exchange_probed = true;
             }
@@ -1530,14 +1530,14 @@ impl ZeroTrustFs {
         }
 
         match existing_pin.as_ref() {
-            Some(namespace_pin) => v2::recover_with_namespace_pin(
+            Some(namespace_pin) => store::recover_with_namespace_pin(
                 &base_path,
                 &key,
                 &kdf_fingerprint,
                 namespace_pin,
                 &mut validated_objects,
             ),
-            None => v2::recover(&base_path, &key, &kdf_fingerprint),
+            None => store::recover(&base_path, &key, &kdf_fingerprint),
         }
         .unwrap_or_else(|error| startup_failure(format!("write recovery failed: {error}")));
         let has_root = root_exists();
@@ -1546,11 +1546,11 @@ impl ZeroTrustFs {
         // existing root, do not create missing provider directories here:
         // capture must fail closed before the startup reachability scrub.
         if !has_root && !exchange_probed {
-            v2::probe_atomic_exchange(&base_path).unwrap_or_else(|error| probe_failure(error));
+            store::probe_atomic_exchange(&base_path).unwrap_or_else(|error| probe_failure(error));
             exchange_probed = true;
         }
-        let v2_namespace_pin = existing_pin.unwrap_or_else(|| {
-            v2::V2NamespacePin::capture(&base_path).unwrap_or_else(|error| {
+        let namespace_pin = existing_pin.unwrap_or_else(|| {
+            store::NamespacePin::capture(&base_path).unwrap_or_else(|error| {
                 startup_failure(format!(
                     "cannot pin the exact immutable namespace before loading it: {error}"
                 ))
@@ -1558,9 +1558,9 @@ impl ZeroTrustFs {
         });
 
         let mut initial_index_fingerprint = None;
-        let mut initial_v2_commit = None;
+        let mut initial_commit = None;
         let mut state = if has_root {
-            let (index, commit) = v2::load_with_pin(&base_path, &key, &v2_namespace_pin)
+            let (index, commit) = store::load_with_pin(&base_path, &key, &namespace_pin)
                 .unwrap_or_else(|error| {
                     startup_failure(format!(
                         "cannot load authenticated generation {}: {error}",
@@ -1568,7 +1568,7 @@ impl ZeroTrustFs {
                     ))
                 });
             initial_index_fingerprint = Some(commit.root_fingerprint.clone());
-            initial_v2_commit = Some(commit);
+            initial_commit = Some(commit);
             index
         } else {
             let uid = unsafe { libc::getuid() };
@@ -1614,7 +1614,7 @@ impl ZeroTrustFs {
             &base_path,
             &key,
             &state,
-            &v2_namespace_pin,
+            &namespace_pin,
             &mut validated_objects,
         )
         .unwrap_or_else(|error| {
@@ -1625,9 +1625,9 @@ impl ZeroTrustFs {
             std::process::exit(1);
         });
         if !exchange_probed {
-            v2::probe_atomic_exchange(&base_path).unwrap_or_else(|error| probe_failure(error));
+            store::probe_atomic_exchange(&base_path).unwrap_or_else(|error| probe_failure(error));
         }
-        v2_namespace_pin.verify(&base_path).unwrap_or_else(|error| {
+        namespace_pin.verify(&base_path).unwrap_or_else(|error| {
             startup_failure(format!(
                 "immutable namespace changed during startup validation: {error}"
             ))
@@ -1645,10 +1645,10 @@ impl ZeroTrustFs {
             key: RwLock::new(key),
             state: RwLock::new(state),
             orphan_inodes: RwLock::new(HashMap::new()),
-            v2_commit: Mutex::new(initial_v2_commit),
-            v2_namespace_pin,
-            v2_read_cache: v2::ReadCache::new(),
-            v2_dirty: Mutex::new(V2DirtyOverlay::default()),
+            store_commit: Mutex::new(initial_commit),
+            namespace_pin,
+            read_cache: store::ReadCache::new(),
+            dirty_overlay: Mutex::new(DirtyOverlay::default()),
             open_counts: Mutex::new(HashMap::new()),
             writable_opens: Mutex::new(WritableOpens::default()),
             next_fh: AtomicU64::new(1),
@@ -1659,7 +1659,7 @@ impl ZeroTrustFs {
             read_only: AtomicBool::new(false),
             persistence_failure: Mutex::new(None),
             remote_write_block: Mutex::new(None),
-            v2_commit_observer: OnceLock::new(),
+            commit_observer: OnceLock::new(),
             prospective_intent_may_be_durable: AtomicBool::new(false),
             pending_metadata_inodes: Mutex::new(HashSet::new()),
             persistence_mutex: Mutex::new(()),
@@ -1752,14 +1752,14 @@ impl ZeroTrustFs {
         self.inner
             .prospective_intent_may_be_durable
             .store(false, Ordering::Release);
-        let previous = self.inner.v2_commit.lock().unwrap().clone();
-        let committed = v2::commit_with_phase_pinned(
+        let previous = self.inner.store_commit.lock().unwrap().clone();
+        let committed = store::commit_with_phase_pinned(
             &self.inner.base_path,
             &self.inner.key.read().unwrap(),
             &json,
             previous.as_ref(),
             &self.inner.kdf_fingerprint,
-            &self.inner.v2_namespace_pin,
+            &self.inner.namespace_pin,
         )
         .map_err(|failure| {
             self.inner
@@ -1774,14 +1774,14 @@ impl ZeroTrustFs {
             }
         })?;
         *self.inner.index_fingerprint.lock().unwrap() = Some(committed.root_fingerprint.clone());
-        *self.inner.v2_commit.lock().unwrap() = Some(committed);
-        let root_path = self.inner.base_path.join(v2::ROOT_FILE);
+        *self.inner.store_commit.lock().unwrap() = Some(committed);
+        let root_path = self.inner.base_path.join(store::ROOT_FILE);
         if let Ok(metadata) = fs::metadata(root_path)
             && let Ok(mtime) = metadata.modified()
         {
             *self.inner.index_mtime.lock().unwrap() = Some(mtime);
         }
-        if let Some(observer) = self.inner.v2_commit_observer.get() {
+        if let Some(observer) = self.inner.commit_observer.get() {
             observer();
         }
         Ok(())
@@ -1998,7 +1998,7 @@ impl ZeroTrustFs {
         Ok(())
     }
 
-    fn v2_overlay_needs_flush_for_range(
+    fn overlay_needs_flush_for_range(
         &self,
         ino: u64,
         offset: u64,
@@ -2010,31 +2010,35 @@ impl ZeroTrustFs {
         if end == offset {
             return Ok(false);
         }
-        let first = offset / v2::CHUNK_SIZE as u64;
-        let last = (end - 1) / v2::CHUNK_SIZE as u64;
-        let overlay = self.inner.v2_dirty.lock().unwrap();
+        let first = offset / store::CHUNK_SIZE as u64;
+        let last = (end - 1) / store::CHUNK_SIZE as u64;
+        let overlay = self.inner.dirty_overlay.lock().unwrap();
         let missing = overlay.files.get(&ino).map_or_else(
             || (last - first + 1) as usize,
             |file| file.missing_chunks(first, last),
         );
         Ok(
-            overlay.chunk_count.saturating_add(missing) > V2_DIRTY_CHUNK_LIMIT
-                || (!overlay.files.contains_key(&ino)
-                    && overlay.files.len() >= V2_DIRTY_FILE_LIMIT),
+            overlay.chunk_count.saturating_add(missing) > DIRTY_CHUNK_LIMIT
+                || (!overlay.files.contains_key(&ino) && overlay.files.len() >= DIRTY_FILE_LIMIT),
         )
     }
 
-    fn has_v2_dirty_inode(&self, ino: u64) -> bool {
-        self.inner.v2_dirty.lock().unwrap().files.contains_key(&ino)
+    fn has_dirty_inode(&self, ino: u64) -> bool {
+        self.inner
+            .dirty_overlay
+            .lock()
+            .unwrap()
+            .files
+            .contains_key(&ino)
     }
 
-    fn materialize_v2_dirty_file(&self, dirty: &V2DirtyFile) -> std::io::Result<(String, u64)> {
+    fn materialize_dirty_file(&self, dirty: &DirtyFile) -> std::io::Result<(String, u64)> {
         let key = *self.inner.key.read().unwrap();
-        let namespace_pin = &self.inner.v2_namespace_pin;
+        let namespace_pin = &self.inner.namespace_pin;
         let mut updates = Vec::with_capacity(dirty.chunks.len());
         for (&chunk_index, chunk) in &dirty.chunks {
             let offset = chunk_index
-                .checked_mul(v2::CHUNK_SIZE as u64)
+                .checked_mul(store::CHUNK_SIZE as u64)
                 .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EFBIG))?;
             if offset >= dirty.logical_size {
                 continue;
@@ -2042,16 +2046,16 @@ impl ZeroTrustFs {
             let len = usize::try_from(
                 (dirty.logical_size - offset)
                     .min(chunk.len() as u64)
-                    .min(v2::CHUNK_SIZE as u64),
+                    .min(store::CHUNK_SIZE as u64),
             )
             .map_err(|_| std::io::Error::from_raw_os_error(libc::EFBIG))?;
-            updates.push(v2::DirtyChunkUpdate {
+            updates.push(store::DirtyChunkUpdate {
                 chunk_index,
                 bytes: &chunk[..len],
                 base_canonical_digest: dirty.base_chunk_digests.get(&chunk_index).copied(),
             });
         }
-        v2::write_file_chunks_with_pin(
+        store::write_file_chunks_with_pin(
             &self.inner.base_path,
             &key,
             &dirty.base_root,
@@ -2059,7 +2063,7 @@ impl ZeroTrustFs {
             dirty.logical_size,
             dirty.discard_from,
             updates,
-            v2::ObjectDurability::Deferred,
+            store::ObjectDurability::Deferred,
             Some(namespace_pin),
         )
     }
@@ -2067,13 +2071,13 @@ impl ZeroTrustFs {
     /// Read a v2 range through the pending overlay. One bounded response and
     /// the globally bounded dirty slots are the only plaintext allocations;
     /// complete file size never controls memory use.
-    pub(crate) fn read_v2_inode_range(
+    pub(crate) fn read_inode_range(
         &self,
         ino: u64,
         offset: u64,
         requested: usize,
     ) -> std::io::Result<Vec<u8>> {
-        if requested > v2::MAX_FUSE_READ_SIZE {
+        if requested > store::MAX_FUSE_READ_SIZE {
             return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
         }
         let _persistence = self.inner.persistence_mutex.lock().unwrap();
@@ -2102,9 +2106,9 @@ impl ZeroTrustFs {
             return Ok(Vec::new());
         }
         let key = *self.inner.key.read().unwrap();
-        let namespace_pin = &self.inner.v2_namespace_pin;
+        let namespace_pin = &self.inner.namespace_pin;
         if is_orphan {
-            return v2::read_file_range_with_pin_and_cache(
+            return store::read_file_range_with_pin_and_cache(
                 &self.inner.base_path,
                 &key,
                 &encoded_root,
@@ -2112,13 +2116,13 @@ impl ZeroTrustFs {
                 offset,
                 response_len,
                 Some(namespace_pin),
-                Some(&self.inner.v2_read_cache),
+                Some(&self.inner.read_cache),
             );
         }
 
-        let overlay = self.inner.v2_dirty.lock().unwrap();
+        let overlay = self.inner.dirty_overlay.lock().unwrap();
         let Some(dirty) = overlay.files.get(&ino) else {
-            return v2::read_file_range_with_pin_and_cache(
+            return store::read_file_range_with_pin_and_cache(
                 &self.inner.base_path,
                 &key,
                 &encoded_root,
@@ -2126,7 +2130,7 @@ impl ZeroTrustFs {
                 offset,
                 response_len,
                 Some(namespace_pin),
-                Some(&self.inner.v2_read_cache),
+                Some(&self.inner.read_cache),
             );
         };
         if dirty.base_root != encoded_root || dirty.logical_size != logical_size {
@@ -2143,7 +2147,7 @@ impl ZeroTrustFs {
         let mut result = if base_len == 0 {
             Vec::new()
         } else {
-            v2::read_file_range_with_pin_and_cache(
+            store::read_file_range_with_pin_and_cache(
                 &self.inner.base_path,
                 &key,
                 &dirty.base_root,
@@ -2151,7 +2155,7 @@ impl ZeroTrustFs {
                 offset,
                 base_len,
                 Some(namespace_pin),
-                Some(&self.inner.v2_read_cache),
+                Some(&self.inner.read_cache),
             )?
         };
         result
@@ -2162,11 +2166,11 @@ impl ZeroTrustFs {
         let response_end = offset
             .checked_add(response_len as u64)
             .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EFBIG))?;
-        let first = offset / v2::CHUNK_SIZE as u64;
-        let last = (response_end - 1) / v2::CHUNK_SIZE as u64;
+        let first = offset / store::CHUNK_SIZE as u64;
+        let last = (response_end - 1) / store::CHUNK_SIZE as u64;
         for (&chunk_index, chunk) in dirty.chunks.range(first..=last) {
             let chunk_start = chunk_index
-                .checked_mul(v2::CHUNK_SIZE as u64)
+                .checked_mul(store::CHUNK_SIZE as u64)
                 .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EFBIG))?;
             // `u64::MAX` is a valid exclusive file end. The final logical
             // chunk therefore has no representable grid-aligned exclusive
@@ -2174,7 +2178,7 @@ impl ZeroTrustFs {
             // write at `u64::MAX - 1` readable without wrapping or rejecting
             // that otherwise valid sparse range.
             let logical_chunk_end = chunk_start
-                .saturating_add(v2::CHUNK_SIZE as u64)
+                .saturating_add(store::CHUNK_SIZE as u64)
                 .min(logical_size);
             let overlap_start = offset.max(chunk_start);
             let overlap_end = response_end.min(logical_chunk_end);
@@ -2230,8 +2234,8 @@ impl ZeroTrustFs {
             return Ok(());
         }
         let needs_flush = {
-            let overlay = self.inner.v2_dirty.lock().unwrap();
-            !overlay.files.contains_key(&ino) && overlay.files.len() >= V2_DIRTY_FILE_LIMIT
+            let overlay = self.inner.dirty_overlay.lock().unwrap();
+            !overlay.files.contains_key(&ino) && overlay.files.len() >= DIRTY_FILE_LIMIT
         };
         if needs_flush {
             self.flush_pending_state_locked(false)?;
@@ -2245,11 +2249,11 @@ impl ZeroTrustFs {
             (entry.disk_filename.clone(), entry.size)
         };
         let new_logical_size = {
-            let mut overlay = self.inner.v2_dirty.lock().unwrap();
+            let mut overlay = self.inner.dirty_overlay.lock().unwrap();
             let dirty = overlay
                 .files
                 .entry(ino)
-                .or_insert_with(|| V2DirtyFile::new(disk_filename.clone(), old_size));
+                .or_insert_with(|| DirtyFile::new(disk_filename.clone(), old_size));
             if dirty.base_root != disk_filename || dirty.logical_size != old_size {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -2290,7 +2294,7 @@ impl ZeroTrustFs {
             .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EFBIG))?;
         let _persistence = self.inner.persistence_mutex.lock().unwrap();
         self.inner.ensure_writable()?;
-        if data.len() > v2::CHUNK_SIZE {
+        if data.len() > store::CHUNK_SIZE {
             return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
         }
         {
@@ -2320,7 +2324,7 @@ impl ZeroTrustFs {
                 return Err(std::io::Error::from_raw_os_error(libc::EBADF));
             }
         }
-        if self.v2_overlay_needs_flush_for_range(ino, offset, data.len())? {
+        if self.overlay_needs_flush_for_range(ino, offset, data.len())? {
             self.flush_pending_state_locked(false)?;
         }
         let (encoded_root, old_size) = {
@@ -2348,11 +2352,11 @@ impl ZeroTrustFs {
         };
         let key = *self.inner.key.read().unwrap();
         let new_size = {
-            let mut overlay = self.inner.v2_dirty.lock().unwrap();
+            let mut overlay = self.inner.dirty_overlay.lock().unwrap();
             let dirty = overlay
                 .files
                 .entry(ino)
-                .or_insert_with(|| V2DirtyFile::new(encoded_root.clone(), old_size));
+                .or_insert_with(|| DirtyFile::new(encoded_root.clone(), old_size));
             if dirty.base_root != encoded_root || dirty.logical_size != old_size {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -2364,8 +2368,8 @@ impl ZeroTrustFs {
                 &key,
                 offset,
                 data,
-                Some(&self.inner.v2_namespace_pin),
-                Some(&self.inner.v2_read_cache),
+                Some(&self.inner.namespace_pin),
+                Some(&self.inner.read_cache),
             )?;
             let logical_size = dirty.logical_size;
             overlay.chunk_count = overlay
@@ -2428,7 +2432,7 @@ impl ZeroTrustFs {
     /// Report whether `ino` itself has uncommitted content or metadata changes.
     /// Caller must hold `persistence_mutex`.
     fn inode_has_pending_changes_locked(&self, ino: u64) -> bool {
-        self.has_v2_dirty_inode(ino)
+        self.has_dirty_inode(ino)
             || self
                 .inner
                 .pending_metadata_inodes
@@ -2506,7 +2510,7 @@ impl ZeroTrustFs {
         // Publication repeats this immediately before exchanging the root.
         self.inner.ensure_index_unchanged()?;
         let mut prospective = self.inner.state.read().unwrap().clone();
-        let mut overlay = self.inner.v2_dirty.lock().unwrap();
+        let mut overlay = self.inner.dirty_overlay.lock().unwrap();
         for (&ino, dirty) in &overlay.files {
             let entry = prospective.inodes.get(&ino).ok_or_else(|| {
                 self.inner.latch_persistence_failure(std::io::Error::new(
@@ -2525,7 +2529,7 @@ impl ZeroTrustFs {
             }
         }
         for (&ino, dirty) in &overlay.files {
-            let (root, size) = self.materialize_v2_dirty_file(dirty).map_err(|error| {
+            let (root, size) = self.materialize_dirty_file(dirty).map_err(|error| {
                 if error.kind() == std::io::ErrorKind::AlreadyExists {
                     self.inner.latch_persistence_failure(error)
                 } else {
@@ -2565,7 +2569,7 @@ impl ZeroTrustFs {
             return Err(error);
         }
         let had_index_dirty = self.inner.index_dirty.swap(false, Ordering::AcqRel);
-        let has_dirty_content = !self.inner.v2_dirty.lock().unwrap().files.is_empty();
+        let has_dirty_content = !self.inner.dirty_overlay.lock().unwrap().files.is_empty();
         if !force && !had_index_dirty && !has_dirty_content {
             self.inner.pending_metadata_inodes.lock().unwrap().clear();
             *self.inner.dirty_timing.lock().unwrap() = None;
@@ -2826,7 +2830,7 @@ impl ZeroTrustFs {
                 .get(&ino)
                 .copied()
                 .unwrap_or(0);
-            let is_dirty = self.has_v2_dirty_inode(ino);
+            let is_dirty = self.has_dirty_inode(ino);
             let has_writable_open = self.inner.writable_opens.lock().unwrap().has_writable(ino);
             let orphan = if open_count > 0 {
                 if !is_dirty && !has_writable_open {
@@ -2865,7 +2869,7 @@ impl ZeroTrustFs {
     fn forget_removed_inode(&self, ino: u64) {
         self.inner.open_counts.lock().unwrap().remove(&ino);
         self.inner.writable_opens.lock().unwrap().clear_inode(ino);
-        self.inner.v2_dirty.lock().unwrap().remove_inode(ino);
+        self.inner.dirty_overlay.lock().unwrap().remove_inode(ino);
     }
 
     /// Rename a directory entry without special flags.
@@ -2967,7 +2971,7 @@ impl ZeroTrustFs {
                     .get(&existing)
                     .copied()
                     .unwrap_or(0);
-                let existing_dirty = self.has_v2_dirty_inode(existing);
+                let existing_dirty = self.has_dirty_inode(existing);
                 let existing_writable_open = self
                     .inner
                     .writable_opens
@@ -3439,7 +3443,7 @@ impl Filesystem for ZeroTrustFs {
         reply: ReplyData,
     ) {
         let call = crate::telemetry::FuseCall::begin(crate::telemetry::FuseOp::Read);
-        match self.read_v2_inode_range(ino.0, offset, size as usize) {
+        match self.read_inode_range(ino.0, offset, size as usize) {
             Ok(data) => {
                 call.bytes(data.len() as u64);
                 reply.data(&data);
@@ -3861,8 +3865,8 @@ mod tests {
 
     #[test]
     fn transfer_bounds_follow_the_transport_limit_and_the_kernel_minimums() {
-        let chunk = v2::CHUNK_SIZE as u32;
-        let read = v2::MAX_FUSE_READ_SIZE as u32;
+        let chunk = store::CHUNK_SIZE as u32;
+        let read = store::MAX_FUSE_READ_SIZE as u32;
         assert_eq!(transfer_bounds(None), (chunk, read));
         assert_eq!(transfer_bounds(Some(4 << 20)), (4 << 20, 4 << 20));
         assert_eq!(transfer_bounds(Some(1 << 20)), (1 << 20, 1 << 20));
@@ -4271,7 +4275,7 @@ mod tests {
 
     fn whole_file(ztfs: &ZeroTrustFs, ino: u64) -> Vec<u8> {
         let size = ztfs.inner.state.read().unwrap().inodes[&ino].size;
-        ztfs.read_v2_inode_range(ino, 0, usize::try_from(size).unwrap())
+        ztfs.read_inode_range(ino, 0, usize::try_from(size).unwrap())
             .unwrap()
     }
 
@@ -4324,7 +4328,7 @@ mod tests {
         ztfs.open_inode(ino).unwrap();
         ztfs.write_inode_content(ino, 0, b"before").unwrap();
         ztfs.flush_state().unwrap();
-        let root = dir.join(v2::ROOT_FILE);
+        let root = dir.join(store::ROOT_FILE);
         let original_root = fs::read(&root).unwrap();
 
         // Keep a dirty local generation pending, then replace the root as
@@ -4442,13 +4446,13 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         for name in [
-            v2::ROOT_FILE.to_string(),
-            v2::WRITE_MANIFEST.to_string(),
+            store::ROOT_FILE.to_string(),
+            store::WRITE_MANIFEST.to_string(),
             "_kdf.json".to_string(),
-            v2::OBJECT_DIRECTORY.to_string(),
+            store::OBJECT_DIRECTORY.to_string(),
             format!(
                 "{}0123456789abcdef0123456789abcdef.ready",
-                v2::ROOT_READY_PREFIX
+                store::ROOT_READY_PREFIX
             ),
         ] {
             fs::write(dir.join(name), b"canonical").unwrap();
@@ -4572,11 +4576,11 @@ mod tests {
     }
 
     #[test]
-    fn v2_root_without_kdf_refuses_replacement_key_metadata() {
+    fn root_without_kdf_refuses_replacement_key_metadata() {
         let directory = PathBuf::from("target/test-v2-root-without-kdf");
         let _ = fs::remove_dir_all(&directory);
         fs::create_dir_all(&directory).unwrap();
-        fs::write(directory.join(v2::ROOT_FILE), b"provider root").unwrap();
+        fs::write(directory.join(store::ROOT_FILE), b"provider root").unwrap();
         fs::write(
             directory.join("_rekey.manifest"),
             b"unresolved recovery evidence",
@@ -4587,7 +4591,7 @@ mod tests {
         assert!(error.contains("store root or recovery intent"), "{error}");
         assert!(error.contains("no _kdf.json"), "{error}");
         assert_eq!(
-            fs::read(directory.join(v2::ROOT_FILE)).unwrap(),
+            fs::read(directory.join(store::ROOT_FILE)).unwrap(),
             b"provider root"
         );
         assert_eq!(
@@ -4598,7 +4602,7 @@ mod tests {
 
         fs::write(directory.join("_kdf.json"), b"provider KDF").unwrap();
         ensure_controls_have_kdf(&directory).unwrap();
-        fs::remove_file(directory.join(v2::ROOT_FILE)).unwrap();
+        fs::remove_file(directory.join(store::ROOT_FILE)).unwrap();
         fs::remove_file(directory.join("_kdf.json")).unwrap();
         fs::remove_file(directory.join("_rekey.manifest")).unwrap();
         ensure_controls_have_kdf(&directory).unwrap();
@@ -4610,11 +4614,11 @@ mod tests {
     fn new_kdf_publication_rechecks_every_control_before_and_after_publish() {
         for (control, arrival_phase) in [
             (INDEX_FILE, KdfPublicationPhase::Before),
-            (v2::ROOT_FILE, KdfPublicationPhase::Before),
-            (v2::WRITE_MANIFEST, KdfPublicationPhase::Before),
+            (store::ROOT_FILE, KdfPublicationPhase::Before),
+            (store::WRITE_MANIFEST, KdfPublicationPhase::Before),
             (INDEX_FILE, KdfPublicationPhase::After),
-            (v2::ROOT_FILE, KdfPublicationPhase::After),
-            (v2::WRITE_MANIFEST, KdfPublicationPhase::After),
+            (store::ROOT_FILE, KdfPublicationPhase::After),
+            (store::WRITE_MANIFEST, KdfPublicationPhase::After),
         ] {
             let label = control.trim_matches(['_', '.']).replace(['.', '/'], "-");
             let directory = PathBuf::from(format!(
@@ -4672,11 +4676,11 @@ mod tests {
     }
 
     #[test]
-    fn v2_recovery_intent_without_kdf_refuses_replacement_key_metadata() {
+    fn recovery_intent_without_kdf_refuses_replacement_key_metadata() {
         let directory = PathBuf::from("target/test-v2-intent-without-kdf");
         let _ = fs::remove_dir_all(&directory);
         fs::create_dir_all(&directory).unwrap();
-        fs::write(directory.join(v2::WRITE_MANIFEST), b"provider intent").unwrap();
+        fs::write(directory.join(store::WRITE_MANIFEST), b"provider intent").unwrap();
 
         let error = ensure_controls_have_kdf(&directory).unwrap_err();
         assert!(error.contains("store root or recovery intent"), "{error}");
@@ -4687,8 +4691,8 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn v2_commit_snapshot_rejects_replaced_namespace_and_object_directory() {
-        for child in [None, Some(v2::OBJECTS_DIRECTORY)] {
+    fn commit_snapshot_rejects_replaced_namespace_and_object_directory() {
+        for child in [None, Some(store::OBJECTS_DIRECTORY)] {
             let label = child.unwrap_or("namespace");
             let directory = PathBuf::from(format!(
                 "target/test-v2-replaced-directory-{}",
@@ -4697,14 +4701,14 @@ mod tests {
             let _ = fs::remove_dir_all(&directory);
             let ztfs = ZeroTrustFs::new("replacement-pw", directory.clone());
             let snapshot = ztfs.inner.format_controls.clone();
-            let namespace = directory.join(v2::OBJECT_DIRECTORY);
+            let namespace = directory.join(store::OBJECT_DIRECTORY);
             let target = child.map_or_else(|| namespace.clone(), |name| namespace.join(name));
             let displaced = target.with_extension("displaced");
             fs::rename(&target, &displaced).unwrap();
             fs::create_dir(&target).unwrap();
             if child.is_none() {
-                fs::create_dir(target.join(v2::OBJECTS_DIRECTORY)).unwrap();
-                fs::create_dir(target.join(v2::EVIDENCE_DIRECTORY)).unwrap();
+                fs::create_dir(target.join(store::OBJECTS_DIRECTORY)).unwrap();
+                fs::create_dir(target.join(store::EVIDENCE_DIRECTORY)).unwrap();
             }
 
             let error = snapshot.verify(&directory).unwrap_err();
@@ -4743,8 +4747,8 @@ mod tests {
         ino
     }
 
-    fn v2_object_count(directory: &Path) -> usize {
-        fs::read_dir(directory.join(v2::OBJECT_DIRECTORY).join("objects"))
+    fn object_count(directory: &Path) -> usize {
+        fs::read_dir(directory.join(store::OBJECT_DIRECTORY).join("objects"))
             .unwrap()
             .count()
     }
@@ -4788,7 +4792,7 @@ mod tests {
         };
         eprintln!(
             "ZDRIVE_SMALL_FILE_MEASUREMENT label={label} added_objects={} added_backing_regular_files={} added_backing_regular_file_st_size_bytes={} checkpoints={} writes={} file_syncs={} renames={} directory_syncs={} cleanups={} elapsed_ms={}",
-            v2_object_count(directory) - object_count_before,
+            object_count(directory) - object_count_before,
             file_count - file_summary_before.0,
             bytes - file_summary_before.1,
             checkpoints.len(),
@@ -4811,7 +4815,7 @@ mod tests {
 
     #[test]
     #[ignore = "manual structural small-file measurement"]
-    fn measure_v2_batch_of_1000_empty_files() {
+    fn measure_batch_of_1000_empty_files() {
         use crate::fault::FaultInjectionGuard;
 
         require_small_file_measurement_opt_in();
@@ -4820,7 +4824,7 @@ mod tests {
         let _ = fs::remove_dir_all(&directory);
         let mut ztfs = ZeroTrustFs::new("pw", directory.clone());
         ztfs.stop_debounce_thread_for_test();
-        let objects_before = v2_object_count(&directory);
+        let objects_before = object_count(&directory);
         let files_before = regular_file_summary(&directory);
         let recorder = FaultInjectionGuard::record();
         let started = Instant::now();
@@ -4846,7 +4850,7 @@ mod tests {
 
     #[test]
     #[ignore = "manual structural small-file measurement"]
-    fn measure_v2_batch_of_1000_one_byte_files() {
+    fn measure_batch_of_1000_one_byte_files() {
         use crate::fault::FaultInjectionGuard;
 
         require_small_file_measurement_opt_in();
@@ -4855,7 +4859,7 @@ mod tests {
         let _ = fs::remove_dir_all(&directory);
         let mut ztfs = ZeroTrustFs::new("pw", directory.clone());
         ztfs.stop_debounce_thread_for_test();
-        let objects_before = v2_object_count(&directory);
+        let objects_before = object_count(&directory);
         let files_before = regular_file_summary(&directory);
         let recorder = FaultInjectionGuard::record();
         let started = Instant::now();
@@ -4888,7 +4892,7 @@ mod tests {
 
     #[test]
     #[ignore = "manual structural small-file measurement"]
-    fn measure_v2_100_one_byte_files_with_last_close() {
+    fn measure_100_one_byte_files_with_last_close() {
         use crate::fault::FaultInjectionGuard;
 
         require_small_file_measurement_opt_in();
@@ -4899,7 +4903,7 @@ mod tests {
         let _ = fs::remove_dir_all(&directory);
         let mut ztfs = ZeroTrustFs::new("pw", directory.clone());
         ztfs.stop_debounce_thread_for_test();
-        let objects_before = v2_object_count(&directory);
+        let objects_before = object_count(&directory);
         let files_before = regular_file_summary(&directory);
         let recorder = FaultInjectionGuard::record();
         let started = Instant::now();
@@ -4927,7 +4931,7 @@ mod tests {
 
     #[test]
     #[ignore = "manual structural small-file measurement"]
-    fn measure_v2_one_byte_file_with_100_fsyncs() {
+    fn measure_one_byte_file_with_100_fsyncs() {
         use crate::fault::FaultInjectionGuard;
 
         require_small_file_measurement_opt_in();
@@ -4936,7 +4940,7 @@ mod tests {
         let _ = fs::remove_dir_all(&directory);
         let mut ztfs = ZeroTrustFs::new("pw", directory.clone());
         ztfs.stop_debounce_thread_for_test();
-        let objects_before = v2_object_count(&directory);
+        let objects_before = object_count(&directory);
         let files_before = regular_file_summary(&directory);
         let ino = add_file(&ztfs, "repeated");
         ztfs.open_inode(ino).unwrap();
@@ -4964,7 +4968,7 @@ mod tests {
 
     #[test]
     #[ignore = "manual structural small-file measurement"]
-    fn measure_v2_unlink_1000_files() {
+    fn measure_unlink_1000_files() {
         use crate::fault::FaultInjectionGuard;
 
         require_small_file_measurement_opt_in();
@@ -4978,7 +4982,7 @@ mod tests {
         }
         ztfs.mark_dirty();
         ztfs.flush_state().unwrap();
-        let objects_before = v2_object_count(&directory);
+        let objects_before = object_count(&directory);
         let files_before = regular_file_summary(&directory);
         let recorder = FaultInjectionGuard::record();
         let started = Instant::now();
@@ -5001,7 +5005,7 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
-    fn leave_v2_overlay_after_failed_last_release(ztfs: &ZeroTrustFs, ino: u64) {
+    fn leave_overlay_after_failed_last_release(ztfs: &ZeroTrustFs, ino: u64) {
         use crate::fault::FaultInjectionGuard;
 
         let injector = FaultInjectionGuard::fail_at(1);
@@ -5017,7 +5021,7 @@ mod tests {
             "the failed last release must leave no open-handle count"
         );
         assert!(
-            ztfs.has_v2_dirty_inode(ino),
+            ztfs.has_dirty_inode(ino),
             "the failed last release discarded its dirty overlay"
         );
         assert!(
@@ -5060,7 +5064,7 @@ mod tests {
             "must not persist before the last release"
         );
         ztfs.release_inode(ino).unwrap();
-        assert!(!ztfs.has_v2_dirty_inode(ino));
+        assert!(!ztfs.has_dirty_inode(ino));
         drop(ztfs);
         let reopened = ZeroTrustFs::new("pw", dir.clone());
         assert_eq!(whole_file(&reopened, ino), b"final");
@@ -5255,7 +5259,7 @@ mod tests {
     }
 
     #[test]
-    fn v2_mount_uses_bounded_chunk_io_and_never_overwrites_old_objects() {
+    fn mount_uses_bounded_chunk_io_and_never_overwrites_old_objects() {
         let dir = PathBuf::from("target/test-v2-bounded-io");
         let _ = fs::remove_dir_all(&dir);
         let ztfs = ZeroTrustFs::new("pw", dir.clone());
@@ -5284,12 +5288,12 @@ mod tests {
             ino
         };
         ztfs.open_inode(ino).unwrap();
-        let offset = v2::CHUNK_SIZE as u64 * 4 + 23;
+        let offset = store::CHUNK_SIZE as u64 * 4 + 23;
         ztfs.write_inode_content(ino, offset, b"first-generation")
             .unwrap();
         ztfs.fsync_inode(ino).unwrap();
 
-        let objects = dir.join(v2::OBJECT_DIRECTORY).join("objects");
+        let objects = dir.join(store::OBJECT_DIRECTORY).join("objects");
         let before: HashMap<_, _> = fs::read_dir(&objects)
             .unwrap()
             .map(|entry| {
@@ -5312,7 +5316,7 @@ mod tests {
 
         let reopened = ZeroTrustFs::new("pw", dir.clone());
         let entry = reopened.inner.state.read().unwrap().inodes[&ino].clone();
-        let content = v2::read_file_range(
+        let content = store::read_file_range(
             &dir,
             &reopened.inner.key.read().unwrap(),
             &entry.disk_filename,
@@ -5335,20 +5339,20 @@ mod tests {
     }
 
     #[test]
-    fn v2_small_writes_coalesce_in_bounded_overlay_until_fsync() {
+    fn small_writes_coalesce_in_bounded_overlay_until_fsync() {
         let dir = PathBuf::from("target/test-v2-dirty-overlay-coalesce");
         let _ = fs::remove_dir_all(&dir);
         let ztfs = ZeroTrustFs::new("pw", dir.clone());
         let ino = add_file(&ztfs, "coalesced.bin");
         ztfs.open_inode(ino).unwrap();
-        let before = v2_object_count(&dir);
+        let before = object_count(&dir);
 
         ztfs.write_inode_content(ino, 0, b"b").unwrap();
         {
-            let overlay = ztfs.inner.v2_dirty.lock().unwrap();
+            let overlay = ztfs.inner.dirty_overlay.lock().unwrap();
             let chunk = &overlay.files[&ino].chunks[&0];
             assert_eq!(chunk.len(), 1);
-            assert!(chunk.capacity() < v2::CHUNK_SIZE);
+            assert!(chunk.capacity() < store::CHUNK_SIZE);
         }
         for (offset, byte) in b"ounded-overlay".iter().copied().enumerate() {
             let offset = offset + 1;
@@ -5356,35 +5360,35 @@ mod tests {
                 .unwrap();
         }
 
-        assert_eq!(v2_object_count(&dir), before);
+        assert_eq!(object_count(&dir), before);
         {
-            let overlay = ztfs.inner.v2_dirty.lock().unwrap();
+            let overlay = ztfs.inner.dirty_overlay.lock().unwrap();
             assert_eq!(overlay.chunk_count, 1);
             let chunk = &overlay.files[&ino].chunks[&0];
             assert_eq!(chunk.len(), b"bounded-overlay".len());
-            assert!(chunk.capacity() < v2::CHUNK_SIZE);
+            assert!(chunk.capacity() < store::CHUNK_SIZE);
         }
         assert_eq!(
-            ztfs.read_v2_inode_range(ino, 0, 64).unwrap(),
+            ztfs.read_inode_range(ino, 0, 64).unwrap(),
             b"bounded-overlay"
         );
 
         ztfs.fsync_inode(ino).unwrap();
-        assert!(v2_object_count(&dir) > before);
-        assert_eq!(ztfs.inner.v2_dirty.lock().unwrap().chunk_count, 0);
+        assert!(object_count(&dir) > before);
+        assert_eq!(ztfs.inner.dirty_overlay.lock().unwrap().chunk_count, 0);
         ztfs.release_inode(ino).unwrap();
         drop(ztfs);
 
         let reopened = ZeroTrustFs::new("pw", dir.clone());
         assert_eq!(
-            reopened.read_v2_inode_range(ino, 0, 64).unwrap(),
+            reopened.read_inode_range(ino, 0, 64).unwrap(),
             b"bounded-overlay"
         );
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn v2_overlay_grows_only_to_the_highest_written_byte_within_a_chunk() {
+    fn overlay_grows_only_to_the_highest_written_byte_within_a_chunk() {
         let dir = PathBuf::from("target/test-v2-dirty-overlay-compact-growth");
         let _ = fs::remove_dir_all(&dir);
         let ztfs = ZeroTrustFs::new("pw", dir.clone());
@@ -5394,25 +5398,25 @@ mod tests {
 
         ztfs.write_inode_content(ino, offset as u64, b"x").unwrap();
         {
-            let overlay = ztfs.inner.v2_dirty.lock().unwrap();
+            let overlay = ztfs.inner.dirty_overlay.lock().unwrap();
             let chunk = &overlay.files[&ino].chunks[&0];
             assert_eq!(chunk.len(), offset + 1);
-            assert!(chunk.capacity() < v2::CHUNK_SIZE);
+            assert!(chunk.capacity() < store::CHUNK_SIZE);
         }
         assert_eq!(
-            ztfs.read_v2_inode_range(ino, offset as u64 - 2, 3).unwrap(),
+            ztfs.read_inode_range(ino, offset as u64 - 2, 3).unwrap(),
             b"\0\0x"
         );
 
-        ztfs.write_inode_content(ino, v2::CHUNK_SIZE as u64 - 1, b"z")
+        ztfs.write_inode_content(ino, store::CHUNK_SIZE as u64 - 1, b"z")
             .unwrap();
         {
-            let overlay = ztfs.inner.v2_dirty.lock().unwrap();
+            let overlay = ztfs.inner.dirty_overlay.lock().unwrap();
             let chunk = &overlay.files[&ino].chunks[&0];
-            assert_eq!(chunk.len(), v2::CHUNK_SIZE);
+            assert_eq!(chunk.len(), store::CHUNK_SIZE);
         }
         assert_eq!(
-            ztfs.read_v2_inode_range(ino, v2::CHUNK_SIZE as u64 - 3, 3)
+            ztfs.read_inode_range(ino, store::CHUNK_SIZE as u64 - 3, 3)
                 .unwrap(),
             b"\0\0z"
         );
@@ -5422,7 +5426,7 @@ mod tests {
     }
 
     #[test]
-    fn v2_compact_overlay_uses_capped_geometric_growth_for_byte_appends() {
+    fn compact_overlay_uses_capped_geometric_growth_for_byte_appends() {
         let dir = PathBuf::from("target/test-v2-dirty-overlay-geometric-growth");
         let _ = fs::remove_dir_all(&dir);
         let mut ztfs = ZeroTrustFs::new("pw", dir.clone());
@@ -5434,18 +5438,19 @@ mod tests {
 
         for offset in 0..=8 * 1024 {
             ztfs.write_inode_content(ino, offset as u64, b"x").unwrap();
-            let capacity = ztfs.inner.v2_dirty.lock().unwrap().files[&ino].chunks[&0].capacity();
+            let capacity =
+                ztfs.inner.dirty_overlay.lock().unwrap().files[&ino].chunks[&0].capacity();
             if capacity != previous_capacity {
                 capacity_changes += 1;
                 previous_capacity = capacity;
             }
             if offset == 0 {
                 assert!(capacity >= 4 * 1024);
-                assert!(capacity < v2::CHUNK_SIZE);
+                assert!(capacity < store::CHUNK_SIZE);
             }
         }
 
-        let overlay = ztfs.inner.v2_dirty.lock().unwrap();
+        let overlay = ztfs.inner.dirty_overlay.lock().unwrap();
         assert_eq!(overlay.files[&ino].chunks[&0].len(), 8 * 1024 + 1);
         assert!(
             capacity_changes <= 3,
@@ -5458,30 +5463,30 @@ mod tests {
     }
 
     #[test]
-    fn v2_overlay_handles_cross_chunk_write_and_read() {
+    fn overlay_handles_cross_chunk_write_and_read() {
         let dir = PathBuf::from("target/test-v2-dirty-overlay-cross-chunk");
         let _ = fs::remove_dir_all(&dir);
         let ztfs = ZeroTrustFs::new("pw", dir.clone());
         let ino = add_file(&ztfs, "boundary.bin");
         ztfs.open_inode(ino).unwrap();
-        let offset = v2::CHUNK_SIZE as u64 - 3;
+        let offset = store::CHUNK_SIZE as u64 - 3;
 
         ztfs.write_inode_content(ino, offset, b"abcdef").unwrap();
 
         {
-            let overlay = ztfs.inner.v2_dirty.lock().unwrap();
+            let overlay = ztfs.inner.dirty_overlay.lock().unwrap();
             assert_eq!(overlay.chunk_count, 2);
-            assert_eq!(overlay.files[&ino].chunks[&0].len(), v2::CHUNK_SIZE);
+            assert_eq!(overlay.files[&ino].chunks[&0].len(), store::CHUNK_SIZE);
             assert_eq!(overlay.files[&ino].chunks[&1].len(), 3);
-            assert!(overlay.files[&ino].chunks[&1].capacity() < v2::CHUNK_SIZE);
+            assert!(overlay.files[&ino].chunks[&1].capacity() < store::CHUNK_SIZE);
         }
         assert_eq!(
-            ztfs.read_v2_inode_range(ino, offset - 2, 10).unwrap(),
+            ztfs.read_inode_range(ino, offset - 2, 10).unwrap(),
             b"\0\0abcdef"
         );
         ztfs.fsync_inode(ino).unwrap();
         assert_eq!(
-            ztfs.read_v2_inode_range(ino, offset - 2, 10).unwrap(),
+            ztfs.read_inode_range(ino, offset - 2, 10).unwrap(),
             b"\0\0abcdef"
         );
         ztfs.release_inode(ino).unwrap();
@@ -5489,7 +5494,7 @@ mod tests {
     }
 
     #[test]
-    fn v2_overlay_reads_last_representable_sparse_byte_before_and_after_flush() {
+    fn overlay_reads_last_representable_sparse_byte_before_and_after_flush() {
         let dir = PathBuf::from("target/test-v2-dirty-overlay-u64-boundary");
         let _ = fs::remove_dir_all(&dir);
         let ztfs = ZeroTrustFs::new("pw", dir.clone());
@@ -5499,7 +5504,7 @@ mod tests {
 
         assert_eq!(ztfs.write_inode_content(ino, offset, b"x").unwrap(), 1);
         assert_eq!(
-            ztfs.read_v2_inode_range(ino, offset, 1).unwrap(),
+            ztfs.read_inode_range(ino, offset, 1).unwrap(),
             b"x",
             "the dirty final chunk must be readable before persistence"
         );
@@ -5509,7 +5514,7 @@ mod tests {
 
         let reopened = ZeroTrustFs::new("pw", dir.clone());
         assert_eq!(
-            reopened.read_v2_inode_range(ino, offset, 1).unwrap(),
+            reopened.read_inode_range(ino, offset, 1).unwrap(),
             b"x",
             "the final sparse byte must remain readable after root-last persistence"
         );
@@ -5518,7 +5523,7 @@ mod tests {
     }
 
     #[test]
-    fn v2_overlay_pressure_flushes_before_accepting_another_chunk() {
+    fn overlay_pressure_flushes_before_accepting_another_chunk() {
         let dir = PathBuf::from(format!(
             "target/test-v2-dirty-overlay-pressure-{}",
             std::process::id()
@@ -5528,17 +5533,17 @@ mod tests {
         ztfs.stop_debounce_thread_for_test();
         let ino = add_file(&ztfs, "pressure.bin");
         ztfs.open_inode(ino).unwrap();
-        let before = v2_object_count(&dir);
+        let before = object_count(&dir);
 
-        for chunk in 0..V2_DIRTY_CHUNK_LIMIT {
-            let offset = chunk as u64 * v2::CHUNK_SIZE as u64;
+        for chunk in 0..DIRTY_CHUNK_LIMIT {
+            let offset = chunk as u64 * store::CHUNK_SIZE as u64;
             ztfs.write_inode_content(ino, offset, &[chunk as u8])
                 .unwrap();
         }
 
         {
-            let overlay = ztfs.inner.v2_dirty.lock().unwrap();
-            assert_eq!(overlay.chunk_count, V2_DIRTY_CHUNK_LIMIT);
+            let overlay = ztfs.inner.dirty_overlay.lock().unwrap();
+            assert_eq!(overlay.chunk_count, DIRTY_CHUNK_LIMIT);
             assert_eq!(
                 overlay
                     .files
@@ -5546,36 +5551,36 @@ mod tests {
                     .flat_map(|file| file.chunks.values())
                     .map(Vec::len)
                     .sum::<usize>(),
-                V2_DIRTY_CHUNK_LIMIT
+                DIRTY_CHUNK_LIMIT
             );
             assert!(
                 overlay
                     .files
                     .values()
                     .flat_map(|file| file.chunks.values())
-                    .all(|chunk| chunk.capacity() < v2::CHUNK_SIZE)
+                    .all(|chunk| chunk.capacity() < store::CHUNK_SIZE)
             );
         }
 
-        let incoming = V2_DIRTY_CHUNK_LIMIT;
+        let incoming = DIRTY_CHUNK_LIMIT;
         ztfs.write_inode_content(
             ino,
-            incoming as u64 * v2::CHUNK_SIZE as u64,
+            incoming as u64 * store::CHUNK_SIZE as u64,
             &[incoming as u8],
         )
         .unwrap();
 
-        let overlay = ztfs.inner.v2_dirty.lock().unwrap();
+        let overlay = ztfs.inner.dirty_overlay.lock().unwrap();
         assert_eq!(overlay.chunk_count, 1);
-        assert!(overlay.chunk_count <= V2_DIRTY_CHUNK_LIMIT);
+        assert!(overlay.chunk_count <= DIRTY_CHUNK_LIMIT);
         assert_eq!(overlay.files[&ino].chunks[&(incoming as u64)].len(), 1);
-        assert!(overlay.files[&ino].chunks[&(incoming as u64)].capacity() < v2::CHUNK_SIZE);
+        assert!(overlay.files[&ino].chunks[&(incoming as u64)].capacity() < store::CHUNK_SIZE);
         drop(overlay);
-        assert!(v2_object_count(&dir) > before);
-        for chunk in 0..=V2_DIRTY_CHUNK_LIMIT {
-            let offset = chunk as u64 * v2::CHUNK_SIZE as u64;
+        assert!(object_count(&dir) > before);
+        for chunk in 0..=DIRTY_CHUNK_LIMIT {
+            let offset = chunk as u64 * store::CHUNK_SIZE as u64;
             assert_eq!(
-                ztfs.read_v2_inode_range(ino, offset, 1).unwrap(),
+                ztfs.read_inode_range(ino, offset, 1).unwrap(),
                 [chunk as u8]
             );
         }
@@ -5585,7 +5590,7 @@ mod tests {
     }
 
     #[test]
-    fn v2_overlay_pressure_failure_does_not_partially_accept_incoming_write() {
+    fn overlay_pressure_failure_does_not_partially_accept_incoming_write() {
         use crate::fault::FaultInjectionGuard;
 
         let dir = PathBuf::from(format!(
@@ -5597,14 +5602,14 @@ mod tests {
         ztfs.stop_debounce_thread_for_test();
         let ino = add_file(&ztfs, "pressure-failure.bin");
         ztfs.open_inode(ino).unwrap();
-        for chunk in 0..V2_DIRTY_CHUNK_LIMIT {
-            ztfs.write_inode_content(ino, chunk as u64 * v2::CHUNK_SIZE as u64, &[chunk as u8])
+        for chunk in 0..DIRTY_CHUNK_LIMIT {
+            ztfs.write_inode_content(ino, chunk as u64 * store::CHUNK_SIZE as u64, &[chunk as u8])
                 .unwrap();
         }
         let size_before = ztfs.inner.state.read().unwrap().inodes[&ino].size;
 
         let injector = FaultInjectionGuard::fail_at(1);
-        let incoming_offset = V2_DIRTY_CHUNK_LIMIT as u64 * v2::CHUNK_SIZE as u64;
+        let incoming_offset = DIRTY_CHUNK_LIMIT as u64 * store::CHUNK_SIZE as u64;
         let result = ztfs.write_inode_content(ino, incoming_offset, b"x");
         drop(injector);
 
@@ -5613,9 +5618,9 @@ mod tests {
             ztfs.inner.state.read().unwrap().inodes[&ino].size,
             size_before
         );
-        assert_eq!(ztfs.inner.v2_dirty.lock().unwrap().chunk_count, 16);
+        assert_eq!(ztfs.inner.dirty_overlay.lock().unwrap().chunk_count, 16);
         {
-            let overlay = ztfs.inner.v2_dirty.lock().unwrap();
+            let overlay = ztfs.inner.dirty_overlay.lock().unwrap();
             assert_eq!(
                 overlay
                     .files
@@ -5623,25 +5628,25 @@ mod tests {
                     .flat_map(|file| file.chunks.values())
                     .map(Vec::len)
                     .sum::<usize>(),
-                V2_DIRTY_CHUNK_LIMIT
+                DIRTY_CHUNK_LIMIT
             );
             assert!(
                 overlay
                     .files
                     .values()
                     .flat_map(|file| file.chunks.values())
-                    .all(|chunk| chunk.capacity() < v2::CHUNK_SIZE)
+                    .all(|chunk| chunk.capacity() < store::CHUNK_SIZE)
             );
         }
         assert!(
-            ztfs.read_v2_inode_range(ino, incoming_offset, 1)
+            ztfs.read_inode_range(ino, incoming_offset, 1)
                 .unwrap()
                 .is_empty(),
             "failed pressure flush must not acknowledge the incoming chunk"
         );
-        for chunk in 0..V2_DIRTY_CHUNK_LIMIT {
+        for chunk in 0..DIRTY_CHUNK_LIMIT {
             assert_eq!(
-                ztfs.read_v2_inode_range(ino, chunk as u64 * v2::CHUNK_SIZE as u64, 1)
+                ztfs.read_inode_range(ino, chunk as u64 * store::CHUNK_SIZE as u64, 1)
                     .unwrap(),
                 [chunk as u8],
                 "failed pressure flush discarded prior chunk {chunk}"
@@ -5654,7 +5659,7 @@ mod tests {
     }
 
     #[test]
-    fn v2_overlay_shrink_then_grow_never_resurrects_discarded_bytes() {
+    fn overlay_shrink_then_grow_never_resurrects_discarded_bytes() {
         let dir = PathBuf::from("target/test-v2-dirty-overlay-truncate");
         let _ = fs::remove_dir_all(&dir);
         let ztfs = ZeroTrustFs::new("pw", dir.clone());
@@ -5665,24 +5670,21 @@ mod tests {
 
         ztfs.truncate_inode(ino, 3).unwrap();
         ztfs.truncate_inode(ino, 8).unwrap();
-        assert_eq!(
-            ztfs.read_v2_inode_range(ino, 0, 16).unwrap(),
-            b"abc\0\0\0\0\0"
-        );
+        assert_eq!(ztfs.read_inode_range(ino, 0, 16).unwrap(), b"abc\0\0\0\0\0");
         ztfs.fsync_inode(ino).unwrap();
         ztfs.release_inode(ino).unwrap();
         drop(ztfs);
 
         let reopened = ZeroTrustFs::new("pw", dir.clone());
         assert_eq!(
-            reopened.read_v2_inode_range(ino, 0, 16).unwrap(),
+            reopened.read_inode_range(ino, 0, 16).unwrap(),
             b"abc\0\0\0\0\0"
         );
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn v2_compact_overlay_grow_shrink_never_panics_or_reveals_discarded_bytes() {
+    fn compact_overlay_grow_shrink_never_panics_or_reveals_discarded_bytes() {
         let dir = PathBuf::from("target/test-v2-compact-overlay-truncate");
         let _ = fs::remove_dir_all(&dir);
         let ztfs = ZeroTrustFs::new("pw", dir.clone());
@@ -5693,41 +5695,38 @@ mod tests {
         ztfs.truncate_inode(ino, 1_000).unwrap();
         ztfs.truncate_inode(ino, 500).unwrap();
         {
-            let overlay = ztfs.inner.v2_dirty.lock().unwrap();
+            let overlay = ztfs.inner.dirty_overlay.lock().unwrap();
             assert_eq!(overlay.files[&ino].chunks[&0].len(), 1);
         }
         assert_eq!(
-            ztfs.read_v2_inode_range(ino, 0, 500).unwrap(),
+            ztfs.read_inode_range(ino, 0, 500).unwrap(),
             [&b"x"[..], &vec![0; 499]].concat()
         );
 
         ztfs.truncate_inode(ino, 1_000).unwrap();
         ztfs.write_inode_content(ino, 900, b"y").unwrap();
         assert_eq!(
-            ztfs.inner.v2_dirty.lock().unwrap().files[&ino].chunks[&0].len(),
+            ztfs.inner.dirty_overlay.lock().unwrap().files[&ino].chunks[&0].len(),
             901
         );
         ztfs.truncate_inode(ino, 500).unwrap();
         assert_eq!(
-            ztfs.inner.v2_dirty.lock().unwrap().files[&ino].chunks[&0].len(),
+            ztfs.inner.dirty_overlay.lock().unwrap().files[&ino].chunks[&0].len(),
             500
         );
         ztfs.truncate_inode(ino, 1_000).unwrap();
-        assert_eq!(ztfs.read_v2_inode_range(ino, 899, 3).unwrap(), b"\0\0\0");
+        assert_eq!(ztfs.read_inode_range(ino, 899, 3).unwrap(), b"\0\0\0");
 
         ztfs.fsync_inode(ino).unwrap();
         ztfs.release_inode(ino).unwrap();
         drop(ztfs);
         let reopened = ZeroTrustFs::new("pw", dir.clone());
-        assert_eq!(
-            reopened.read_v2_inode_range(ino, 899, 3).unwrap(),
-            b"\0\0\0"
-        );
+        assert_eq!(reopened.read_inode_range(ino, 899, 3).unwrap(), b"\0\0\0");
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn v2_dirty_unlink_fails_closed_without_discarding_overlay() {
+    fn dirty_unlink_fails_closed_without_discarding_overlay() {
         let dir = PathBuf::from("target/test-v2-dirty-unlink-core");
         let _ = fs::remove_dir_all(&dir);
         let ztfs = ZeroTrustFs::new("pw", dir.clone());
@@ -5735,8 +5734,8 @@ mod tests {
         ztfs.open_inode(ino).unwrap();
         ztfs.write_inode_content(ino, 0, b"acknowledged-dirty-bytes")
             .unwrap();
-        let root_before = fs::read(dir.join(v2::ROOT_FILE)).unwrap();
-        leave_v2_overlay_after_failed_last_release(&ztfs, ino);
+        let root_before = fs::read(dir.join(store::ROOT_FILE)).unwrap();
+        leave_overlay_after_failed_last_release(&ztfs, ino);
 
         let error = ztfs.unlink_name(1, "dirty.txt").unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EBUSY));
@@ -5745,11 +5744,11 @@ mod tests {
             Some(ino)
         );
         assert_eq!(
-            ztfs.read_v2_inode_range(ino, 0, 64).unwrap(),
+            ztfs.read_inode_range(ino, 0, 64).unwrap(),
             b"acknowledged-dirty-bytes"
         );
-        assert!(ztfs.has_v2_dirty_inode(ino));
-        assert_eq!(fs::read(dir.join(v2::ROOT_FILE)).unwrap(), root_before);
+        assert!(ztfs.has_dirty_inode(ino));
+        assert_eq!(fs::read(dir.join(store::ROOT_FILE)).unwrap(), root_before);
 
         ztfs.fsync_inode(ino).unwrap();
         ztfs.unlink_name(1, "dirty.txt").unwrap();
@@ -5779,7 +5778,7 @@ mod tests {
     }
 
     #[test]
-    fn v2_unlink_1000_files_batches_into_one_commit() {
+    fn unlink_1000_files_batches_into_one_commit() {
         use std::sync::atomic::AtomicUsize;
 
         use crate::fault::FaultInjectionGuard;
@@ -5795,18 +5794,18 @@ mod tests {
 
         let observed_commits = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&observed_commits);
-        assert!(ztfs.inner.observe_v2_commits(Box::new(move || {
+        assert!(ztfs.inner.observe_commits(Box::new(move || {
             counter.fetch_add(1, Ordering::SeqCst);
         })));
         let commit_before = ztfs
             .inner
-            .v2_commit
+            .store_commit
             .lock()
             .unwrap()
             .as_ref()
             .expect("initial v2 flush records commit state")
             .number;
-        let root_before = fs::read(dir.path().join(v2::ROOT_FILE)).unwrap();
+        let root_before = fs::read(dir.path().join(store::ROOT_FILE)).unwrap();
 
         let recorder = FaultInjectionGuard::record();
         for index in 0..1_000 {
@@ -5822,7 +5821,7 @@ mod tests {
         assert_eq!(observed_commits.load(Ordering::SeqCst), 0);
         assert_eq!(
             ztfs.inner
-                .v2_commit
+                .store_commit
                 .lock()
                 .unwrap()
                 .as_ref()
@@ -5831,7 +5830,7 @@ mod tests {
             commit_before
         );
         assert_eq!(
-            fs::read(dir.path().join(v2::ROOT_FILE)).unwrap(),
+            fs::read(dir.path().join(store::ROOT_FILE)).unwrap(),
             root_before
         );
         assert!(ztfs.inner.index_dirty.load(Ordering::Acquire));
@@ -5840,7 +5839,7 @@ mod tests {
         assert_eq!(observed_commits.load(Ordering::SeqCst), 1);
         assert_eq!(
             ztfs.inner
-                .v2_commit
+                .store_commit
                 .lock()
                 .unwrap()
                 .as_ref()
@@ -5849,7 +5848,7 @@ mod tests {
             commit_before + 1
         );
         assert_ne!(
-            fs::read(dir.path().join(v2::ROOT_FILE)).unwrap(),
+            fs::read(dir.path().join(store::ROOT_FILE)).unwrap(),
             root_before
         );
         drop(ztfs);
@@ -5866,7 +5865,7 @@ mod tests {
     }
 
     #[test]
-    fn v2_unlink_drop_persists_pending_removal() {
+    fn unlink_drop_persists_pending_removal() {
         let dir = crate::remote::TestDir::new("v2-unlink-drop-persists");
         {
             let ztfs = ZeroTrustFs::new("pw", dir.path().to_path_buf());
@@ -5884,7 +5883,7 @@ mod tests {
     }
 
     #[test]
-    fn v2_unlink_crash_recovery_reverts_uncommitted_and_persists_committed() {
+    fn unlink_crash_recovery_reverts_uncommitted_and_persists_committed() {
         use crate::fault::{DurabilityEvent, FaultInjectionGuard};
 
         let root_dir = crate::remote::TestDir::new("v2-unlink-crash-recovery");
@@ -5905,7 +5904,7 @@ mod tests {
             ztfs.fsync_inode(target).unwrap();
             ztfs.release_inode(target).unwrap();
         }
-        let old_root = fs::read(baseline.join(v2::ROOT_FILE)).unwrap();
+        let old_root = fs::read(baseline.join(store::ROOT_FILE)).unwrap();
 
         // Crash before commit: an uncommitted v2 unlink rolls back cleanly on remount.
         let uncommitted = root_dir.path().join("uncommitted");
@@ -5918,7 +5917,10 @@ mod tests {
                 ZeroTrustFs::find_child(&ztfs.inner.state.read().unwrap(), 1, "target.txt")
                     .is_none()
             );
-            assert_eq!(fs::read(uncommitted.join(v2::ROOT_FILE)).unwrap(), old_root);
+            assert_eq!(
+                fs::read(uncommitted.join(store::ROOT_FILE)).unwrap(),
+                old_root
+            );
             // Drop with debounce stopped simulates a crash before flush/unmount.
         }
         {
@@ -5931,14 +5933,17 @@ mod tests {
             assert_eq!(ZeroTrustFs::find_child(&state, 1, "kept.txt"), Some(kept));
             drop(state);
             assert_eq!(
-                reopened.read_v2_inode_range(target, 0, 32).unwrap(),
+                reopened.read_inode_range(target, 0, 32).unwrap(),
                 b"payload"
             );
             assert_eq!(
-                reopened.read_v2_inode_range(kept, 0, 32).unwrap(),
+                reopened.read_inode_range(kept, 0, 32).unwrap(),
                 b"still-here"
             );
-            assert_eq!(fs::read(uncommitted.join(v2::ROOT_FILE)).unwrap(), old_root);
+            assert_eq!(
+                fs::read(uncommitted.join(store::ROOT_FILE)).unwrap(),
+                old_root
+            );
         }
 
         // Committed unlink via fsync persists durably; record every durability checkpoint.
@@ -5966,7 +5971,10 @@ mod tests {
                 "v2 unlink commit trace omitted {required:?}"
             );
         }
-        assert_ne!(fs::read(successful.join(v2::ROOT_FILE)).unwrap(), old_root);
+        assert_ne!(
+            fs::read(successful.join(store::ROOT_FILE)).unwrap(),
+            old_root
+        );
         {
             let reopened = ZeroTrustFs::new("pw", successful.clone());
             let state = reopened.inner.state.read().unwrap();
@@ -5974,7 +5982,7 @@ mod tests {
             assert_eq!(ZeroTrustFs::find_child(&state, 1, "kept.txt"), Some(kept));
             drop(state);
             assert_eq!(
-                reopened.read_v2_inode_range(kept, 0, 32).unwrap(),
+                reopened.read_inode_range(kept, 0, 32).unwrap(),
                 b"still-here"
             );
         }
@@ -5999,10 +6007,10 @@ mod tests {
             let target_visible = ZeroTrustFs::find_child(&state, 1, "target.txt");
             drop(state);
             assert_eq!(
-                reopened.read_v2_inode_range(kept, 0, 32).unwrap(),
+                reopened.read_inode_range(kept, 0, 32).unwrap(),
                 b"still-here"
             );
-            let visible_root = fs::read(crashed.join(v2::ROOT_FILE)).unwrap();
+            let visible_root = fs::read(crashed.join(store::ROOT_FILE)).unwrap();
             match target_visible {
                 Some(ino) => {
                     assert_eq!(ino, target);
@@ -6011,7 +6019,7 @@ mod tests {
                         "checkpoint {checkpoint} changed root while target remained"
                     );
                     assert_eq!(
-                        reopened.read_v2_inode_range(target, 0, 32).unwrap(),
+                        reopened.read_inode_range(target, 0, 32).unwrap(),
                         b"payload"
                     );
                 }
@@ -6196,7 +6204,7 @@ mod tests {
     }
 
     #[test]
-    fn v2_dirty_rename_preserves_overlay_and_commits_new_namespace() {
+    fn dirty_rename_preserves_overlay_and_commits_new_namespace() {
         let dir = PathBuf::from("target/test-v2-dirty-rename-core");
         let _ = fs::remove_dir_all(&dir);
         let ztfs = ZeroTrustFs::new("pw", dir.clone());
@@ -6204,7 +6212,7 @@ mod tests {
         ztfs.open_inode(ino).unwrap();
         ztfs.write_inode_content(ino, 0, b"dirty-content-follows-inode")
             .unwrap();
-        leave_v2_overlay_after_failed_last_release(&ztfs, ino);
+        leave_overlay_after_failed_last_release(&ztfs, ino);
 
         ztfs.rename_name(1, "before.txt", 1, "after.txt").unwrap();
         let state = ztfs.inner.state.read().unwrap();
@@ -6213,7 +6221,7 @@ mod tests {
         assert_eq!(state.inodes[&ino].name, "after.txt");
         drop(state);
         assert_eq!(
-            ztfs.read_v2_inode_range(ino, 0, 64).unwrap(),
+            ztfs.read_inode_range(ino, 0, 64).unwrap(),
             b"dirty-content-follows-inode"
         );
 
@@ -6225,14 +6233,14 @@ mod tests {
         assert_eq!(ZeroTrustFs::find_child(&state, 1, "after.txt"), Some(ino));
         drop(state);
         assert_eq!(
-            reopened.read_v2_inode_range(ino, 0, 64).unwrap(),
+            reopened.read_inode_range(ino, 0, 64).unwrap(),
             b"dirty-content-follows-inode"
         );
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn v2_rename_over_dirty_target_is_busy_and_preserves_both_names() {
+    fn rename_over_dirty_target_is_busy_and_preserves_both_names() {
         let dir = PathBuf::from("target/test-v2-dirty-rename-target-core");
         let _ = fs::remove_dir_all(&dir);
         let ztfs = ZeroTrustFs::new("pw", dir.clone());
@@ -6241,8 +6249,8 @@ mod tests {
         ztfs.open_inode(target).unwrap();
         ztfs.write_inode_content(target, 0, b"target-dirty-evidence")
             .unwrap();
-        let root_before = fs::read(dir.join(v2::ROOT_FILE)).unwrap();
-        leave_v2_overlay_after_failed_last_release(&ztfs, target);
+        let root_before = fs::read(dir.join(store::ROOT_FILE)).unwrap();
+        leave_overlay_after_failed_last_release(&ztfs, target);
 
         let error = ztfs
             .rename_name(1, "source.txt", 1, "target.txt")
@@ -6259,17 +6267,17 @@ mod tests {
         );
         drop(state);
         assert_eq!(
-            ztfs.read_v2_inode_range(target, 0, 64).unwrap(),
+            ztfs.read_inode_range(target, 0, 64).unwrap(),
             b"target-dirty-evidence"
         );
-        assert_eq!(fs::read(dir.join(v2::ROOT_FILE)).unwrap(), root_before);
+        assert_eq!(fs::read(dir.join(store::ROOT_FILE)).unwrap(), root_before);
         ztfs.fsync_inode(target).unwrap();
         drop(ztfs);
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn v2_rename_over_clean_empty_target_commits_before_return() {
+    fn rename_over_clean_empty_target_commits_before_return() {
         let dir = PathBuf::from("target/test-v2-rename-clean-empty-target");
         let _ = fs::remove_dir_all(&dir);
         let ztfs = ZeroTrustFs::new("pw", dir.clone());
@@ -6286,10 +6294,10 @@ mod tests {
                 .is_empty(),
             "the overwrite target must exercise the clean empty-root path"
         );
-        let root_before = fs::read(dir.join(v2::ROOT_FILE)).unwrap();
+        let root_before = fs::read(dir.join(store::ROOT_FILE)).unwrap();
 
         ztfs.rename_name(1, "source.txt", 1, "target.txt").unwrap();
-        let root_after = fs::read(dir.join(v2::ROOT_FILE)).unwrap();
+        let root_after = fs::read(dir.join(store::ROOT_FILE)).unwrap();
         assert_ne!(
             root_after, root_before,
             "a successful overwrite must publish its namespace before returning"
@@ -6306,7 +6314,7 @@ mod tests {
         assert!(!state.inodes.contains_key(&target));
         drop(state);
         assert_eq!(
-            reopened.read_v2_inode_range(source, 0, 64).unwrap(),
+            reopened.read_inode_range(source, 0, 64).unwrap(),
             b"source survives overwrite"
         );
         drop(reopened);
@@ -6333,7 +6341,7 @@ mod tests {
             ztfs.fsync_inode(source).unwrap();
             ztfs.release_inode(source).unwrap();
         }
-        let old_root = fs::read(baseline.join(v2::ROOT_FILE)).unwrap();
+        let old_root = fs::read(baseline.join(store::ROOT_FILE)).unwrap();
 
         copy_test_directory(&baseline, &successful);
         let ztfs = ZeroTrustFs::new("pw", successful.clone());
@@ -6353,7 +6361,7 @@ mod tests {
                 "overwrite trace omitted {required:?}"
             );
         }
-        let new_root = fs::read(successful.join(v2::ROOT_FILE)).unwrap();
+        let new_root = fs::read(successful.join(store::ROOT_FILE)).unwrap();
         assert_ne!(new_root, old_root);
         drop(ztfs);
         fs::remove_dir_all(&successful).unwrap();
@@ -6383,7 +6391,7 @@ mod tests {
                 old_visible || new_visible,
                 "checkpoint {checkpoint} exposed a mixed overwrite namespace"
             );
-            let visible_root = fs::read(crashed.join(v2::ROOT_FILE)).unwrap();
+            let visible_root = fs::read(crashed.join(store::ROOT_FILE)).unwrap();
             if old_visible {
                 assert_eq!(
                     visible_root, old_root,
@@ -6397,7 +6405,7 @@ mod tests {
             }
             drop(state);
             assert_eq!(
-                reopened.read_v2_inode_range(source, 0, 64).unwrap(),
+                reopened.read_inode_range(source, 0, 64).unwrap(),
                 b"source generation"
             );
             assert_eq!(
@@ -6412,25 +6420,25 @@ mod tests {
     }
 
     #[test]
-    fn v2_flush_conflict_keeps_dirty_overlay_readable() {
+    fn flush_conflict_keeps_dirty_overlay_readable() {
         let dir = PathBuf::from("target/test-v2-dirty-overlay-conflict");
         let _ = fs::remove_dir_all(&dir);
         let ztfs = ZeroTrustFs::new("pw", dir.clone());
         let ino = add_file(&ztfs, "retained.bin");
         ztfs.open_inode(ino).unwrap();
         ztfs.write_inode_content(ino, 0, b"not-lost").unwrap();
-        let old_root = fs::read(dir.join(v2::ROOT_FILE)).unwrap();
+        let old_root = fs::read(dir.join(store::ROOT_FILE)).unwrap();
         fs::write(dir.join("_root (conflicted copy).age"), b"evidence").unwrap();
 
         assert!(ztfs.fsync_inode(ino).is_err());
-        assert_eq!(fs::read(dir.join(v2::ROOT_FILE)).unwrap(), old_root);
-        assert!(ztfs.has_v2_dirty_inode(ino));
-        assert_eq!(ztfs.read_v2_inode_range(ino, 0, 32).unwrap(), b"not-lost");
+        assert_eq!(fs::read(dir.join(store::ROOT_FILE)).unwrap(), old_root);
+        assert!(ztfs.has_dirty_inode(ino));
+        assert_eq!(ztfs.read_inode_range(ino, 0, 32).unwrap(), b"not-lost");
         {
-            let overlay = ztfs.inner.v2_dirty.lock().unwrap();
+            let overlay = ztfs.inner.dirty_overlay.lock().unwrap();
             let chunk = &overlay.files[&ino].chunks[&0];
             assert_eq!(chunk.len(), b"not-lost".len());
-            assert!(chunk.capacity() < v2::CHUNK_SIZE);
+            assert!(chunk.capacity() < store::CHUNK_SIZE);
         }
         assert_eq!(
             fs::read(dir.join("_root (conflicted copy).age")).unwrap(),
@@ -6462,7 +6470,7 @@ mod tests {
             ztfs.fsync_inode(ino).unwrap();
             ztfs.release_inode(ino).unwrap();
         }
-        let old_root = fs::read(baseline.join(v2::ROOT_FILE)).unwrap();
+        let old_root = fs::read(baseline.join(store::ROOT_FILE)).unwrap();
 
         copy_test_directory(&baseline, &successful);
         let ztfs = ZeroTrustFs::new("pw", successful.clone());
@@ -6495,29 +6503,29 @@ mod tests {
             drop(injector);
             assert!(result.is_err(), "checkpoint {checkpoint} was not exercised");
             assert_eq!(
-                ztfs.read_v2_inode_range(ino, 0, 64).unwrap(),
+                ztfs.read_inode_range(ino, 0, 64).unwrap(),
                 b"new-generation",
                 "checkpoint {checkpoint} discarded the acknowledged overlay"
             );
             {
-                let overlay = ztfs.inner.v2_dirty.lock().unwrap();
+                let overlay = ztfs.inner.dirty_overlay.lock().unwrap();
                 let chunk = &overlay.files[&ino].chunks[&0];
                 assert_eq!(chunk.len(), b"new-generation".len());
-                assert!(chunk.capacity() < v2::CHUNK_SIZE);
+                assert!(chunk.capacity() < store::CHUNK_SIZE);
             }
             *ztfs.inner.persistence_failure.lock().unwrap() =
                 Some("stop test retry before simulated remount".to_string());
             drop(ztfs);
 
             let reopened = ZeroTrustFs::new("pw", crashed.clone());
-            let visible = reopened.read_v2_inode_range(ino, 0, 64).unwrap();
+            let visible = reopened.read_inode_range(ino, 0, 64).unwrap();
             assert!(
                 visible == b"old-generation" || visible == b"new-generation",
                 "checkpoint {checkpoint} exposed a mixed generation: {visible:?}"
             );
             if visible == b"old-generation" {
                 assert_eq!(
-                    fs::read(crashed.join(v2::ROOT_FILE)).unwrap(),
+                    fs::read(crashed.join(store::ROOT_FILE)).unwrap(),
                     old_root,
                     "checkpoint {checkpoint} changed the exact old root"
                 );
@@ -6534,7 +6542,7 @@ mod tests {
     }
 
     #[test]
-    fn provider_generated_v2_root_sibling_is_conflict_evidence() {
+    fn provider_generated_root_sibling_is_conflict_evidence() {
         let dir = PathBuf::from("target/test-v2-root-sibling");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -6553,13 +6561,13 @@ mod tests {
         let dir = PathBuf::from("target/test-delayed-v1-head-on-v2");
         let _ = fs::remove_dir_all(&dir);
         let ztfs = ZeroTrustFs::new("pw", dir.clone());
-        let committed_v2 = fs::read(dir.join(v2::ROOT_FILE)).unwrap();
+        let committed = fs::read(dir.join(store::ROOT_FILE)).unwrap();
 
         fs::write(dir.join(INDEX_FILE), b"delayed provider v1 head").unwrap();
         let error = ztfs.inner.ensure_index_unchanged().unwrap_err();
         assert!(error.to_string().contains(INDEX_FILE), "{error}");
         assert!(ztfs.inner.read_only.load(Ordering::SeqCst));
-        assert_eq!(fs::read(dir.join(v2::ROOT_FILE)).unwrap(), committed_v2);
+        assert_eq!(fs::read(dir.join(store::ROOT_FILE)).unwrap(), committed);
         assert_eq!(
             fs::read(dir.join(INDEX_FILE)).unwrap(),
             b"delayed provider v1 head"
@@ -6655,7 +6663,7 @@ mod tests {
     #[test]
     fn committed_v2_format_fixture_still_decrypts() {
         let directory = working_copy_of_format_fixture("v2");
-        assert!(directory.join(v2::ROOT_FILE).exists());
+        assert!(directory.join(store::ROOT_FILE).exists());
         let ztfs = ZeroTrustFs::new(FORMAT_FIXTURE_PASSPHRASE, directory.clone());
         let ino = {
             let state = ztfs.inner.state.read().unwrap();
@@ -6665,7 +6673,7 @@ mod tests {
             ino
         };
         assert_eq!(
-            ztfs.read_v2_inode_range(ino, 0, FORMAT_FIXTURE_CONTENT.len())
+            ztfs.read_inode_range(ino, 0, FORMAT_FIXTURE_CONTENT.len())
                 .unwrap(),
             FORMAT_FIXTURE_CONTENT
         );
@@ -6783,7 +6791,7 @@ mod tests {
                 .unwrap();
             assert_eq!(attr.size, 4);
             assert_eq!(attr.mtime, expected_mtime);
-            assert_eq!(ztfs.read_v2_inode_range(ino, 0, 4).unwrap(), b"0123");
+            assert_eq!(ztfs.read_inode_range(ino, 0, 4).unwrap(), b"0123");
 
             ztfs.flush_state().unwrap();
             ztfs.release_inode(ino).unwrap();
@@ -6937,7 +6945,7 @@ mod tests {
     }
 
     #[test]
-    fn v2_clean_inode_flush_and_release_skip_commit_while_dirty_inode_commits() {
+    fn clean_inode_flush_and_release_skip_commit_while_dirty_inode_commits() {
         let dir = crate::remote::TestDir::new("v2-clean-flush-skip");
         let (writer, reader) = {
             let mut ztfs = ZeroTrustFs::new("pw", dir.path().to_path_buf());
@@ -6950,43 +6958,46 @@ mod tests {
             ztfs.release_inode(reader).unwrap();
 
             let key = *ztfs.inner.key.read().unwrap();
-            let gen_before = v2::load(dir.path(), &key).unwrap().1.number;
-            let objects_before = v2_object_count(dir.path());
+            let gen_before = store::load(dir.path(), &key).unwrap().1.number;
+            let objects_before = object_count(dir.path());
 
             // Leave `writer` with uncommitted dirty content.
             ztfs.open_inode(writer).unwrap();
             ztfs.write_inode_content(writer, 0, b"partial-write")
                 .unwrap();
-            assert!(ztfs.has_v2_dirty_inode(writer));
+            assert!(ztfs.has_dirty_inode(writer));
 
             // Open, read, flush, and release the untouched `reader`.
             ztfs.open_inode(reader).unwrap();
-            assert_eq!(ztfs.read_v2_inode_range(reader, 0, 6).unwrap(), b"steady");
+            assert_eq!(ztfs.read_inode_range(reader, 0, 6).unwrap(), b"steady");
             ztfs.flush_inode(reader).unwrap();
             ztfs.release_inode(reader).unwrap();
 
             assert_eq!(
-                v2::load(dir.path(), &key).unwrap().1.number,
+                store::load(dir.path(), &key).unwrap().1.number,
                 gen_before,
                 "closing a clean read-only inode must not advance the v2 generation"
             );
             assert_eq!(
-                v2_object_count(dir.path()),
+                object_count(dir.path()),
                 objects_before,
                 "closing a clean read-only inode must not materialize dirty objects"
             );
             assert!(
-                ztfs.has_v2_dirty_inode(writer),
+                ztfs.has_dirty_inode(writer),
                 "unrelated dirty overlay must stay pending after clean inode close"
             );
 
             // Flushing the dirty inode itself commits the new generation.
             ztfs.flush_inode(writer).unwrap();
-            assert_eq!(v2::load(dir.path(), &key).unwrap().1.number, gen_before + 1);
-            assert!(!ztfs.has_v2_dirty_inode(writer));
+            assert_eq!(
+                store::load(dir.path(), &key).unwrap().1.number,
+                gen_before + 1
+            );
+            assert!(!ztfs.has_dirty_inode(writer));
             ztfs.release_inode(writer).unwrap();
             assert_eq!(
-                v2::load(dir.path(), &key).unwrap().1.number,
+                store::load(dir.path(), &key).unwrap().1.number,
                 gen_before + 1,
                 "release after flush on a now-clean inode must not advance generation again"
             );
@@ -6995,17 +7006,14 @@ mod tests {
 
         let reopened = ZeroTrustFs::new("pw", dir.path().to_path_buf());
         assert_eq!(
-            reopened.read_v2_inode_range(writer, 0, 13).unwrap(),
+            reopened.read_inode_range(writer, 0, 13).unwrap(),
             b"partial-write"
         );
-        assert_eq!(
-            reopened.read_v2_inode_range(reader, 0, 6).unwrap(),
-            b"steady"
-        );
+        assert_eq!(reopened.read_inode_range(reader, 0, 6).unwrap(), b"steady");
     }
 
     #[test]
-    fn v2_metadata_dirty_inode_flush_commits_while_clean_inode_skips() {
+    fn metadata_dirty_inode_flush_commits_while_clean_inode_skips() {
         let dir = crate::remote::TestDir::new("v2-metadata-flush-skip");
         let meta = {
             let mut ztfs = ZeroTrustFs::new("pw", dir.path().to_path_buf());
@@ -7015,7 +7023,7 @@ mod tests {
             ztfs.flush_state().unwrap();
 
             let key = *ztfs.inner.key.read().unwrap();
-            let gen_before = v2::load(dir.path(), &key).unwrap().1.number;
+            let gen_before = store::load(dir.path(), &key).unwrap().1.number;
 
             // Change metadata only on `meta` (no content write).
             ztfs.setattr_inode(meta, Some(0o640), None, None, None, None, None)
@@ -7026,14 +7034,17 @@ mod tests {
             ztfs.flush_inode(clean).unwrap();
             ztfs.release_inode(clean).unwrap();
             assert_eq!(
-                v2::load(dir.path(), &key).unwrap().1.number,
+                store::load(dir.path(), &key).unwrap().1.number,
                 gen_before,
                 "clean inode flush must not commit unrelated pending metadata"
             );
 
             // Flushing `meta` commits its pending metadata change.
             ztfs.flush_inode(meta).unwrap();
-            assert_eq!(v2::load(dir.path(), &key).unwrap().1.number, gen_before + 1);
+            assert_eq!(
+                store::load(dir.path(), &key).unwrap().1.number,
+                gen_before + 1
+            );
             meta
         };
 
@@ -7045,7 +7056,7 @@ mod tests {
     }
 
     #[test]
-    fn v2_unlink_clean_open_file_serves_orphan_reads_and_getattr_until_last_release() {
+    fn unlink_clean_open_file_serves_orphan_reads_and_getattr_until_last_release() {
         let dir = crate::remote::TestDir::new("v2-unlink-clean-open-orphan");
         let (old_ino, new_ino) = {
             let mut ztfs = ZeroTrustFs::new("pw", dir.path().to_path_buf());
@@ -7073,10 +7084,10 @@ mod tests {
             assert!(ztfs.inner.orphan_inodes.read().unwrap().contains_key(&ino));
 
             assert_eq!(
-                ztfs.read_v2_inode_range(ino, 0, 64).unwrap(),
+                ztfs.read_inode_range(ino, 0, 64).unwrap(),
                 b"immutable-v2-bytes"
             );
-            assert_eq!(ztfs.read_v2_inode_range(ino, 10, 8).unwrap(), b"v2-bytes");
+            assert_eq!(ztfs.read_inode_range(ino, 10, 8).unwrap(), b"v2-bytes");
             let attr = ztfs.getattr_inode(ino).unwrap();
             assert_eq!(attr.size, 18);
             assert_eq!(attr.nlink, 0);
@@ -7098,11 +7109,11 @@ mod tests {
             ztfs.release_inode(replacement).unwrap();
 
             assert_eq!(
-                ztfs.read_v2_inode_range(ino, 0, 64).unwrap(),
+                ztfs.read_inode_range(ino, 0, 64).unwrap(),
                 b"immutable-v2-bytes"
             );
             assert_eq!(
-                ztfs.read_v2_inode_range(replacement, 0, 64).unwrap(),
+                ztfs.read_inode_range(replacement, 0, 64).unwrap(),
                 b"replacement"
             );
 
@@ -7114,7 +7125,7 @@ mod tests {
             );
             assert!(ztfs.inner.orphan_inodes.read().unwrap().contains_key(&ino));
             assert_eq!(
-                ztfs.read_v2_inode_range(ino, 0, 64).unwrap(),
+                ztfs.read_inode_range(ino, 0, 64).unwrap(),
                 b"immutable-v2-bytes"
             );
             assert_eq!(ztfs.getattr_inode(ino).unwrap().nlink, 0);
@@ -7124,7 +7135,7 @@ mod tests {
             assert!(!ztfs.inner.open_counts.lock().unwrap().contains_key(&ino));
             assert!(!ztfs.inner.orphan_inodes.read().unwrap().contains_key(&ino));
             assert_eq!(
-                ztfs.read_v2_inode_range(ino, 0, 64)
+                ztfs.read_inode_range(ino, 0, 64)
                     .unwrap_err()
                     .raw_os_error(),
                 Some(libc::ENOENT)
@@ -7142,13 +7153,13 @@ mod tests {
         assert!(!state.inodes.contains_key(&old_ino));
         drop(state);
         assert_eq!(
-            reopened.read_v2_inode_range(new_ino, 0, 64).unwrap(),
+            reopened.read_inode_range(new_ino, 0, 64).unwrap(),
             b"replacement"
         );
     }
 
     #[test]
-    fn v2_rename_over_clean_open_target_keeps_old_immutable_contents_until_release() {
+    fn rename_over_clean_open_target_keeps_old_immutable_contents_until_release() {
         let dir = crate::remote::TestDir::new("v2-rename-over-clean-open-target");
         let (source, target) = {
             let mut ztfs = ZeroTrustFs::new("pw", dir.path().to_path_buf());
@@ -7171,9 +7182,9 @@ mod tests {
             ztfs.flush_inode(source).unwrap();
             ztfs.release_inode_handle(source, writer_fh).unwrap();
 
-            let root_before = fs::read(dir.path().join(v2::ROOT_FILE)).unwrap();
+            let root_before = fs::read(dir.path().join(store::ROOT_FILE)).unwrap();
             ztfs.rename_name(1, "target.tmp", 1, "target.txt").unwrap();
-            let root_after = fs::read(dir.path().join(v2::ROOT_FILE)).unwrap();
+            let root_after = fs::read(dir.path().join(store::ROOT_FILE)).unwrap();
             assert_ne!(
                 root_after, root_before,
                 "overwriting an open target must still commit synchronously"
@@ -7198,7 +7209,7 @@ mod tests {
 
             // Existing reader still sees old immutable contents and nlink=0.
             assert_eq!(
-                ztfs.read_v2_inode_range(target, 0, 64).unwrap(),
+                ztfs.read_inode_range(target, 0, 64).unwrap(),
                 b"old-version"
             );
             let orphan_attr = ztfs.getattr_inode(target).unwrap();
@@ -7207,7 +7218,7 @@ mod tests {
 
             // New lookups see the replacement file.
             assert_eq!(
-                ztfs.read_v2_inode_range(source, 0, 64).unwrap(),
+                ztfs.read_inode_range(source, 0, 64).unwrap(),
                 b"new-atomic-save"
             );
             assert_eq!(ztfs.getattr_inode(source).unwrap().nlink, 1);
@@ -7223,7 +7234,7 @@ mod tests {
                     .contains_key(&target)
             );
             assert_eq!(
-                ztfs.read_v2_inode_range(target, 0, 64)
+                ztfs.read_inode_range(target, 0, 64)
                     .unwrap_err()
                     .raw_os_error(),
                 Some(libc::ENOENT)
@@ -7245,13 +7256,13 @@ mod tests {
         assert!(!state.inodes.contains_key(&target));
         drop(state);
         assert_eq!(
-            reopened.read_v2_inode_range(source, 0, 64).unwrap(),
+            reopened.read_inode_range(source, 0, 64).unwrap(),
             b"new-atomic-save"
         );
     }
 
     #[test]
-    fn v2_open_unlink_and_rename_refuse_dirty_and_writable_handles_and_reject_orphan_writes() {
+    fn open_unlink_and_rename_refuse_dirty_and_writable_handles_and_reject_orphan_writes() {
         let dir = crate::remote::TestDir::new("v2-orphan-guards");
         let mut ztfs = ZeroTrustFs::new("pw", dir.path().to_path_buf());
         ztfs.stop_debounce_thread_for_test();
@@ -7335,7 +7346,7 @@ mod tests {
             Some(libc::EBADF)
         );
         assert_eq!(ztfs.getattr_inode(target).unwrap().perm, perm_before);
-        assert!(!ztfs.has_v2_dirty_inode(target));
+        assert!(!ztfs.has_dirty_inode(target));
 
         // Non-size metadata setattr updates only the in-memory orphan snapshot.
         let updated = ztfs
@@ -7356,7 +7367,7 @@ mod tests {
             Some(libc::ENOENT)
         );
         assert_eq!(
-            ztfs.read_v2_inode_range(target, 0, 64).unwrap(),
+            ztfs.read_inode_range(target, 0, 64).unwrap(),
             b"dirty-unflushed"
         );
 
@@ -7365,7 +7376,7 @@ mod tests {
     }
 
     #[test]
-    fn v2_rename_over_open_target_rollback_unmount_and_latched_release() {
+    fn rename_over_open_target_rollback_unmount_and_latched_release() {
         use crate::fault::FaultInjectionGuard;
 
         let dir = crate::remote::TestDir::new("v2-orphan-rollback-unmount");
@@ -7410,10 +7421,7 @@ mod tests {
             }
             assert!(ztfs.inner.orphan_inodes.read().unwrap().is_empty());
             assert_eq!(ztfs.getattr_inode(target).unwrap().nlink, 1);
-            assert_eq!(
-                ztfs.read_v2_inode_range(target, 0, 64).unwrap(),
-                b"old-target"
-            );
+            assert_eq!(ztfs.read_inode_range(target, 0, 64).unwrap(), b"old-target");
 
             // Now unlink the still-open target and drop (unmount) without releasing it.
             ztfs.unlink_name(1, "target.txt").unwrap();
@@ -7456,7 +7464,7 @@ mod tests {
             .inner
             .latch_persistence_failure(std::io::Error::other("simulated cloud conflict"));
         assert_eq!(
-            reopened.read_v2_inode_range(source, 0, 64).unwrap(),
+            reopened.read_inode_range(source, 0, 64).unwrap(),
             b"new-source"
         );
         assert_eq!(reopened.getattr_inode(source).unwrap().nlink, 0);
@@ -7522,11 +7530,11 @@ mod tests {
 
             // Both files stay intact after refused renames.
             assert_eq!(
-                ztfs.read_v2_inode_range(source, 0, 64).unwrap(),
+                ztfs.read_inode_range(source, 0, 64).unwrap(),
                 b"source-data"
             );
             assert_eq!(
-                ztfs.read_v2_inode_range(target, 0, 64).unwrap(),
+                ztfs.read_inode_range(target, 0, 64).unwrap(),
                 b"target-data"
             );
 
@@ -7546,14 +7554,14 @@ mod tests {
                 );
             }
             assert_eq!(
-                ztfs.read_v2_inode_range(source, 0, 64).unwrap(),
+                ztfs.read_inode_range(source, 0, 64).unwrap(),
                 b"source-data"
             );
         }
     }
 
     #[test]
-    fn v2_mount_reuses_recovery_validated_object_cache() {
+    fn mount_reuses_recovery_validated_object_cache() {
         let dir = crate::remote::TestDir::new("v2-mount-memoize");
         {
             let mut ztfs = ZeroTrustFs::new("pw", dir.path().to_path_buf());
@@ -7565,7 +7573,7 @@ mod tests {
             let small = add_file(&ztfs, "small.txt");
             ztfs.open_inode(big).unwrap();
             for (chunk_idx, marker) in [(0u64, b'A'), (1, b'B'), (2, b'C')] {
-                ztfs.write_inode_content(big, chunk_idx * v2::CHUNK_SIZE as u64, &[marker; 64])
+                ztfs.write_inode_content(big, chunk_idx * store::CHUNK_SIZE as u64, &[marker; 64])
                     .unwrap();
             }
             ztfs.open_inode(small).unwrap();
@@ -7588,7 +7596,7 @@ mod tests {
         // - Data: 3 (big.bin) + 6 (small.txt x 6) = 9
         // - Tree: 1 (big.bin) + 6 (small.txt x 6) = 7
         // - FileRoot: 1 (big.bin) + 6 (small.txt x 6) = 7
-        let counter = v2::ObjectReadCounterGuard::start();
+        let counter = store::ObjectReadCounterGuard::start();
         let mut reopened = ZeroTrustFs::new("pw", dir.path().to_path_buf());
         reopened.stop_debounce_thread_for_test();
         let counts = counter.snapshot();
@@ -7600,15 +7608,12 @@ mod tests {
             let state = reopened.inner.state.read().unwrap();
             ZeroTrustFs::find_child(&state, 1, "small.txt").unwrap()
         };
-        assert_eq!(
-            reopened.read_v2_inode_range(small, 0, 16).unwrap(),
-            b"gen-6"
-        );
+        assert_eq!(reopened.read_inode_range(small, 0, 16).unwrap(), b"gen-6");
     }
 
     #[cfg(unix)]
     #[test]
-    fn v2_overlay_flush_of_16_dirty_chunks_batches_objects_and_sync_barrier() {
+    fn overlay_flush_of_16_dirty_chunks_batches_objects_and_sync_barrier() {
         use crate::fault::{DurabilityEvent, FaultInjectionGuard};
 
         let dir = crate::remote::TestDir::new("v2-batched-16-chunk-flush");
@@ -7617,17 +7622,17 @@ mod tests {
         let ino = add_file(&ztfs, "sixteen.bin");
         ztfs.open_inode(ino).unwrap();
 
-        // 1. Write 16 distinct dirty chunks into the overlay (at V2_DIRTY_CHUNK_LIMIT).
-        for chunk in 0..V2_DIRTY_CHUNK_LIMIT {
-            let offset = chunk as u64 * v2::CHUNK_SIZE as u64;
+        // 1. Write 16 distinct dirty chunks into the overlay (at DIRTY_CHUNK_LIMIT).
+        for chunk in 0..DIRTY_CHUNK_LIMIT {
+            let offset = chunk as u64 * store::CHUNK_SIZE as u64;
             ztfs.write_inode_content(ino, offset, &[chunk as u8 + 1; 32])
                 .unwrap();
         }
-        assert_eq!(ztfs.inner.v2_dirty.lock().unwrap().chunk_count, 16);
+        assert_eq!(ztfs.inner.dirty_overlay.lock().unwrap().chunk_count, 16);
 
-        let objects_before = v2_object_count(dir.path());
-        let writes = v2::ObjectWriteCounterGuard::start();
-        let reads = v2::ObjectReadCounterGuard::start();
+        let objects_before = object_count(dir.path());
+        let writes = store::ObjectWriteCounterGuard::start();
+        let reads = store::ObjectReadCounterGuard::start();
         let recorder = FaultInjectionGuard::record();
         ztfs.fsync_inode(ino).unwrap();
         let checkpoints = recorder.checkpoints();
@@ -7642,7 +7647,7 @@ mod tests {
         assert_eq!(write_counts.index, 1);
         assert_eq!(write_counts.generation, 1);
         assert_eq!(write_counts.total(), 20);
-        assert_eq!(v2_object_count(dir.path()) - objects_before, 20);
+        assert_eq!(object_count(dir.path()) - objects_before, 20);
         assert_eq!(read_counts.data, 0);
 
         let barrier_positions: Vec<usize> = checkpoints
@@ -7687,12 +7692,12 @@ mod tests {
         );
 
         // 2. Overwrite all 16 chunks of the now-committed 16-chunk file.
-        for chunk in 0..V2_DIRTY_CHUNK_LIMIT {
-            let offset = chunk as u64 * v2::CHUNK_SIZE as u64;
+        for chunk in 0..DIRTY_CHUNK_LIMIT {
+            let offset = chunk as u64 * store::CHUNK_SIZE as u64;
             ztfs.write_inode_content(ino, offset, &[chunk as u8 + 100; 32])
                 .unwrap();
         }
-        let objects_before = v2_object_count(dir.path());
+        let objects_before = object_count(dir.path());
         writes.reset();
         reads.reset();
         let recorder = FaultInjectionGuard::record();
@@ -7708,7 +7713,7 @@ mod tests {
         assert_eq!(update_writes.index, 1);
         assert_eq!(update_writes.generation, 1);
         assert_eq!(update_writes.total(), 20);
-        assert_eq!(v2_object_count(dir.path()) - objects_before, 20);
+        assert_eq!(object_count(dir.path()) - objects_before, 20);
         assert_eq!(
             update_reads.data, 0,
             "batched flush must use overlay bytes directly without re-reading base chunks"
@@ -7743,8 +7748,8 @@ mod tests {
         let root_before_noop = ztfs.inner.state.read().unwrap().inodes[&ino]
             .disk_filename
             .clone();
-        for chunk in 0..V2_DIRTY_CHUNK_LIMIT {
-            let offset = chunk as u64 * v2::CHUNK_SIZE as u64;
+        for chunk in 0..DIRTY_CHUNK_LIMIT {
+            let offset = chunk as u64 * store::CHUNK_SIZE as u64;
             ztfs.write_inode_content(ino, offset, &[chunk as u8 + 100; 32])
                 .unwrap();
         }
@@ -7788,22 +7793,22 @@ mod tests {
 
         // Reopen proves root-last recovery and full reachability validation of both files.
         let reopened = ZeroTrustFs::new("pw", dir.path().to_path_buf());
-        for chunk in 0..V2_DIRTY_CHUNK_LIMIT {
-            let offset = chunk as u64 * v2::CHUNK_SIZE as u64;
+        for chunk in 0..DIRTY_CHUNK_LIMIT {
+            let offset = chunk as u64 * store::CHUNK_SIZE as u64;
             assert_eq!(
-                reopened.read_v2_inode_range(ino, offset, 32).unwrap(),
+                reopened.read_inode_range(ino, offset, 32).unwrap(),
                 vec![chunk as u8 + 100; 32]
             );
         }
         assert_eq!(
-            reopened.read_v2_inode_range(shrink_ino, 0, 16).unwrap(),
+            reopened.read_inode_range(shrink_ino, 0, 16).unwrap(),
             b"abcde"
         );
     }
 
     #[cfg(unix)]
     #[test]
-    fn v2_overlay_flush_crash_before_barrier_recovers_old_and_gc_handles_orphans() {
+    fn overlay_flush_crash_before_barrier_recovers_old_and_gc_handles_orphans() {
         use crate::fault::{DurabilityCheckpoint, DurabilityEvent, FaultInjectionGuard};
 
         let root_dir = crate::remote::TestDir::new("v2-pre-barrier-crash");
@@ -7818,8 +7823,8 @@ mod tests {
             ztfs.fsync_inode(ino).unwrap();
             ztfs.release_inode(ino).unwrap();
         }
-        let old_root = fs::read(baseline.join(v2::ROOT_FILE)).unwrap();
-        let baseline_preview = v2::gc_preview(&baseline, "pw").unwrap();
+        let old_root = fs::read(baseline.join(store::ROOT_FILE)).unwrap();
+        let baseline_preview = store::gc_preview(&baseline, "pw").unwrap();
         assert_eq!(baseline_preview.candidate_objects, 0);
 
         let fault_cases = [
@@ -7850,8 +7855,8 @@ mod tests {
                 let mut ztfs = ZeroTrustFs::new("pw", crashed.clone());
                 ztfs.stop_debounce_thread_for_test();
                 ztfs.open_inode(ino).unwrap();
-                for chunk in 0..V2_DIRTY_CHUNK_LIMIT {
-                    let offset = chunk as u64 * v2::CHUNK_SIZE as u64;
+                for chunk in 0..DIRTY_CHUNK_LIMIT {
+                    let offset = chunk as u64 * store::CHUNK_SIZE as u64;
                     ztfs.write_inode_content(ino, offset, &[chunk as u8 + 50; 16])
                         .unwrap();
                 }
@@ -7866,23 +7871,23 @@ mod tests {
 
             // Simulate a torn deferred object file left behind in objects/ on power loss.
             let objects_dir = crashed
-                .join(v2::OBJECT_DIRECTORY)
-                .join(v2::OBJECTS_DIRECTORY);
+                .join(store::OBJECT_DIRECTORY)
+                .join(store::OBJECTS_DIRECTORY);
             let torn_name = "deadbeefdeadbeefdeadbeefdeadbeef.z2";
             fs::write(objects_dir.join(torn_name), b"torn-deferred-bytes").unwrap();
 
             // Reopen must recover the exact old generation untouched.
-            assert_eq!(fs::read(crashed.join(v2::ROOT_FILE)).unwrap(), old_root);
+            assert_eq!(fs::read(crashed.join(store::ROOT_FILE)).unwrap(), old_root);
             {
                 let reopened = ZeroTrustFs::new("pw", crashed.clone());
                 assert_eq!(
-                    reopened.read_v2_inode_range(ino, 0, 32).unwrap(),
+                    reopened.read_inode_range(ino, 0, 32).unwrap(),
                     b"old-generation",
                     "{label}: chunk 0 did not recover exact old generation"
                 );
                 assert!(
                     reopened
-                        .read_v2_inode_range(ino, v2::CHUNK_SIZE as u64, 16)
+                        .read_inode_range(ino, store::CHUNK_SIZE as u64, 16)
                         .unwrap()
                         .is_empty(),
                     "{label}: old generation must not grow past original EOF"
@@ -7891,7 +7896,7 @@ mod tests {
 
             // GC preview must see the exact baseline reachable set, classify the
             // unreachable deferred objects as candidates, and preserve the torn file.
-            let preview = v2::gc_preview(&crashed, "pw").unwrap();
+            let preview = store::gc_preview(&crashed, "pw").unwrap();
             assert_eq!(
                 preview.reachable_objects, baseline_preview.reachable_objects,
                 "{label}: reachable object count changed across pre-barrier crash"
@@ -7910,9 +7915,9 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn v2_mount_read_cache_eliminates_sequential_read_amplification() {
+    fn mount_read_cache_eliminates_sequential_read_amplification() {
         let dir = crate::remote::TestDir::new("v2-mount-read-cache");
-        let payload: Vec<u8> = (0..v2::CHUNK_SIZE)
+        let payload: Vec<u8> = (0..store::CHUNK_SIZE)
             .map(|i| ((i.wrapping_mul(73) ^ (i >> 7)) & 0xff) as u8)
             .collect();
 
@@ -7927,21 +7932,19 @@ mod tests {
         }
 
         // Remount cleanly so dirty overlay is empty and read path goes through
-        // the mount's V2NamespacePin and v2_read_cache.
+        // the mount's NamespacePin and read_cache.
         let mut reopened = ZeroTrustFs::new("pw", dir.path().to_path_buf());
         reopened.stop_debounce_thread_for_test();
         let ino =
             ZeroTrustFs::find_child(&reopened.inner.state.read().unwrap(), 1, "chunk.bin").unwrap();
 
         let slice_len = 128 * 1024;
-        let slices = v2::CHUNK_SIZE / slice_len;
-        let counter = v2::ObjectReadCounterGuard::start();
-        let mut assembled = Vec::with_capacity(v2::CHUNK_SIZE);
+        let slices = store::CHUNK_SIZE / slice_len;
+        let counter = store::ObjectReadCounterGuard::start();
+        let mut assembled = Vec::with_capacity(store::CHUNK_SIZE);
         for step in 0..slices {
             let offset = (step * slice_len) as u64;
-            let part = reopened
-                .read_v2_inode_range(ino, offset, slice_len)
-                .unwrap();
+            let part = reopened.read_inode_range(ino, offset, slice_len).unwrap();
             assembled.extend_from_slice(&part);
         }
         let counts = counter.snapshot();
@@ -7952,7 +7955,7 @@ mod tests {
         );
         assert_eq!(counts.tree, 1);
         assert_eq!(counts.file_root, 1);
-        assert_eq!(reopened.inner.v2_read_cache.counts(), (1, 1, 1));
+        assert_eq!(reopened.inner.read_cache.counts(), (1, 1, 1));
 
         // Clean read-only open file unlinked into orphan_inodes also serves from
         // the same immutable read cache without re-reading disk.
@@ -7966,9 +7969,9 @@ mod tests {
             .assert_child_names_consistent();
         counter.reset();
         let orphan_tail = reopened
-            .read_v2_inode_range(ino, (v2::CHUNK_SIZE - 64) as u64, 64)
+            .read_inode_range(ino, (store::CHUNK_SIZE - 64) as u64, 64)
             .unwrap();
-        assert_eq!(orphan_tail, &payload[v2::CHUNK_SIZE - 64..]);
+        assert_eq!(orphan_tail, &payload[store::CHUNK_SIZE - 64..]);
         assert_eq!(counter.snapshot().data, 0);
         reopened.release_inode_handle(ino, fh).unwrap();
 
@@ -7983,7 +7986,7 @@ mod tests {
             .unwrap();
         reopened.fsync_inode(new_ino).unwrap();
         assert_eq!(
-            reopened.read_v2_inode_range(new_ino, 0, 16).unwrap(),
+            reopened.read_inode_range(new_ino, 0, 16).unwrap(),
             b"gen-one"
         );
         reopened
@@ -7991,7 +7994,7 @@ mod tests {
             .unwrap();
         reopened.fsync_inode(new_ino).unwrap();
         assert_eq!(
-            reopened.read_v2_inode_range(new_ino, 0, 16).unwrap(),
+            reopened.read_inode_range(new_ino, 0, 16).unwrap(),
             b"gen-two!"
         );
         reopened.release_inode_handle(new_ino, new_fh).unwrap();
@@ -8035,9 +8038,9 @@ mod tests {
         };
 
         // --- V2 store: create, mknod, mkdir, rename, overwrite, orphan, unlink, rmdir, rollback, reopen ---
-        let v2_dir = crate::remote::TestDir::new("child-name-index-v2");
+        let dir = crate::remote::TestDir::new("child-name-index-v2");
         {
-            let mut ztfs = ZeroTrustFs::new("pw", v2_dir.path().to_path_buf());
+            let mut ztfs = ZeroTrustFs::new("pw", dir.path().to_path_buf());
             ztfs.stop_debounce_thread_for_test();
             assert_consistent(&ztfs);
 
@@ -8145,7 +8148,7 @@ mod tests {
                 ZeroTrustFs::find_child(&ztfs.inner.state.read().unwrap(), 1, "created.txt"),
                 Some(f1_new)
             );
-            assert_eq!(ztfs.read_v2_inode_range(f1, 0, 16).unwrap(), b"first");
+            assert_eq!(ztfs.read_inode_range(f1, 0, 16).unwrap(), b"first");
             ztfs.release_inode_handle(f1, orphan_fh).unwrap();
             assert_consistent(&ztfs);
 
@@ -8177,7 +8180,7 @@ mod tests {
 
         // Reopen V2 store and confirm child_names is rebuilt from on-disk index JSON.
         {
-            let mut reopened = ZeroTrustFs::new("pw", v2_dir.path().to_path_buf());
+            let mut reopened = ZeroTrustFs::new("pw", dir.path().to_path_buf());
             reopened.stop_debounce_thread_for_test();
             assert_consistent(&reopened);
             let state = reopened.inner.state.read().unwrap();
@@ -8187,7 +8190,7 @@ mod tests {
             assert!(ZeroTrustFs::find_child(&state, dir_b, "in_b.txt").is_some());
         }
 
-        // --- V2 remote fast-forward: fast_forward_pinned + v2::load_with_pin rebuild child_names ---
+        // --- V2 remote fast-forward: fast_forward_pinned + store::load_with_pin rebuild child_names ---
         let ff_source = crate::remote::TestDir::new("child-name-index-ff-src");
         let ff_target = crate::remote::TestDir::new("child-name-index-ff-dst");
         {
@@ -8220,12 +8223,12 @@ mod tests {
         // Copy new immutable objects from source to target and fast-forward target.
         let src_objects = ff_source
             .path()
-            .join(v2::OBJECT_DIRECTORY)
-            .join(v2::OBJECTS_DIRECTORY);
+            .join(store::OBJECT_DIRECTORY)
+            .join(store::OBJECTS_DIRECTORY);
         let dst_objects = ff_target
             .path()
-            .join(v2::OBJECT_DIRECTORY)
-            .join(v2::OBJECTS_DIRECTORY);
+            .join(store::OBJECT_DIRECTORY)
+            .join(store::OBJECTS_DIRECTORY);
         for entry in fs::read_dir(&src_objects).unwrap() {
             let entry = entry.unwrap();
             let dst = dst_objects.join(entry.file_name());
@@ -8237,21 +8240,21 @@ mod tests {
             .unwrap()
             .unwrap();
         let key = crate::crypto::try_derive_key("pw", &kdf).unwrap();
-        let pin = v2::V2NamespacePin::capture(ff_target.path()).unwrap();
-        let (_, current_state) = v2::load_with_pin(ff_target.path(), &key, &pin).unwrap();
-        let (_, target_state) = v2::load(ff_source.path(), &key).unwrap();
-        v2::fast_forward_pinned(
+        let pin = store::NamespacePin::capture(ff_target.path()).unwrap();
+        let (_, current_state) = store::load_with_pin(ff_target.path(), &key, &pin).unwrap();
+        let (_, target_state) = store::load(ff_source.path(), &key).unwrap();
+        store::fast_forward_pinned(
             ff_target.path(),
             &key,
             &current_state,
             target_state.generation,
             &kdf_fp,
             &pin,
-            v2::ChildFiles::Validate,
+            store::ChildFiles::Validate,
         )
         .unwrap();
 
-        let (loaded_index, _) = v2::load_with_pin(ff_target.path(), &key, &pin).unwrap();
+        let (loaded_index, _) = store::load_with_pin(ff_target.path(), &key, &pin).unwrap();
         loaded_index.assert_child_names_consistent();
         assert_eq!(ZeroTrustFs::find_child(&loaded_index, 1, "gen1.txt"), None);
         assert!(ZeroTrustFs::find_child(&loaded_index, 1, "gen2.txt").is_some());

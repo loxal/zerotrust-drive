@@ -18,7 +18,7 @@
 //! ZDRIVE_RUN_ICLOUD_TESTS=1 \
 //! ZDRIVE_ICLOUD_TEST_ROOT='/absolute/canonical/iCloud/test folder' \
 //! ZDRIVE_ICLOUD_TEST_CONFIRM=disposable-keep-downloaded-folder \
-//! cargo test --locked 'v2::process_crash_tests::subprocess_sigkill_v2_durability_icloud' -- --exact --ignored --nocapture
+//! cargo test --locked 'store::process_crash_tests::subprocess_sigkill_store_durability_icloud' -- --exact --ignored --nocapture
 //!
 //! To prove a real eviction/download transition, select a second disposable
 //! iCloud folder that is not marked Keep Downloaded. Wait until Finder reports

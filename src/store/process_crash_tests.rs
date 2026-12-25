@@ -12,11 +12,11 @@
 //! set -x ZDRIVE_RUN_PROCESS_CRASH_TESTS 1
 //! set -x ZDRIVE_CRASH_TEST_ROOT '/path/on/test/filesystem'
 //! # macOS/APFS:
-//! cargo test --locked 'v2::process_crash_tests::subprocess_sigkill_v2_durability_apfs' -- --exact --ignored --nocapture
-//! cargo test --locked 'v2::process_crash_tests::subprocess_sigkill_v2_gc_apfs' -- --exact --ignored --nocapture
+//! cargo test --locked 'store::process_crash_tests::subprocess_sigkill_store_durability_apfs' -- --exact --ignored --nocapture
+//! cargo test --locked 'store::process_crash_tests::subprocess_sigkill_store_gc_apfs' -- --exact --ignored --nocapture
 //! # Linux/ext4:
-//! cargo test --locked 'v2::process_crash_tests::subprocess_sigkill_v2_durability_ext4' -- --exact --ignored --nocapture
-//! cargo test --locked 'v2::process_crash_tests::subprocess_sigkill_v2_gc_ext4' -- --exact --ignored --nocapture
+//! cargo test --locked 'store::process_crash_tests::subprocess_sigkill_store_durability_ext4' -- --exact --ignored --nocapture
+//! cargo test --locked 'store::process_crash_tests::subprocess_sigkill_store_gc_ext4' -- --exact --ignored --nocapture
 //! ```
 //!
 //! Each case injects one real process death, verifies recognized provider
@@ -65,7 +65,7 @@ const CHILD_CONTEXT_ENV: &str = "ZDRIVE_PROCESS_CRASH_CHILD_CONTEXT";
 const CHILD_BASELINE_ENV: &str = "ZDRIVE_PROCESS_CRASH_CHILD_BASELINE";
 const CHILD_PLAN_ID_ENV: &str = "ZDRIVE_PROCESS_CRASH_CHILD_PLAN_ID";
 const CHILD_CANDIDATE_ENV: &str = "ZDRIVE_PROCESS_CRASH_CHILD_CANDIDATE";
-const CHILD_TEST_NAME: &str = "v2::process_crash_tests::subprocess_crash_child";
+const CHILD_TEST_NAME: &str = "store::process_crash_tests::subprocess_crash_child";
 const PASSPHRASE: &str = "v2-process-crash-passphrase";
 const CONFLICT_SIBLING_NAME: &str = "_root (conflicted copy).age";
 const CONFLICT_SIBLING_BYTES: &[u8] =
@@ -2023,7 +2023,7 @@ fn decode_mountinfo(value: &str) -> Vec<u8> {
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "requires explicit opt-in and a real APFS test directory"]
-fn subprocess_sigkill_v2_durability_apfs() {
+fn subprocess_sigkill_store_durability_apfs() {
     let suite = configured_suite_root("apfs");
     run_process_crash_matrix(&suite, None, CrashMatrixRetention::RemoveLocalFixtures);
     fs::remove_dir_all(&suite).expect("remove successful APFS process crash suite");
@@ -2032,7 +2032,7 @@ fn subprocess_sigkill_v2_durability_apfs() {
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "requires explicit opt-in and a real APFS test directory"]
-fn subprocess_sigkill_v2_gc_apfs() {
+fn subprocess_sigkill_store_gc_apfs() {
     let suite = configured_suite_root("apfs");
     run_gc_process_crash_matrix(&suite);
     fs::remove_dir_all(&suite).expect("remove successful APFS GC process crash suite");
@@ -2045,7 +2045,7 @@ fn subprocess_sigkill_v2_gc_apfs() {
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "requires an explicit disposable iCloud folder marked Keep Downloaded"]
-fn subprocess_sigkill_v2_durability_icloud() {
+fn subprocess_sigkill_store_durability_icloud() {
     let suite = crate::macos_integration_tests::IcloudTestSuite::create_keep_downloaded("sigkill");
     let filesystem = filesystem_type(suite.path()).unwrap_or_else(|error| {
         panic!(
@@ -2083,7 +2083,7 @@ fn subprocess_sigkill_v2_durability_icloud() {
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires explicit opt-in and a real ext4 test directory"]
-fn subprocess_sigkill_v2_durability_ext4() {
+fn subprocess_sigkill_store_durability_ext4() {
     let suite = configured_suite_root("ext4");
     run_process_crash_matrix(&suite, None, CrashMatrixRetention::RemoveLocalFixtures);
     fs::remove_dir_all(&suite).expect("remove successful ext4 process crash suite");
@@ -2092,7 +2092,7 @@ fn subprocess_sigkill_v2_durability_ext4() {
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires explicit opt-in and a real ext4 test directory"]
-fn subprocess_sigkill_v2_gc_ext4() {
+fn subprocess_sigkill_store_gc_ext4() {
     let suite = configured_suite_root("ext4");
     run_gc_process_crash_matrix(&suite);
     fs::remove_dir_all(&suite).expect("remove successful ext4 GC process crash suite");

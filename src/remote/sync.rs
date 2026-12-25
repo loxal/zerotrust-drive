@@ -31,11 +31,11 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use md5::Digest;
 
 use crate::crypto::RecoveryFingerprint;
-use crate::v2::replica::{
+use crate::store::replica::{
     self, ChainBase, ChainOutcome, ClosureWalker, GenerationInfo, MAX_OBJECT_CIPHERTEXT,
     MAX_ROOT_RECORD,
 };
-use crate::v2::{self, ChildFiles, CommitState, ObjectRef, V2NamespacePin};
+use crate::store::{self, ChildFiles, CommitState, NamespacePin, ObjectRef};
 
 use super::format::{
     EPOCHS_DIR, KDF_NAME, LEASES_DIR, MARKER_NAME, MAX_PACK_OBJECTS, MAX_SMALL_FILE, Marker,
@@ -92,7 +92,7 @@ pub(crate) struct LocalStore<'a> {
     /// Exact `_kdf.json` bytes.
     pub(crate) kdf_bytes: &'a [u8],
     pub(crate) kdf_fingerprint: &'a RecoveryFingerprint,
-    pub(crate) pin: &'a V2NamespacePin,
+    pub(crate) pin: &'a NamespacePin,
     /// Canonical encrypted directory, recorded in the sync state.
     pub(crate) display: &'a str,
 }
@@ -2522,7 +2522,7 @@ fn pull_unrecorded(
     replica::sync_installed(local.base, local.pin)?;
     let mut current = head;
     for info in &generations {
-        current = v2::fast_forward_pinned(
+        current = store::fast_forward_pinned(
             local.base,
             local.key,
             &current,
@@ -2843,7 +2843,7 @@ struct Fetcher<'a> {
     incoming: PathBuf,
     damaged: PathBuf,
     base: &'a Path,
-    pin: &'a V2NamespacePin,
+    pin: &'a NamespacePin,
     /// Download status of each pack; files are opened on demand in `handles`.
     packs: HashMap<usize, PackStatus>,
     /// Bounded LRU cache of open pack handles (front = least recently used).
@@ -2883,7 +2883,7 @@ impl<'a> Fetcher<'a> {
         incoming: PathBuf,
         damaged: PathBuf,
         base: &'a Path,
-        pin: &'a V2NamespacePin,
+        pin: &'a NamespacePin,
     ) -> Self {
         Self::with_handle_limit(
             remote,
@@ -2902,7 +2902,7 @@ impl<'a> Fetcher<'a> {
         incoming: PathBuf,
         damaged: PathBuf,
         base: &'a Path,
-        pin: &'a V2NamespacePin,
+        pin: &'a NamespacePin,
         max_handles: usize,
     ) -> Self {
         let max_handles = max_handles.max(1);
@@ -3392,7 +3392,7 @@ fn bootstrap_unrecorded(
     if resuming && let Some(root) = replica::read_root_bytes(base)? {
         // The root was published just before an interruption.
         replica::prepare_bootstrap(base, kdf_bytes)?;
-        let pin = V2NamespacePin::capture(base)?;
+        let pin = NamespacePin::capture(base)?;
         let head = replica::finish_bootstrap(base, key, &root, &pin)?;
         finish_pending(base, &pending)?;
         state.clear_incoming()?;
@@ -3434,7 +3434,7 @@ fn bootstrap_unrecorded(
         File::open(base)?.sync_all()?;
     }
     replica::prepare_bootstrap(base, kdf_bytes)?;
-    let pin = V2NamespacePin::capture(base)?;
+    let pin = NamespacePin::capture(base)?;
     let index = remote_index(remote, remote.provider.list(&layout.packs)?, state, false)?;
     let mut fetcher = Fetcher::new(
         remote,

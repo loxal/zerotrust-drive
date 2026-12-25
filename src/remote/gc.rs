@@ -19,8 +19,8 @@ use std::path::{Path, PathBuf};
 use md5::Digest;
 use serde::{Deserialize, Serialize};
 
-use crate::v2::replica::{self, GenerationInfo, MAX_OBJECT_CIPHERTEXT, MAX_ROOT_RECORD};
-use crate::v2::{ObjectRef, V2NamespacePin};
+use crate::store::replica::{self, GenerationInfo, MAX_OBJECT_CIPHERTEXT, MAX_ROOT_RECORD};
+use crate::store::{NamespacePin, ObjectRef};
 
 use super::format::{
     EPOCH_RECORD_FORMAT, EPOCH_RECORD_VERSION, EPOCHS_DIR, EpochRecord, MAX_EPOCH_RECORD,
@@ -260,7 +260,7 @@ pub(crate) fn parse_remote_epochs(
 #[derive(Clone, Copy)]
 pub(crate) struct LocalHint<'a> {
     pub(crate) base: &'a Path,
-    pub(crate) pin: &'a V2NamespacePin,
+    pub(crate) pin: &'a NamespacePin,
 }
 
 /// Configuration of one `zdrive remote gc` invocation.

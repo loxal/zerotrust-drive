@@ -418,7 +418,7 @@ impl Prepared {
         let observed = Arc::clone(&shared);
         if !worker
             .inner
-            .observe_v2_commits(Box::new(move || observed.mark_dirty()))
+            .observe_commits(Box::new(move || observed.mark_dirty()))
         {
             return Err("automatic remote sync is already running for this mount".to_string());
         }
@@ -681,7 +681,7 @@ impl Worker {
             kdf_bytes,
             ..
         } = self;
-        let pin = inner.v2_namespace_pin();
+        let pin = inner.namespace_pin();
         let name = &*name;
         let log = |message: &str| note(name, message);
         let remote = Remote {

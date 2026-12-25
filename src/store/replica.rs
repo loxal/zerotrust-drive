@@ -183,14 +183,14 @@ pub(crate) type Visit<'v> = dyn FnMut(ObjectRef, u64) -> std::io::Result<()> + '
 pub(crate) struct ClosureWalker<'a> {
     base_path: &'a Path,
     key: &'a [u8; 32],
-    pin: &'a V2NamespacePin,
+    pin: &'a NamespacePin,
     complete_files: HashSet<(String, u64)>,
     visited_trees: HashSet<ObjectRef>,
     visited_data: HashSet<ObjectRef>,
 }
 
 impl<'a> ClosureWalker<'a> {
-    pub(crate) fn new(base_path: &'a Path, key: &'a [u8; 32], pin: &'a V2NamespacePin) -> Self {
+    pub(crate) fn new(base_path: &'a Path, key: &'a [u8; 32], pin: &'a NamespacePin) -> Self {
         Self {
             base_path,
             key,
@@ -420,7 +420,7 @@ impl<'a> ClosureWalker<'a> {
 /// Whether the object file for `reference` exists in the pinned namespace.
 pub(crate) fn object_exists(
     base_path: &Path,
-    pin: &V2NamespacePin,
+    pin: &NamespacePin,
     reference: &ObjectRef,
 ) -> std::io::Result<bool> {
     pin.verify(base_path)?;
@@ -430,7 +430,7 @@ pub(crate) fn object_exists(
 /// Ciphertext length of a local object, for planning packs before reading.
 pub(crate) fn object_len(
     base_path: &Path,
-    pin: &V2NamespacePin,
+    pin: &NamespacePin,
     reference: &ObjectRef,
 ) -> std::io::Result<u64> {
     pin.object_file_len(base_path, &object_name(&reference.id))
@@ -439,7 +439,7 @@ pub(crate) fn object_len(
 /// Exact ciphertext of a local object, verified against its digest.
 pub(crate) fn read_ciphertext(
     base_path: &Path,
-    pin: &V2NamespacePin,
+    pin: &NamespacePin,
     reference: &ObjectRef,
     max_len: u64,
 ) -> std::io::Result<Vec<u8>> {
@@ -466,7 +466,7 @@ pub(crate) const SYNC_INSTALLED_CONTEXT: &str = "sync replicated v2 objects";
 /// [`remove_damaged_object`] detects.
 pub(crate) fn install_ciphertext(
     base_path: &Path,
-    pin: &V2NamespacePin,
+    pin: &NamespacePin,
     reference: &ObjectRef,
     ciphertext: &[u8],
 ) -> std::io::Result<bool> {
@@ -496,7 +496,7 @@ pub(crate) fn install_ciphertext(
 
 /// Makes every object [`install_ciphertext`] wrote durable, including those
 /// of an interrupted earlier run that this one found intact.
-pub(crate) fn sync_installed(base_path: &Path, pin: &V2NamespacePin) -> std::io::Result<()> {
+pub(crate) fn sync_installed(base_path: &Path, pin: &NamespacePin) -> std::io::Result<()> {
     pin.sync_objects(base_path, SYNC_INSTALLED_CONTEXT)
 }
 
@@ -505,7 +505,7 @@ pub(crate) fn sync_installed(base_path: &Path, pin: &V2NamespacePin) -> std::io:
 /// removed; an intact object stays.
 pub(crate) fn remove_damaged_object(
     base_path: &Path,
-    pin: &V2NamespacePin,
+    pin: &NamespacePin,
     reference: &ObjectRef,
     keep: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
 ) -> std::io::Result<bool> {
@@ -524,7 +524,7 @@ pub(crate) fn remove_damaged_object(
 pub(crate) fn validate_generation_delta(
     base_path: &Path,
     key: &[u8; 32],
-    pin: &V2NamespacePin,
+    pin: &NamespacePin,
     previous: Option<ObjectRef>,
     generation: ObjectRef,
 ) -> std::io::Result<()> {
@@ -600,7 +600,7 @@ pub(crate) fn finish_bootstrap(
     staging: &Path,
     key: &[u8; 32],
     root_bytes: &[u8],
-    pin: &V2NamespacePin,
+    pin: &NamespacePin,
 ) -> std::io::Result<CommitState> {
     let root_path = staging.join(ROOT_FILE);
     if backing_entry_exists(&root_path)? {
@@ -626,7 +626,7 @@ pub(crate) fn finish_bootstrap(
 pub(crate) fn local_head(
     base_path: &Path,
     key: &[u8; 32],
-    pin: &V2NamespacePin,
+    pin: &NamespacePin,
 ) -> std::io::Result<(CommitState, Vec<u8>)> {
     pin.verify(base_path)?;
     let root_bytes = read_bounded_backing_file(&base_path.join(ROOT_FILE), MAX_ROOT_CIPHERTEXT)?;

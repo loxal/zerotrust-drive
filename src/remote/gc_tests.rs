@@ -24,7 +24,7 @@ use crate::remote::sync::tests::{PASSPHRASE, Store, content, quiet};
 use crate::remote::sync::{self, PullOutcome, Remote};
 use crate::remote::yandex_fake::{FakeYandexDisk, YandexFault, YandexOp};
 use crate::remote::{RemoteError, md5_bytes};
-use crate::v2::ObjectRef;
+use crate::store::ObjectRef;
 
 enum Backend {
     GoogleDrive(FakeDrive),
@@ -363,7 +363,7 @@ impl GcEnv {
     fn upload_orphan_pack(&self, seed: u8, payload_len: usize) -> RemoteFile {
         let layout = self.layout();
         let payload = content(seed, payload_len);
-        let digest = crate::v2::replica::ciphertext_digest(&payload);
+        let digest = crate::store::replica::ciphertext_digest(&payload);
         let reference = ObjectRef::from_parts([seed; 16], digest);
         let header = encode_pack_header(&[(reference, payload.len() as u64)]).unwrap();
         let mut pack_bytes = Vec::with_capacity(header.len() + payload.len());
@@ -575,10 +575,10 @@ fn origin_checkpoint_default_preserves_lagging_replicas_and_prune_reclaims_pre_c
         assert!(matches!(err, RemoteError::Integrity(_)), "{label}: {err}");
 
         // Compact locally (creating OriginCheckpoint at gen 6) and push 6 and 7.
-        let compact = crate::v2::compact(
+        let compact = crate::store::compact(
             &replica_a.base,
             PASSPHRASE,
-            crate::v2::CompactOptions {
+            crate::store::CompactOptions {
                 keep_generations: 0,
                 evidence_only: false,
                 allow_behind_remote: true,
@@ -727,7 +727,7 @@ fn refuses_forked_remote_at_head_and_at_older_generation() {
         replica_b.write("b.txt", content(2, 2048));
         let layout = env.layout();
         let (_, b_root_bytes) =
-            crate::v2::replica::local_head(&replica_b.base, &replica_b.key, &replica_b.pin)
+            crate::store::replica::local_head(&replica_b.base, &replica_b.key, &replica_b.pin)
                 .unwrap();
         let b_root_name = crate::remote::format::root_record_name(2, &md5_bytes(&b_root_bytes));
         let id = env.provider.reserve_ids(1).unwrap().remove(0);
@@ -753,7 +753,7 @@ fn refuses_forked_remote_at_head_and_at_older_generation() {
         // Now advance replica_a to gen 3 (head is unique at 3, fork is historical at gen 2).
         replica_a.write("a3.txt", content(3, 2048));
         let (_, a3_root_bytes) =
-            crate::v2::replica::local_head(&replica_a.base, &replica_a.key, &replica_a.pin)
+            crate::store::replica::local_head(&replica_a.base, &replica_a.key, &replica_a.pin)
                 .unwrap();
         // Pack gen 3 objects into remote so gen 3 is intact, and publish root 3.
         let a3_root_name = crate::remote::format::root_record_name(3, &md5_bytes(&a3_root_bytes));
@@ -983,8 +983,8 @@ fn a_repair_stops_at_history_that_local_gc_removed() {
         |env, store| {
             env.pull(store).unwrap();
             compact_keeping(store, 0);
-            let plan = crate::v2::gc_preview(&store.base, PASSPHRASE).unwrap();
-            crate::v2::gc_quarantine(&store.base, PASSPHRASE, &plan.plan_id).unwrap();
+            let plan = crate::store::gc_preview(&store.base, PASSPHRASE).unwrap();
+            crate::store::gc_quarantine(&store.base, PASSPHRASE, &plan.plan_id).unwrap();
         },
         false,
     );
@@ -1017,10 +1017,10 @@ fn compact(store: &mut Store) {
 }
 
 fn compact_keeping(store: &mut Store, keep_generations: u64) {
-    let report = crate::v2::compact(
+    let report = crate::store::compact(
         &store.base,
         PASSPHRASE,
-        crate::v2::CompactOptions {
+        crate::store::CompactOptions {
             keep_generations,
             evidence_only: false,
             allow_behind_remote: true,
@@ -1379,10 +1379,10 @@ fn optional_repack_compacts_partially_live_pack_and_recovers_from_faults() {
         // mostly live even after G_2 becomes dead at checkpoint 3), push, then compact!
         store.write("big.bin", content(3, 8 * 1024));
         assert_eq!(env.push(&store).unwrap().number, 2);
-        let compact = crate::v2::compact(
+        let compact = crate::store::compact(
             &store.base,
             PASSPHRASE,
-            crate::v2::CompactOptions {
+            crate::store::CompactOptions {
                 keep_generations: 0,
                 evidence_only: false,
                 allow_behind_remote: true,
@@ -1477,10 +1477,10 @@ fn mid_delete_faults_in_phase_6a_and_6b_preserve_integrity_and_recover() {
         env.push(&store).unwrap();
         store.write("f.txt", content(2, 2048));
         env.push(&store).unwrap();
-        let compact = crate::v2::compact(
+        let compact = crate::store::compact(
             &store.base,
             PASSPHRASE,
-            crate::v2::CompactOptions {
+            crate::store::CompactOptions {
                 keep_generations: 0,
                 evidence_only: false,
                 allow_behind_remote: true,

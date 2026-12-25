@@ -23,7 +23,7 @@ use super::sync::tests::{
 };
 use super::{RemoteError, TestDir};
 use crate::fault::{DurabilityCheckpoint, DurabilityEvent, FaultInjectionGuard};
-use crate::v2::replica::{INSTALL_CONTEXT, SYNC_INSTALLED_CONTEXT};
+use crate::store::replica::{INSTALL_CONTEXT, SYNC_INSTALLED_CONTEXT};
 
 const CHILD: &str = "ZDRIVE_CRASH_CHILD";
 /// The upload sizes of [`Env::resumable`].

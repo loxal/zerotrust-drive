@@ -1494,7 +1494,7 @@ mod tests {
             .find(|n| !before.contains(n))
             .unwrap();
         let id = format!("{packs}/{name}");
-        let root = replica.base.join(crate::v2::ROOT_FILE);
+        let root = replica.base.join(crate::store::ROOT_FILE);
         let previous = std::fs::read(&root).unwrap();
         let incoming = replica.state(folder).incoming_dir();
         let path = sync::incoming_pack_path(&incoming, &id);
@@ -1543,7 +1543,7 @@ mod tests {
 
         // 5. Fork detection via listing: inject a rival valid root at the same generation number.
         replica.write("fork-a.txt", content(33, 1024));
-        let rival_root = std::fs::read(replica.base.join(crate::v2::ROOT_FILE)).unwrap();
+        let rival_root = std::fs::read(replica.base.join(crate::store::ROOT_FILE)).unwrap();
         let rival_name = root_record_name(replica.head.number, &md5_bytes(&rival_root));
         // Push origin's distinct edit at the same generation number first.
         origin.write("fork-b.txt", content(44, 1024));

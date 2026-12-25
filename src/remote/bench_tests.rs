@@ -45,7 +45,7 @@ use crate::remote::cli::live::{Account, Live, check_mirror, empty_replica};
 use crate::remote::config::test_kdf;
 use crate::remote::gdrive::GoogleDrive;
 use crate::remote::sync::tests::{PASSPHRASE, Store, content};
-use crate::v2;
+use crate::store;
 
 const MIB: usize = 1 << 20;
 /// The store's chunk size: each edit below rewrites one chunk.
@@ -678,7 +678,7 @@ fn bench_edits() {
                     edit(&ztfs, number, file_len);
                 }
                 let durable = Instant::now();
-                let generation = v2::load(&store.base, &store.key).unwrap().1.number;
+                let generation = store::load(&store.base, &store.key).unwrap().1.number;
                 let outcome = replicator.finish(Duration::from_secs(3_600));
                 let took = durable.elapsed();
                 assert_eq!(outcome, Outcome::Synced(generation));

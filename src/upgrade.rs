@@ -8,7 +8,7 @@
 use std::path::Path;
 
 use crate::fs::backing_entry_exists;
-use crate::v2;
+use crate::store;
 
 /// Head of the formats before the root pointer.
 const OLD_INDEX_FILE: &str = "_index.age";
@@ -30,7 +30,7 @@ impl std::fmt::Display for OldFormat {
 
 /// The older format the store at `base` uses, if any.
 pub(crate) fn detect(base: &Path) -> std::io::Result<Option<OldFormat>> {
-    if backing_entry_exists(&base.join(v2::ROOT_FILE))?
+    if backing_entry_exists(&base.join(store::ROOT_FILE))?
         || !backing_entry_exists(&base.join(OLD_INDEX_FILE))?
     {
         return Ok(None);

@@ -8,7 +8,7 @@ use crate::remote::TestDir;
 use crate::remote::fake::{FakeDrive, Fault, Op};
 use crate::remote::gdrive::{GoogleDrive, TokenSource};
 use crate::remote::sync::tests::{Env, PASSPHRASE, Store, content};
-use crate::v2;
+use crate::store;
 
 const FAST: Timing = Timing {
     watch: Duration::from_millis(40),
@@ -58,7 +58,7 @@ fn edit(ztfs: &ZeroTrustFs, bytes: &[u8]) {
 }
 
 fn local_number(store: &Store) -> u64 {
-    v2::load(&store.base, &store.key).unwrap().1.number
+    store::load(&store.base, &store.key).unwrap().1.number
 }
 
 fn remote_has(env: &Env, number: u64) -> bool {
