@@ -1,5 +1,13 @@
 <!-- SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com> -->
 
+* Before 0.28.0 becomes the Latest release: run the live Google Drive tests with the new store
+  format (`src/remote/live_tests.rs` and the live mount test in `src/remote/mount_tests.rs`), a
+  passphrase change seen by a second computer, an upgraded store pushed to a new folder, and 0.27.0
+  against such a folder, which it must refuse. They need one Google sign-in. Then update the
+  product page, which still describes 0.25.0.
+* Mount once on macOS 27 through `--fuse-backend auto` with macFUSE's FSKit module enabled. Only
+  the refusal path was tested with 0.28.0; the same module mounted fine with an explicit
+  `--fuse-backend fskit` before the test Mac lost its approval for it.
 * Google brand verification of the bundled "ZeroTrust Drive" OAuth client: unverified, the consent
   screen may show a generic name and the privacy link stays hidden. Needs a domain-verified
   homepage and privacy page (github.com cannot be verified by us). Since 0.19.0 a mirror requests
