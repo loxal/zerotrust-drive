@@ -317,7 +317,8 @@ finished commits into `ledger/`, outside the root exchange:
    encrypted marker records that the move is complete.
 
 No file is deleted. The next mount finishes an interrupted fold and checks the
-whole chain. `--compact --evidence-only` does the same by hand, and works even
+whole chain. A file that an interrupted fold left half written and that nothing
+names yet is ignored. `--compact --evidence-only` does the same by hand, and works even
 when `evidence/` has passed its limit.
 
 ## Compaction and garbage collection
@@ -327,19 +328,27 @@ Both are offline commands. They take the store's lock and need
 
 - `--compact` publishes a checkpoint generation that reuses the current index.
   Generations before it are no longer needed. `--keep-generations N` protects
-  the last `N` of them. It refuses to pass a generation that a remote of this
-  store still needs, unless `--allow-behind-remote` is given.
+  the last `N` of them, together with their objects and the records of their
+  commits. It refuses to give up a generation that a remote of this store still
+  needs, whether it is newly replaced or was protected by an earlier compaction,
+  unless `--allow-behind-remote` is given.
 - `--gc` lists the objects that nothing reaches, and changes nothing. The plan
   covers at most 50,000 objects. Its id is the digest of the plan, which names
   the store, every control file, and digests of all object names, lengths and
-  contents.
+  contents. If more objects are unused, the plan takes an object only together
+  with every unused object that refers to it, so what remains is complete and the
+  next plan can check it.
 - `--gc-quarantine PLAN` checks the same plan again and moves its objects to
   `gc/<plan-id>/`. It never overwrites a name. Each object is in one of the two
   places at any time, so an interrupted run can be continued.
-- `--gc-restore PLAN` moves them back.
+- `--gc-restore PLAN` moves them back. Several plans are restored in reverse
+  order, the last one first.
 
 An unknown file, a hard link, a missing object or a changed inventory stops all
-of them before the first change. One unfinished operation blocks new plans.
+of them before the first change. One unfinished operation blocks new plans. The
+one exception for missing objects is history that a compaction gave up: such a
+generation may name an older generation or an index page that an earlier plan
+already moved. Anything the current or a protected generation needs must be there.
 
 zdrive never deletes quarantined objects, because it cannot rule out that a sync
 client replaces a file at that moment. To free the space, check the drive and

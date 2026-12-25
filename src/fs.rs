@@ -874,12 +874,17 @@ impl FsInner {
                 kdf_path.display()
             ))
         })?;
+        // A sync program may replace the file by deleting and creating it.
+        let Some(key_file) = key_file else {
+            return Err(std::io::Error::other(format!(
+                "KDF metadata {} is missing; nothing was written",
+                kdf_path.display()
+            )));
+        };
         // A passphrase change keeps the store id and the data key.
-        let same_store = key_file.is_some_and(|bytes| {
-            bytes == self.key_file
-                || crate::crypto::KeyFile::parse(&bytes)
-                    .is_ok_and(|file| file.store_id == self.key.store_id)
-        });
+        let same_store = key_file == self.key_file
+            || crate::crypto::KeyFile::parse(&key_file)
+                .is_ok_and(|file| file.store_id == self.key.store_id);
         if !same_store {
             return Err(self.inner_latch_error(format!(
                 "KDF metadata {} changed externally; refusing to write ciphertext under a key that may no longer match the store",
@@ -1893,6 +1898,9 @@ impl ZeroTrustFs {
             None => *timing = Some(DirtyTiming::new(now)),
         }
         drop(timing);
+        // Without passing the mutex, the notification could fall between the
+        // thread's check and its wait, and the change would stay in memory.
+        drop(self.inner.debounce_mutex.lock().unwrap());
         self.inner.debounce_notify.notify_one();
     }
 
@@ -3399,6 +3407,32 @@ mod tests {
                 .contains("disabled until remount")
         );
         drop(ztfs);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn briefly_missing_key_file_delays_the_flush_without_latching() {
+        let dir = PathBuf::from("target/test-kdf-briefly-missing");
+        let _ = fs::remove_dir_all(&dir);
+        let mut ztfs = ZeroTrustFs::new("conflict-pw", dir.clone());
+        ztfs.stop_debounce_thread_for_test();
+        let ino = add_file(&ztfs, "data.txt");
+        ztfs.open_inode(ino).unwrap();
+        ztfs.write_inode_content(ino, 0, b"kept").unwrap();
+        let key_file = fs::read(dir.join("_kdf.json")).unwrap();
+        fs::remove_file(dir.join("_kdf.json")).unwrap();
+        let before = stored_files(&dir);
+        let error = ztfs.flush_state().unwrap_err();
+        assert!(error.to_string().contains("is missing"), "{error}");
+        assert_eq!(stored_files(&dir), before);
+        assert!(!ztfs.inner.read_only.load(Ordering::SeqCst));
+
+        fs::write(dir.join("_kdf.json"), key_file).unwrap();
+        ztfs.flush_state().unwrap();
+        drop(ztfs);
+        let reopened = ZeroTrustFs::new("conflict-pw", dir.clone());
+        assert_eq!(whole_file(&reopened, ino), b"kept");
+        drop(reopened);
         let _ = fs::remove_dir_all(dir);
     }
 

@@ -977,7 +977,8 @@ device. The first command changes nothing and prints a plan id:
 
 Quarantine moves exactly the objects of that plan to `_zdrive-v3/gc/PLAN_ID/`, and refuses if
 anything changed since the preview. It can be interrupted and run again, and `--gc-restore` moves
-the objects back. A plan covers at most 50,000 objects; repeat both commands for more.
+the objects back. A plan covers at most 50,000 objects; repeat both commands for more. To undo
+several plans, restore them in reverse order, the last one first.
 
 zdrive never deletes the quarantined objects, because it cannot rule out that a sync program
 replaces one of them at that moment. To free the space, check your files and then delete

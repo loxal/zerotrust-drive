@@ -96,22 +96,13 @@ fn probe_atomic_exchange_internal(
     let evidence = namespace_directory(base_path).join(EVIDENCE_DIRECTORY);
     let mut id = [0u8; 16];
     crate::crypto::fill_random(&mut id);
-    let prefix = format!("exchange-probe-{}", to_hex(&id));
+    let prefix = format!("{EXCHANGE_PROBE_PREFIX}{}", to_hex(&id));
     let first = evidence.join(format!("{prefix}-a"));
     let second = evidence.join(format!("{prefix}-b"));
-    write_new_file(&first, b"first", "stage atomic-exchange capability probe")?;
-    write_new_file(&second, b"second", "stage atomic-exchange capability probe")?;
-    rename_exchange(&first, &second)?;
-    fault::checkpoint(
-        DurabilityEvent::Rename,
-        "probe backing-directory atomic exchange support",
-    )?;
-    if read_bounded_regular(&first, 6)? != b"second"
-        || read_bounded_regular(&second, 5)? != b"first"
-    {
-        return Err(io_invalid(
-            "backing directory did not preserve both files across atomic exchange",
-        ));
+    if let Err(error) = exchange_probe_files(&first, &second) {
+        let _ = fs::remove_file(&first);
+        let _ = fs::remove_file(&second);
+        return Err(error);
     }
     fs::remove_file(&first)?;
     fault::checkpoint(DurabilityEvent::Cleanup, "clean atomic exchange probe")?;
@@ -128,8 +119,34 @@ fn probe_atomic_exchange_internal(
     Ok(())
 }
 
+/// Whether `name` is what an interrupted probe left in `evidence/`, possibly
+/// half written. Such a file proves nothing and is left alone.
+fn is_exchange_probe_name(name: &str) -> bool {
+    name.strip_prefix(EXCHANGE_PROBE_PREFIX)
+        .and_then(|rest| rest.strip_suffix("-a").or_else(|| rest.strip_suffix("-b")))
+        .is_some_and(|id| from_hex::<16>(id).is_some())
+}
+
+fn exchange_probe_files(first: &Path, second: &Path) -> std::io::Result<()> {
+    write_new_file(first, b"first", "stage atomic-exchange capability probe")?;
+    write_new_file(second, b"second", "stage atomic-exchange capability probe")?;
+    rename_exchange(first, second)?;
+    fault::checkpoint(
+        DurabilityEvent::Rename,
+        "probe backing-directory atomic exchange support",
+    )?;
+    if read_bounded_regular(first, 6)? != b"second" || read_bounded_regular(second, 5)? != b"first"
+    {
+        return Err(io_invalid(
+            "backing directory did not preserve both files across atomic exchange",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) const OBJECTS_DIRECTORY: &str = "objects";
 pub(crate) const EVIDENCE_DIRECTORY: &str = "evidence";
+const EXCHANGE_PROBE_PREFIX: &str = "exchange-probe-";
 pub(crate) const ROOT_READY_PREFIX: &str = "_z3-head-";
 pub(crate) const MANIFEST_READY_PREFIX: &str = "_z3-manifest-";
 /// Bound of an index page before encryption.
@@ -1574,10 +1591,15 @@ pub(crate) fn write_new_file(path: &Path, bytes: &[u8], context: &str) -> std::i
         .parent()
         .ok_or_else(|| io_invalid("target has no parent directory"))?;
     let mut file = open_new_file(path)?;
-    file.write_all(bytes)?;
+    // A full disk must not leave half a file that later runs have to judge.
+    let discard = |error| {
+        let _ = fs::remove_file(path);
+        error
+    };
+    file.write_all(bytes).map_err(discard)?;
     fault::checkpoint(DurabilityEvent::Write, context)?;
     let synced = std::time::Instant::now();
-    file.sync_all()?;
+    file.sync_all().map_err(discard)?;
     crate::telemetry::duration("store.fsync", synced.elapsed());
     fault::checkpoint(DurabilityEvent::FileSync, context)?;
     drop(file);
@@ -1669,9 +1691,16 @@ impl Objects<'_> {
         #[cfg(test)]
         object_read_counter::record(kind);
         let name = object_name(&reference.id);
-        let ciphertext =
-            self.pin
-                .read_object_file(self.base_path, &name, kind.max_ciphertext_len())?;
+        let ciphertext = self
+            .pin
+            .read_object_file(self.base_path, &name, kind.max_ciphertext_len())
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::NotFound => std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("immutable object {name} is missing"),
+                ),
+                _ => error,
+            })?;
         if digest_bytes(&ciphertext) != reference.digest {
             return Err(io_invalid(format!(
                 "immutable object {} has the wrong complete ciphertext digest",
@@ -1851,12 +1880,19 @@ fn root_fingerprint(base_path: &Path) -> std::io::Result<Option<RecoveryFingerpr
 
 /// Refuses to go on when `_kdf.json` is missing, damaged or belongs to another
 /// store. A passphrase change keeps the store id, so it is no difference.
+///
+/// Only a file that was read and does not fit gives `InvalidData`. A missing or
+/// unreadable one may be back in a moment, so the caller can try again.
 fn check_store_identity(base_path: &Path, key: &StoreKey) -> std::io::Result<()> {
-    match crate::crypto::load_store_id(base_path).map_err(io_invalid)? {
-        Some(store_id) if store_id == key.store_id => Ok(()),
-        Some(_) => Err(io_invalid("_kdf.json belongs to a different store")),
-        None => Err(io_invalid("_kdf.json is missing")),
+    let bytes = crate::crypto::read_key_file(base_path)
+        .map_err(std::io::Error::other)?
+        .ok_or_else(|| std::io::Error::other("_kdf.json is missing"))?;
+    let file = crate::crypto::KeyFile::parse(&bytes)
+        .map_err(|error| io_invalid(format!("_kdf.json is damaged: {error}")))?;
+    if file.store_id != key.store_id {
+        return Err(io_invalid("_kdf.json belongs to a different store"));
     }
+    Ok(())
 }
 
 fn validate_manifest(key: &StoreKey, manifest: &WriteManifest) -> std::io::Result<()> {
@@ -2030,7 +2066,7 @@ fn walk_lineage(
     }
 }
 
-/// Checks the retained manifests of finished commits before a missing
+/// Checks the current history and the retained manifests of finished commits before a missing
 /// `_write.manifest` counts as a finished commit. A sync provider can replace
 /// that file between our comparison and the move into `evidence/`; the wrong
 /// bytes then have a transaction-bound name and are refused here.
@@ -2046,19 +2082,23 @@ fn audit_manifest_evidence_inner(
     validation: &mut Validation,
     enforce_cap: bool,
 ) -> std::io::Result<()> {
-    let mut primed = false;
-    let visit = |raw_name: &OsStr| {
-        if !primed {
-            primed = true;
-            // Nearly every manifest belongs to the current history. Checking
-            // that first costs one walk instead of one per manifest. A
-            // failure is reported by the checks that need the result.
-            let _ = read_bounded_regular(&objects.base_path.join(ROOT_FILE), MAX_ROOT_CIPHERTEXT)
-                .and_then(|root| decode_root(objects.key, root))
-                .and_then(|head| validate_lineage(objects, head, validation));
+    // The current history first: it must be complete whatever the evidence
+    // says, and nearly every manifest belongs to it, so this costs one walk
+    // instead of one per manifest. Before the first commit there is no root.
+    match read_bounded_regular(&objects.base_path.join(ROOT_FILE), MAX_ROOT_CIPHERTEXT) {
+        Ok(root) => {
+            let root = decode_root(objects.key, root)?;
+            validate_lineage(objects, root, validation).map_err(|error| {
+                std::io::Error::new(
+                    error.kind(),
+                    format!("the history of the current state is not complete: {error}"),
+                )
+            })?;
         }
-        audit_manifest_evidence_entry(objects, raw_name, validation)
-    };
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let visit = |raw_name: &OsStr| audit_manifest_evidence_entry(objects, raw_name, validation);
     if enforce_cap {
         objects
             .pin
@@ -3003,8 +3043,9 @@ fn publish_prepared_generation(
         pin,
     } = objects;
     let check_identity = |stage: &str| {
-        check_store_identity(base_path, key)
-            .map_err(|error| io_invalid(format!("cannot publish {stage}: {error}")))
+        check_store_identity(base_path, key).map_err(|error| {
+            std::io::Error::new(error.kind(), format!("cannot publish {stage}: {error}"))
+        })
     };
     let old_root = previous.map(|state| state.root_fingerprint.clone());
     pin.verify_at(base_path, "after generation preparation")?;
@@ -3064,7 +3105,9 @@ fn publish_prepared_generation(
         return Err(error);
     }
     if let Err(error) = check_identity("the write intent") {
-        intent.recovery_required = true;
+        if error.kind() == std::io::ErrorKind::InvalidData {
+            intent.recovery_required = true;
+        }
         return Err(error);
     }
     pin.verify_at(base_path, "before write intent publication")?;

@@ -9,6 +9,7 @@
 //! them. The collector never deletes an object: current platforms provide no
 //! race-free exclusive-mutation primitive for a physical reclaim.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -321,13 +322,24 @@ struct LiveWalk {
     anchors: Vec<FileIdentity>,
     expectations: HashMap<[u8; 16], (NodeKind, [u8; 32])>,
     protected: HashSet<[u8; 16]>,
+    given_up: Option<GivenUpHistory>,
 }
+
+/// The generations that the newest compaction cut off.
+#[derive(Clone, Copy)]
+struct GivenUpHistory {
+    lineage_id: [u8; 16],
+    last_number: u64,
+}
+
+type BatchOrder = (u8, Reverse<u64>, [u8; 16]);
 
 struct GraphWalker<'a> {
     objects: Objects<'a>,
     expectations: HashMap<[u8; 16], (NodeKind, [u8; 32])>,
     protected: HashSet<[u8; 16]>,
     validated_orphans: HashSet<[u8; 16]>,
+    given_up: Option<GivenUpHistory>,
 }
 
 fn verify_object_file_regular(path: &Path) -> std::io::Result<()> {
@@ -367,6 +379,7 @@ impl<'a> GraphWalker<'a> {
             expectations: HashMap::new(),
             protected: HashSet::new(),
             validated_orphans: HashSet::new(),
+            given_up: None,
         }
     }
 
@@ -384,6 +397,10 @@ impl<'a> GraphWalker<'a> {
         self.expectations
             .insert(reference.id, (expected, reference.digest));
         Ok(())
+    }
+
+    fn is_missing(&self, reference: &ObjectRef) -> std::io::Result<bool> {
+        backing_entry_exists(&object_path(self.objects.base_path, reference)).map(|exists| !exists)
     }
 
     fn walk_live(&mut self, reference: ObjectRef, expected: NodeKind) -> std::io::Result<()> {
@@ -431,6 +448,7 @@ impl<'a> GraphWalker<'a> {
         let mut current = first;
         let mut chain = Vec::new();
         let mut local = HashSet::new();
+        let mut origins = HashSet::new();
         let mut reached_stop = false;
         loop {
             self.expect(current, NodeKind::Generation)?;
@@ -447,13 +465,26 @@ impl<'a> GraphWalker<'a> {
                 )));
             }
             let generation = self.objects.read_generation(current)?;
+            // While a retention window was kept, garbage collection may have
+            // removed what was older than the window. What is left still
+            // names it.
+            let given_up = !protect
+                && self.given_up.is_some_and(|history| {
+                    generation.link.lineage_id == history.lineage_id
+                        && generation.link.number <= history.last_number
+                });
             for (page, kind) in index_pages(&generation) {
-                self.walk(page, kind, protect)?;
+                if !(given_up && self.is_missing(&page)?) {
+                    self.walk(page, kind, protect)?;
+                }
             }
             let link = generation.link;
 
-            if let Some(origin) = link.origin {
+            if let Some(origin) = link.origin
+                && !(given_up && self.is_missing(&origin)?)
+            {
                 self.expect(origin, NodeKind::Generation)?;
+                origins.insert(origin.id);
                 let origin = self.objects.read_generation(origin)?.link;
                 if origin.lineage_id != link.lineage_id || origin.previous.is_some() {
                     return Err(io_invalid(
@@ -478,6 +509,9 @@ impl<'a> GraphWalker<'a> {
                 // Terminates cleanly at generation 1 OR an OriginCheckpoint generation.
                 break;
             };
+            if given_up && self.is_missing(&previous)? {
+                break;
+            }
             self.expect(previous, NodeKind::Generation)?;
             let parent = self.objects.read_generation(previous)?.link;
             if parent.number.checked_add(1) != Some(link.number)
@@ -497,10 +531,34 @@ impl<'a> GraphWalker<'a> {
         }
         if protect {
             self.protected.extend(chain);
+            if reached_stop {
+                // The generations in the window name their origin, which can
+                // be older than the window. Its record stays, not its files.
+                self.protected.extend(origins);
+            }
         } else {
             self.validated_orphans.extend(chain);
         }
         Ok(())
+    }
+
+    /// Sorts an orphan before everything it refers to: generations from new to
+    /// old, then the index and the trees from the top down, then data.
+    fn batch_order(
+        &self,
+        identity: &ObjectIdentity,
+        kind: NodeKind,
+    ) -> std::io::Result<BatchOrder> {
+        let (class, height) = match kind {
+            NodeKind::Generation => {
+                let generation = self.objects.read_generation(identity.reference)?;
+                (0, generation.link.number)
+            }
+            NodeKind::Index { level, .. } => (1, u64::from(level)),
+            NodeKind::Tree { level } => (2, u64::from(level)),
+            NodeKind::Data => (3, 0),
+        };
+        Ok((class, Reverse(height), identity.reference.id))
     }
 
     fn identify_orphan(&self, identity: &ObjectIdentity) -> std::io::Result<Option<NodeKind>> {
@@ -903,6 +961,9 @@ fn scan_evidence_roots(
                 "evidence contains untrusted artifact {name:?}; preserving every object"
             )));
         }
+        if is_exchange_probe_name(&name) {
+            continue;
+        }
         let Some(kind) = evidence_kind(&name) else {
             return Err(io_invalid(format!(
                 "evidence contains unsupported or conflicted artifact {name:?}; preserving every object"
@@ -1032,6 +1093,11 @@ fn collect_live_walk_with_budget(
         return Err(io_invalid("duplicate GC anchor path"));
     }
 
+    let given_up = active_origin_checkpoint(objects, &current)?.map(|checkpoint| GivenUpHistory {
+        lineage_id: current.link.lineage_id,
+        last_number: checkpoint.prior_head_number,
+    });
+
     let mut walker = GraphWalker::new(objects);
     for generation in generation_roots {
         walker.walk_live(generation, NodeKind::Generation)?;
@@ -1075,6 +1141,7 @@ fn collect_live_walk_with_budget(
         anchors,
         expectations,
         protected,
+        given_up,
     })
 }
 
@@ -1086,10 +1153,12 @@ fn scan_with_context(objects: Objects<'_>, resume_plan_id: Option<&str>) -> std:
         anchors,
         expectations,
         protected,
+        given_up,
     } = collect_live_walk(objects, resume_plan_id)?;
     let mut walker = GraphWalker::new(objects);
     walker.expectations = expectations;
     walker.protected = protected;
+    walker.given_up = given_up;
 
     let mut inventory_hasher = Blake2s256::new();
     inventory_hasher.update(GC_INVENTORY_DIGEST_PREFIX);
@@ -1106,7 +1175,9 @@ fn scan_with_context(objects: Objects<'_>, resume_plan_id: Option<&str>) -> std:
     let mut preserved_unidentified_bytes = 0u64;
 
     let candidate_cap = gc_plan_candidate_limit();
-    let mut candidates = Vec::new();
+    // A plan that takes an object also takes every orphan that refers to it.
+    // The orphans left for the next plan are therefore still complete.
+    let mut batch = BTreeMap::new();
     let mut preserved_unidentified = Vec::new();
 
     for_each_object_streaming(
@@ -1148,8 +1219,9 @@ fn scan_with_context(objects: Objects<'_>, resume_plan_id: Option<&str>) -> std:
                         total_candidate_bytes = total_candidate_bytes
                             .checked_add(identity.ciphertext_len)
                             .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EOVERFLOW))?;
-                        if candidates.len() < candidate_cap {
-                            candidates.push(identity);
+                        batch.insert(walker.batch_order(&identity, expected)?, identity);
+                        if batch.len() > candidate_cap {
+                            batch.pop_last();
                         }
                     }
                     None => {
@@ -1175,6 +1247,9 @@ fn scan_with_context(objects: Objects<'_>, resume_plan_id: Option<&str>) -> std:
             "protected object disappeared between graph walk and streaming inventory",
         ));
     }
+
+    let mut candidates: Vec<ObjectIdentity> = batch.into_values().collect();
+    candidates.sort_by_key(|candidate| candidate.reference.id);
 
     let reachable_objects = walker.protected.len();
     drop(walker);
@@ -1721,21 +1796,29 @@ fn operation_phase(
     let quarantine_complete = read_marker(paths, key, &plan.plan_id, "quarantine")?;
     let restore_complete = read_marker(paths, key, &plan.plan_id, "restore")?;
 
+    if restore_complete {
+        // A later plan may have moved the restored objects again.
+        if backing_entry_exists(&paths.quarantine)?
+            && fs::read_dir(&paths.quarantine)?.next().is_some()
+        {
+            return Err(io_invalid(format!(
+                "GC operation {} was restored, but its quarantine is not empty; preserving every name",
+                plan.plan_id
+            )));
+        }
+        return Ok(GcOperationPhase::Restored);
+    }
+
     let mut all_quarantined = true;
     for candidate in &plan.core.candidates {
         let state = candidate_state(paths, candidate)?;
         if state != QuarantineState::Quarantined {
             all_quarantined = false;
         }
-        let valid = if restore_complete {
-            state == QuarantineState::Source
-        } else {
-            matches!(
-                state,
-                QuarantineState::Source | QuarantineState::Quarantined
-            )
-        };
-        if !valid {
+        if !matches!(
+            state,
+            QuarantineState::Source | QuarantineState::Quarantined
+        ) {
             return Err(io_invalid(format!(
                 "GC operation {} has ambiguous state {:?} for {}; preserving every name",
                 plan.plan_id,
@@ -1744,9 +1827,7 @@ fn operation_phase(
             )));
         }
     }
-    let phase = if restore_complete {
-        GcOperationPhase::Restored
-    } else if quarantine_complete && all_quarantined {
+    let phase = if quarantine_complete && all_quarantined {
         GcOperationPhase::Quarantined
     } else {
         GcOperationPhase::Incomplete

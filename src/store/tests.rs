@@ -777,6 +777,49 @@ fn pinned_commit_refuses_namespace_replacement_before_root_publication() {
 }
 
 #[test]
+fn key_file_missing_before_the_write_intent_allows_another_try() {
+    for (replacement, latches) in [(None, false), (Some(&b"damaged"[..]), true)] {
+        let directory = test_directory("commit-key-file-race");
+        fs::create_dir_all(&directory).unwrap();
+        let key = test_key();
+        let old_state = commit_index(&directory, &key, &index_with_file("old.txt"), None).unwrap();
+        let new_index = index_with_file("new.txt");
+        let key_path = directory.join("_kdf.json");
+        let key_file = fs::read(&key_path).unwrap();
+        let pin = NamespacePin::capture(&directory).unwrap();
+        let hooked_path = key_path.clone();
+        let hook = namespace_test_hook::Guard::arm("after generation preparation", move || {
+            fs::remove_file(&hooked_path).unwrap();
+            if let Some(bytes) = replacement {
+                fs::write(&hooked_path, bytes).unwrap();
+            }
+        });
+        let commit_new = || {
+            commit(
+                objects_of(&directory, &key, &pin),
+                &new_index,
+                &BTreeMap::new(),
+                Some(&old_state),
+            )
+        };
+        let failure = commit_new().unwrap_err();
+        drop(hook);
+        assert_eq!(failure.recovery_required, latches, "{}", failure.error);
+        assert_eq!(
+            failure.error.kind() == std::io::ErrorKind::InvalidData,
+            latches
+        );
+        assert!(!directory.join(WRITE_MANIFEST).exists());
+
+        fs::write(&key_path, key_file).unwrap();
+        commit_new().unwrap();
+        assert_eq!(load(&directory, &key).unwrap().0, new_index);
+        drop(pin);
+        fs::remove_dir_all(directory).unwrap();
+    }
+}
+
+#[test]
 fn pinned_commit_latches_replacement_at_manifest_last_boundary() {
     let directory = test_directory("pinned-commit-manifest-last-race");
     fs::create_dir_all(&directory).unwrap();
@@ -1231,6 +1274,16 @@ fn completed_update_manifest_requires_exact_displaced_root_evidence() {
     fs::remove_dir_all(directory).unwrap();
 }
 
+fn assert_history_misses(error: &std::io::Error, generation: &CommitState) {
+    let name = object_name(&generation.generation.id);
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "the history of the current state is not complete: immutable object {name} is missing"
+        )
+    );
+}
+
 #[test]
 fn completed_update_manifest_requires_complete_displaced_generation() {
     let directory = test_directory("completed-manifest-old-generation");
@@ -1278,12 +1331,7 @@ fn completed_update_manifest_requires_complete_displaced_generation() {
     );
 
     let error = recover(&directory, &key).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("displaced-root evidence for completed manifest evidence"),
-        "{error}"
-    );
+    assert_history_misses(&error, &old_state);
     assert!(!old_generation.exists());
 
     fs::remove_dir_all(directory).unwrap();
@@ -1345,12 +1393,7 @@ fn completed_update_manifest_requires_complete_displaced_ancestry() {
     );
 
     let error = recover(&directory, &key).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("displaced-root evidence for completed manifest evidence"),
-        "{error}"
-    );
+    assert_history_misses(&error, &first);
     assert!(
         !first_generation.exists(),
         "the failed audit must not fabricate missing ancestry"
@@ -1490,12 +1533,7 @@ fn pending_manifest_fails_first_recovery_when_displaced_lineage_is_missing() {
     );
 
     let error = recover(&directory, &key).unwrap_err();
-    assert!(
-        error.to_string().contains(
-            "pending write intent does not retain its complete authenticated old-generation lineage"
-        ),
-        "{error}"
-    );
+    assert_history_misses(&error, &old_state);
     assert_eq!(
         fs::read(directory.join(ROOT_FILE)).unwrap(),
         visible_root,

@@ -1298,35 +1298,61 @@ fn collect_local_committed_generations(
     current: &CommitState,
 ) -> std::io::Result<HashSet<ObjectRef>> {
     let mut committed = HashSet::new();
-    let mut reference = current.generation;
-    let mut expected_number = current.number();
+    let mut history = LocalHistory::new(objects, current.generation, current.link.clone());
     loop {
-        if !committed.insert(reference) {
+        if !committed.insert(history.reference) {
             return Err(io_invalid("committed generation chain contains a cycle"));
         }
-        let record = objects.read_generation(reference)?.link;
-        if record.number != expected_number || record.lineage_id != current.link.lineage_id {
+        if !history.step_back()? {
+            return Ok(committed);
+        }
+    }
+}
+
+/// Walks from one generation to the ones before it, also past checkpoints, as
+/// far as this store still has them.
+struct LocalHistory<'a> {
+    objects: Objects<'a>,
+    reference: ObjectRef,
+    link: GenerationLink,
+    /// Nothing before a checkpoint is needed, so garbage collection may have
+    /// removed any of it. After a checkpoint every generation must be there.
+    past_checkpoint: bool,
+}
+
+impl<'a> LocalHistory<'a> {
+    fn new(objects: Objects<'a>, reference: ObjectRef, link: GenerationLink) -> Self {
+        Self {
+            objects,
+            reference,
+            link,
+            past_checkpoint: false,
+        }
+    }
+
+    /// Goes to the generation before this one; `false` if there is none left.
+    fn step_back(&mut self) -> std::io::Result<bool> {
+        let (reference, number) = match (&self.link.previous, &self.link.checkpoint) {
+            (Some(previous), _) => (*previous, self.link.number.checked_sub(1)),
+            (None, Some(checkpoint)) => {
+                self.past_checkpoint = true;
+                (checkpoint.prior_head, Some(checkpoint.prior_head_number))
+            }
+            (None, None) => return Ok(false),
+        };
+        if self.past_checkpoint && !self.objects.pin.object_exists(&reference)? {
+            return Ok(false);
+        }
+        let link = self.objects.read_generation(reference)?.link;
+        if Some(link.number) != number || link.lineage_id != self.link.lineage_id {
             return Err(io_invalid(
                 "committed generation chain has inconsistent lineage metadata",
             ));
         }
-        if let Some(prev) = record.previous {
-            expected_number = record
-                .number
-                .checked_sub(1)
-                .ok_or_else(|| io_invalid("generation number underflow"))?;
-            reference = prev;
-        } else if let Some(ckpt) = record.checkpoint {
-            if !objects.pin.object_exists(&ckpt.prior_head)? {
-                break;
-            }
-            expected_number = ckpt.prior_head_number;
-            reference = ckpt.prior_head;
-        } else {
-            break;
-        }
+        self.reference = reference;
+        self.link = link;
+        Ok(true)
     }
-    Ok(committed)
 }
 
 /// Scans `<ns>/evidence/` without cap enforcement and extracts all completed,
@@ -1356,14 +1382,8 @@ fn collect_foldable_transactions(
                 "evidence directory contains untrusted artifact {name:?}; refusing to fold"
             )));
         }
-        if let Some(rest) = name.strip_prefix("exchange-probe-")
-            && let Some(hex_part) = rest.strip_suffix("-a").or_else(|| rest.strip_suffix("-b"))
-            && from_hex::<16>(hex_part).is_some()
-        {
-            let bytes = namespace_pin.read_evidence_file(raw_name, 6)?;
-            if bytes == b"first" || bytes == b"second" {
-                return Ok(());
-            }
+        if is_exchange_probe_name(name) {
+            return Ok(());
         }
         let Some(rest) = name.strip_prefix("normal-") else {
             return Err(io_invalid(format!(
@@ -2024,6 +2044,23 @@ pub(super) fn audit_ledger_for_gc(
     audit_ledger_inner(objects, &mut Some(budget), true)
 }
 
+/// The size limit of a file that a fold stages in `ledger/`, or `None` for a
+/// name that no fold writes.
+fn staged_file_limit(name: &str) -> Option<u64> {
+    if parse_ledger_ready_name(name, LEDGER_TIP_READY_PREFIX).is_some() {
+        return Some(MAX_LEDGER_TIP_CIPHERTEXT);
+    }
+    if parse_ledger_ready_name(name, LEDGER_MANIFEST_READY_PREFIX).is_some() {
+        return Some(MAX_LEDGER_MANIFEST_CIPHERTEXT);
+    }
+    let (stem, nonce) = name
+        .strip_prefix("_z3-ledger-archived-")?
+        .strip_suffix(".ready")?
+        .rsplit_once('-')?;
+    (parse_segment_stem(stem).is_some() && from_hex::<16>(nonce).is_some())
+        .then_some(MAX_LEDGER_ARCHIVED_MARKER_CIPHERTEXT)
+}
+
 fn audit_ledger_inner(
     objects: Objects,
     budget: &mut Option<&mut gc::GcScanBudget>,
@@ -2120,36 +2157,16 @@ fn audit_ledger_inner(
                 tip = Some(decoded);
             }
             _ => {
-                if parse_ledger_ready_name(&name, LEDGER_TIP_READY_PREFIX).is_some() {
-                    let (id, bytes) =
-                        gc::file_identity(base_path, &path, MAX_LEDGER_TIP_CIPHERTEXT)?;
-                    decode_ledger_tip(key, bytes)?;
-                    if collect_anchors {
-                        anchors.push(id);
-                    }
-                } else if parse_ledger_ready_name(&name, LEDGER_MANIFEST_READY_PREFIX).is_some() {
-                    let (id, bytes) =
-                        gc::file_identity(base_path, &path, MAX_LEDGER_MANIFEST_CIPHERTEXT)?;
-                    decode_ledger_manifest(key, bytes)?;
-                    if collect_anchors {
-                        anchors.push(id);
-                    }
-                } else if let Some(rest) = name.strip_prefix("_z3-ledger-archived-")
-                    && let Some(inner) = rest.strip_suffix(".ready")
-                    && let Some((stem_part, nonce_part)) = inner.rsplit_once('-')
-                    && let Some((seq, seg_id)) = parse_segment_stem(stem_part)
-                    && from_hex::<16>(nonce_part).is_some()
-                {
-                    let (id, bytes) =
-                        gc::file_identity(base_path, &path, MAX_LEDGER_ARCHIVED_MARKER_CIPHERTEXT)?;
-                    decode_archived_marker(key, seq, &seg_id, bytes)?;
-                    if collect_anchors {
-                        anchors.push(id);
-                    }
-                } else {
+                let Some(max_len) = staged_file_limit(&name) else {
                     return Err(io_invalid(format!(
                         "ledger directory contains unexpected entry {name:?}; preserving it"
                     )));
+                };
+                // Without a ledger manifest nothing refers to a staged file.
+                // It may be half written, so its content is not checked.
+                let (id, _) = gc::file_identity(base_path, &path, max_len)?;
+                if collect_anchors {
+                    anchors.push(id);
                 }
             }
         }
@@ -2338,21 +2355,9 @@ fn audit_ledger_inner(
         }
     }
 
-    // Any unreferenced segment (pre-intent crash leftover) must still authenticate cleanly.
-    for (stem, (seq, seg_id, seg_path)) in &segment_files_by_stem {
-        if committed_stems.contains(stem) {
-            continue;
-        }
-        let seg_bytes = read_bounded_regular(seg_path, MAX_LEDGER_SEGMENT_CIPHERTEXT)?;
-        let seg = decode_ledger_segment(key, *seq, seg_id, seg_bytes)?;
-        if let Some(tip_val) = &tip
-            && seg.lineage_id != tip_val.lineage_id
-        {
-            return Err(io_invalid(format!(
-                "unreferenced ledger segment {stem}.age belongs to a different lineage"
-            )));
-        }
-    }
+    // A segment that the chain does not name was written by an interrupted
+    // fold. It may be incomplete and proves nothing, so it is left alone. If
+    // files had already moved to its archive, the check below refuses.
 
     // 3. Audit `ledger/archive/` directory names.
     if has_archive_dir {
@@ -2495,6 +2500,26 @@ pub(crate) fn check_behind_remotes(
     Ok(())
 }
 
+/// Refuses a window that starts above the generation a remote stopped at.
+/// `check_behind_remotes` only counts generations, but the window also ends at
+/// the compaction before.
+fn check_window_covers_remotes(
+    current_number: u64,
+    window: &RetainedPriorWindow,
+    synced_remotes: &[crate::remote::state::TrackedHead],
+) -> std::io::Result<()> {
+    for head in synced_remotes {
+        let (remote_name, synced) = (&head.remote, head.synced.number);
+        if synced < current_number && synced < window.floor_number {
+            return Err(io_invalid(format!(
+                "remote '{remote_name}' was last synced at generation {synced}, but after an earlier compaction this one can only keep generations from {} on; run 'zdrive remote push {remote_name}' first (or pass --allow-behind-remote)",
+                window.floor_number
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn walk_retention_floor(
     objects: Objects,
     head_ref: ObjectRef,
@@ -2533,11 +2558,13 @@ fn walk_retention_floor(
 }
 
 /// Makes `current` an origin checkpoint unless it is one already, and returns
-/// which of the generations before it stay available.
+/// which of the generations before it stay available. Changes nothing if those
+/// would not be enough for the next push to one of `synced_remotes`.
 fn ensure_checkpoint(
     objects: Objects,
     current: CommitState,
     keep_generations: u64,
+    synced_remotes: &[crate::remote::state::TrackedHead],
 ) -> std::io::Result<(CommitState, bool, Option<RetainedPriorWindow>)> {
     let existing = current.link.checkpoint.clone();
     let created = existing.is_none();
@@ -2554,13 +2581,15 @@ fn ensure_checkpoint(
                 checkpoint.prior_head_number
             )));
         }
-        Some(walk_retention_floor(
+        let window = walk_retention_floor(
             objects,
             checkpoint.prior_head,
             checkpoint.prior_head_number,
             checkpoint.prior_origin_number,
             keep_generations,
-        )?)
+        )?;
+        check_window_covers_remotes(current.number(), &window, synced_remotes)?;
+        Some(window)
     };
     if !created {
         return Ok((current, false, window));
@@ -2652,18 +2681,20 @@ pub(crate) fn compact(
     let (_, current) = load(objects).map_err(|e| e.to_string())?;
 
     // Remote-safety preflight (pure local read of XDG state; zero network calls).
-    if !options.evidence_only && !options.allow_behind_remote {
+    let synced_remotes = if options.evidence_only || options.allow_behind_remote {
+        Vec::new()
+    } else {
         let canonical = fs::canonicalize(base_path)
             .map_err(|e| format!("canonicalize store path for remote preflight: {e}"))?;
-        let synced_remotes = crate::remote::state::synced_heads_for_store(&canonical)?;
-        check_behind_remotes(current.number(), options.keep_generations, &synced_remotes)?;
-    }
+        crate::remote::state::synced_heads_for_store(&canonical)?
+    };
+    check_behind_remotes(current.number(), options.keep_generations, &synced_remotes)?;
 
     let (current, checkpoint_created, retained_prior_window) = if options.evidence_only {
         (current, false, None)
     } else {
         let (current, created, window) =
-            ensure_checkpoint(objects, current, options.keep_generations)
+            ensure_checkpoint(objects, current, options.keep_generations, &synced_remotes)
                 .map_err(|e| e.to_string())?;
         (current, created, Some(window))
     };

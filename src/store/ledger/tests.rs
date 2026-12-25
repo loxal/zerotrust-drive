@@ -774,3 +774,142 @@ fn every_compaction_checkpoint_recovers_and_converges() {
 
     fs::remove_dir_all(base).unwrap();
 }
+
+/// A power cut can leave any part of a file that was not synced yet.
+#[test]
+fn half_written_files_of_an_interrupted_fold_do_not_stop_the_store() {
+    let (dir, key) = setup_store("fold-torn");
+    let index = index_with_content(&dir, &key, "doc.txt", b"gen1");
+    let first = commit_index(&dir, &key, &index, None).unwrap();
+    assert_eq!(
+        fold_batch(&dir, &key, &first).unwrap().folded_transactions,
+        1
+    );
+    let index = index_with_content(&dir, &key, "doc.txt", b"gen2");
+    let second = commit_index(&dir, &key, &index, Some(&first)).unwrap();
+
+    let namespace = namespace_directory(&dir);
+    let ledger = namespace.join(LEDGER_DIRECTORY);
+    let evidence = namespace.join(EVIDENCE_DIRECTORY);
+    let nonce = "ab".repeat(16);
+    let stem = segment_stem(2, &[0xab; 16]);
+    let torn = [
+        ledger.join(format!("{LEDGER_TIP_READY_PREFIX}{nonce}.ready")),
+        ledger.join(format!("{LEDGER_MANIFEST_READY_PREFIX}{nonce}.ready")),
+        ledger.join(format!("_z3-ledger-archived-{stem}-{nonce}.ready")),
+        ledger
+            .join(LEDGER_SEGMENTS_DIRECTORY)
+            .join(format!("{stem}.age")),
+        evidence.join(format!("exchange-probe-{nonce}-a")),
+        evidence.join(format!("exchange-probe-{nonce}-b")),
+    ];
+    for (path, bytes) in torn
+        .iter()
+        .zip([&b"torn"[..], b"", b"torn", b"torn", b"fi", b""])
+    {
+        fs::write(path, bytes).unwrap();
+    }
+
+    recover(&dir, &key).unwrap();
+    gc::gc_preview(&dir, PASSPHRASE).unwrap();
+    assert_eq!(
+        fold_batch(&dir, &key, &second).unwrap().folded_transactions,
+        1
+    );
+    recover(&dir, &key).unwrap();
+    assert!(torn.iter().all(|path| path.exists()));
+
+    let unknown = ledger.join(format!("{LEDGER_TIP_READY_PREFIX}{nonce}.ready 2"));
+    fs::write(&unknown, b"torn").unwrap();
+    recover(&dir, &key).unwrap_err();
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A fold empties `evidence/`, but the history must still be complete.
+#[test]
+fn a_missing_older_generation_is_reported_without_any_evidence_left() {
+    let (dir, key) = setup_store("missing-history");
+    let mut states: Vec<CommitState> = Vec::new();
+    for bytes in [b"gen1", b"gen2", b"gen3"] {
+        let index = index_with_content(&dir, &key, "doc.txt", bytes);
+        states.push(commit_index(&dir, &key, &index, states.last()).unwrap());
+    }
+    fold_batch(&dir, &key, &states[2]).unwrap();
+    let evidence = namespace_directory(&dir).join(EVIDENCE_DIRECTORY);
+    assert_eq!(fs::read_dir(&evidence).unwrap().count(), 0);
+    recover(&dir, &key).unwrap();
+
+    fs::remove_file(object_path(&dir, &states[0].generation)).unwrap();
+    let error = recover(&dir, &key).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(&object_name(&states[0].generation.id)),
+        "{error}"
+    );
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// The window ends at the compaction before, so a remote that stopped even
+/// earlier needs a push first, however many generations are asked for.
+#[test]
+fn a_second_compaction_refuses_to_strand_a_remote() {
+    use crate::remote::state::{SyncedHead, TrackedHead};
+
+    let (dir, key) = setup_store("stranded-remote");
+    let mut state = None;
+    let mut commit_next = |bytes: &[u8]| {
+        let index = index_with_content(&dir, &key, "doc.txt", bytes);
+        let next = commit_index(&dir, &key, &index, state.as_ref()).unwrap();
+        state = Some(next.clone());
+        next
+    };
+    for bytes in [b"gen1", b"gen2", b"gen3"] {
+        commit_next(bytes);
+    }
+    let options = CompactOptions {
+        keep_generations: 2,
+        evidence_only: false,
+        allow_behind_remote: false,
+    };
+    assert_eq!(
+        compact(&dir, PASSPHRASE, options).unwrap().head_generation,
+        4
+    );
+    let index = index_with_content(&dir, &key, "doc.txt", b"gen5");
+    let head = commit_index(&dir, &key, &index, Some(&load(&dir, &key).unwrap().1)).unwrap();
+    assert_eq!(head.number(), 5);
+
+    let remote_at = |number| {
+        [TrackedHead {
+            remote: "origin".to_string(),
+            synced: SyncedHead {
+                number,
+                generation: "00".repeat(48),
+                record: "record".to_string(),
+                record_md5: None,
+                encrypted_dir: dir.to_string_lossy().into_owned(),
+                unix_seconds: 1,
+            },
+            unconfirmed_push: false,
+        }]
+    };
+    let checkpoint = |remotes: &[TrackedHead]| {
+        with_objects(&dir, &key, |objects| {
+            ensure_checkpoint(objects, head.clone(), 100, remotes)
+        })
+    };
+    check_behind_remotes(5, 100, &remote_at(3)).unwrap();
+    let root = fs::read(dir.join(ROOT_FILE)).unwrap();
+    let error = checkpoint(&remote_at(3)).unwrap_err().to_string();
+    assert!(error.contains("zdrive remote push origin"), "{error}");
+    assert_eq!(fs::read(dir.join(ROOT_FILE)).unwrap(), root);
+
+    let (_, created, window) = checkpoint(&remote_at(4)).unwrap();
+    assert!(created);
+    assert_eq!(window.unwrap().floor_number, 4);
+
+    fs::remove_dir_all(dir).unwrap();
+}

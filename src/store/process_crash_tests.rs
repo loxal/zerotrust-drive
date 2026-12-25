@@ -4,8 +4,7 @@
 //!
 //! These tests prove behavior across a userspace process SIGKILL. They do not
 //! simulate power loss, torn writes, controller caches, or storage-provider
-//! reordering. On macOS they exercise Rust's current `File::sync_all` path, not
-//! `F_FULLFSYNC`. Run the ignored platform tests with an explicit path on the
+//! reordering. Run the ignored platform tests with an explicit path on the
 //! filesystem under test:
 //!
 //! ```fish

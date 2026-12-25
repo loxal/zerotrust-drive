@@ -1061,7 +1061,7 @@ fn origin_checkpoint_compaction_reclaims_prior_generations_and_honors_keep_gener
         state = next;
     }
 
-    // Compact with keep_generations: 3 -> retains gens 8, 9, 10; gens 1..=7 become candidates!
+    // Compact with keep_generations: 3 -> retains gens 8, 9, 10; gens 2..=7 become candidates.
     let report_keep = ledger::compact(
         &directory,
         PASSPHRASE,
@@ -1077,14 +1077,15 @@ fn origin_checkpoint_compaction_reclaims_prior_generations_and_honors_keep_gener
     assert_eq!(report_keep.retained_prior_window, Some((8, 10)));
 
     let preview_keep = gc_preview(&directory, PASSPHRASE).unwrap();
-    for g in &gen_refs[..7] {
+    for g in &gen_refs[1..7] {
         assert!(
             preview_keep.candidate_names.contains(&object_name(&g.id)),
             "generation {} should be a candidate with keep_generations=3",
             object_name(&g.id)
         );
     }
-    for g in &gen_refs[7..10] {
+    // Every later generation names the first one, so its record stays too.
+    for g in gen_refs[..1].iter().chain(&gen_refs[7..10]) {
         assert!(
             !preview_keep.candidate_names.contains(&object_name(&g.id)),
             "retained generation {} must stay protected with keep_generations=3",
@@ -1168,6 +1169,144 @@ fn origin_checkpoint_compaction_reclaims_prior_generations_and_honors_keep_gener
     assert_eq!(ckpt2.genesis_origin, gen_refs[0]);
     assert_eq!(ckpt2.prior_origin, loaded_state.generation);
     assert_eq!(ckpt2.prior_origin_number, 11);
+
+    fs::remove_dir_all(directory).unwrap();
+}
+
+/// Generation 1 is what `create_store` commits. Every later one changes a file
+/// that has two chunks and a tree node.
+fn commit_history(directory: &Path, key: &StoreKey, last: u64) -> Vec<CommitState> {
+    let mut states = vec![load(directory, key).unwrap().1];
+    for number in 2..=last {
+        let zeros = FileContent::Zeros;
+        let bytes = [number as u8; 300];
+        let (content, size) = write_file_range(directory, key, &zeros, 0, 0, &bytes).unwrap();
+        let second = CHUNK_SIZE as u64;
+        let (content, size) =
+            write_file_range(directory, key, &content, size, second, &bytes).unwrap();
+        let index = index_with_files(&[("history.bin", &content, size)]);
+        states.push(commit_index(directory, key, &index, states.last()).unwrap());
+    }
+    states
+}
+
+fn compact_keeping(directory: &Path, keep_generations: u64) -> ledger::CompactReport {
+    let options = ledger::CompactOptions {
+        keep_generations,
+        evidence_only: false,
+        allow_behind_remote: false,
+    };
+    ledger::compact(directory, PASSPHRASE, options).unwrap()
+}
+
+/// Quarantines one plan and frees its space the documented way.
+fn collect_once(directory: &Path) -> GcPreview {
+    let plan = gc_preview(directory, PASSPHRASE).unwrap();
+    gc_quarantine(directory, PASSPHRASE, &plan.plan_id).unwrap();
+    let paths = operation_paths(directory, &plan.plan_id).unwrap();
+    fs::remove_dir_all(paths.operation).unwrap();
+    plan
+}
+
+/// Whatever garbage collection removed, the store must still open, commit and
+/// fold its evidence.
+fn assert_store_works(directory: &Path, key: &StoreKey) {
+    crate::store::testing::recover(directory, key).unwrap();
+    let (_, state) = load(directory, key).unwrap();
+    commit_index(directory, key, &index_with_file("later"), Some(&state)).unwrap();
+    let options = ledger::CompactOptions {
+        keep_generations: 0,
+        evidence_only: true,
+        allow_behind_remote: false,
+    };
+    let folded = ledger::compact(directory, PASSPHRASE, options).unwrap();
+    assert!(folded.folded_transactions > 0);
+    crate::store::testing::recover(directory, key).unwrap();
+}
+
+#[test]
+fn every_batch_of_a_long_history_leaves_a_store_that_can_go_on() {
+    let (directory, key, _) = create_store("connected-batches");
+    let history = commit_history(&directory, &key, 9);
+    compact_keeping(&directory, 0);
+    let _cap = gc_plan_candidate_limit_override::Guard::set(5);
+
+    let mut left = gc_preview(&directory, PASSPHRASE)
+        .unwrap()
+        .total_candidate_objects;
+    assert!(left > 4 * 5, "the history must not fit into a few batches");
+    while left > 0 {
+        let plan = collect_once(&directory);
+        assert_eq!(plan.total_candidate_objects, left);
+        left -= plan.candidate_objects as u64;
+        // The commit in here replaces an index page and a generation record,
+        // but both are still named by the history that is left alone.
+        let trial = test_directory("connected-batches-trial");
+        copy_directory(&directory, &trial);
+        assert_store_works(&trial, &key);
+        fs::remove_dir_all(trial).unwrap();
+    }
+    for old in &history[..history.len() - 1] {
+        assert!(!object_path(&directory, &old.generation).exists());
+    }
+
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn garbage_collection_keeps_a_retention_window_usable() {
+    let (directory, key, _) = create_store("window-collection");
+    let history = commit_history(&directory, &key, 8);
+    let report = compact_keeping(&directory, 3);
+    assert_eq!(report.retained_prior_window, Some((6, 8)));
+
+    assert!(collect_once(&directory).candidate_objects > 0);
+    let exists = |state: &CommitState| object_path(&directory, &state.generation).exists();
+    let kept: Vec<u64> = history
+        .iter()
+        .filter(|state| exists(state))
+        .map(CommitState::number)
+        .collect();
+    assert_eq!(kept, [1, 6, 7, 8]);
+
+    assert_store_works(&directory, &key);
+    let next = gc_preview(&directory, PASSPHRASE).unwrap();
+    assert_eq!(next.total_candidate_objects, 0);
+
+    // The next compaction gives up the old window with the first record.
+    compact_keeping(&directory, 0);
+    collect_once(&directory);
+    assert!(!history.iter().any(exists));
+    assert_store_works(&directory, &key);
+
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn a_restored_plan_does_not_block_plans_that_move_its_objects_again() {
+    let (directory, key, _, first) = quarantined_store("restored-again");
+    assert_eq!(gc_restore(&directory, PASSPHRASE, &first).unwrap(), 1);
+
+    let second = gc_preview(&directory, PASSPHRASE).unwrap();
+    assert_ne!(second.plan_id, first);
+    gc_quarantine(&directory, PASSPHRASE, &second.plan_id).unwrap();
+    let empty = gc_preview(&directory, PASSPHRASE).unwrap();
+    assert_eq!(empty.total_candidate_objects, 0);
+    assert_eq!(
+        gc_restore(&directory, PASSPHRASE, &second.plan_id).unwrap(),
+        1
+    );
+
+    // Even when the objects are gone for good, the first plan is history.
+    collect_once(&directory);
+    let empty = gc_preview(&directory, PASSPHRASE).unwrap();
+    assert_eq!(empty.total_candidate_objects, 0);
+    assert_store_works(&directory, &key);
+
+    // A restored plan with something in its quarantine is still refused.
+    let quarantine = operation_paths(&directory, &first).unwrap().quarantine;
+    fs::write(quarantine.join(object_name(&[3; 16])), b"unexpected").unwrap();
+    gc_preview(&directory, PASSPHRASE).unwrap_err();
 
     fs::remove_dir_all(directory).unwrap();
 }
