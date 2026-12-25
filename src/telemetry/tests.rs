@@ -80,8 +80,8 @@ fn records_round_trip_through_private_jsonl_files() {
         "rate_limit",
         Duration::from_millis(1500),
     );
-    telemetry.duration("v2.commit", Duration::from_millis(7));
-    telemetry.counter("v2.objects_written", 3);
+    telemetry.duration("store.commit", Duration::from_millis(7));
+    telemetry.counter("store.objects_written", 3);
     telemetry.event(
         Level::Standard,
         "remote.online",
@@ -156,8 +156,8 @@ fn records_round_trip_through_private_jsonl_files() {
         snapshot["retries"]["list"]["rate_limit"]["backoff_ms"],
         1500
     );
-    assert_eq!(snapshot["durations"]["v2.commit"]["n"], 1);
-    assert_eq!(snapshot["counters"]["v2.objects_written"], 3);
+    assert_eq!(snapshot["durations"]["store.commit"]["n"], 1);
+    assert_eq!(snapshot["counters"]["store.objects_written"], 3);
     assert_eq!(snapshot["drops"], 0);
     assert_eq!(snapshot["write_errors"], 0);
     assert!(snapshot["rusage"]["max_rss_bytes"].as_u64().unwrap() > 1 << 20);
@@ -250,8 +250,8 @@ fn off_writes_nothing() {
     telemetry.remote_request(RequestClass::Get, Some(500), Duration::from_secs(1), 1);
     telemetry.retry(RequestClass::Get, "server", Duration::from_secs(1));
     telemetry.event(Level::Off, "remote.offline", &[]);
-    telemetry.duration("v2.commit", Duration::from_secs(1));
-    telemetry.counter("v2.objects_written", 1);
+    telemetry.duration("store.commit", Duration::from_secs(1));
+    telemetry.counter("store.objects_written", 1);
     telemetry.snapshot();
     telemetry.stop("exit", 0);
     assert!(!telemetry.state_dir().join(DIR_NAME).exists());
@@ -260,8 +260,8 @@ fn off_writes_nothing() {
     assert_eq!(level(), Level::Off);
     fuse_op(FuseOp::Read, Duration::from_secs(1), Some(libc::EIO));
     event(Level::Off, "remote.offline", &[]);
-    duration("v2.commit", Duration::from_secs(1));
-    counter("v2.objects_written", 1);
+    duration("store.commit", Duration::from_secs(1));
+    counter("store.objects_written", 1);
     flush();
     session.stop("exit", 0);
     assert!(session.raw_bytes().is_empty());
@@ -949,7 +949,6 @@ fn no_name_path_or_content_reaches_telemetry() {
     let env = Env::new();
     let mut store = Store::create_in(
         TestDir::new(CANARY),
-        crate::remote::config::test_kdf(),
         &[(&format!("{CANARY}.txt"), content(7, 2_000))],
     );
     assert!(store.dir.path().to_string_lossy().contains(CANARY));

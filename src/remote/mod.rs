@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
 
-//! Native cloud replication of v2 stores through a provider REST API.
+//! Native cloud replication of stores through a provider REST API.
 //!
 //! The remote holds exact copies of the local store's immutable `.z2`
 //! ciphertext objects, grouped into append-only packs, plus append-only

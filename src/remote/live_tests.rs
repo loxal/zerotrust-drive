@@ -306,7 +306,7 @@ fn live_round_trip_leaves_google_only_ciphertext() {
 
     let (dir, base, state) = empty_replica("live-replica");
     assert!(live.run(Action::Pull, &base, &state).unwrap().healthy);
-    let replica = Store::open(dir, origin.key);
+    let replica = Store::open(dir, &origin.key);
     assert_eq!(replica.contents(), origin.contents());
     assert!(live.run(Action::Pull, &base, &state).unwrap().healthy);
 
@@ -341,7 +341,7 @@ fn live_diverged_writer_is_refused_and_records_survive() {
     live.run(Action::Push, &origin.base, &origin_state).unwrap();
     let (dir, base, state) = empty_replica("live-writers-replica");
     live.run(Action::Pull, &base, &state).unwrap();
-    let mut replica = Store::open(dir, origin.key);
+    let mut replica = Store::open(dir, &origin.key);
 
     origin.write("a.txt", content(6, 10));
     replica.write("a.txt", content(7, 10));

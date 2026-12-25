@@ -1,19 +1,19 @@
 // SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
 
-//! Version 2 immutable-object storage.
+//! The encrypted store, described in `docs/store-format-v3.md`.
 //!
-//! V2 never overwrites a referenced data object. Files are sparse radix trees
-//! of immutable authenticated chunks; metadata indexes and generation records
-//! are immutable objects too. `_root.age` is the only mutable visibility
-//! pointer and is atomically switched after every referenced object is durable.
+//! Objects are immutable. Large files are sparse trees of authenticated
+//! chunks, the index is a tree of pages, and every commit adds a generation
+//! record. `_root.age` is the only mutable pointer and is switched atomically
+//! after everything it reaches is durable.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -25,33 +25,40 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 use blake2::{Blake2s256, Digest};
-use serde::{Deserialize, Serialize};
 
 use crate::crypto::{
-    CIPHERTEXT_OVERHEAD, RecoveryFingerprint, ciphertext_bytes_fingerprint, decrypt_bytes_owned,
-    encrypt_bytes, exact_fingerprint,
+    CIPHERTEXT_OVERHEAD, RecoveryFingerprint, StoreKey, ciphertext_bytes_fingerprint,
+    decrypt_bytes_owned, encrypt_bytes,
 };
 use crate::fault::{self, DurabilityEvent};
-use crate::fs::{
-    DiskIndex, backing_entry_exists, ensure_no_head_siblings, read_bounded_backing_file,
-    validate_disk_index, validate_reachable_files_with_cache, validate_reachable_files_with_pin,
-};
+use crate::fs::{backing_entry_exists, ensure_no_head_siblings, read_bounded_backing_file};
 use crate::storage::{AccessIntent, RelativeStorePath, StoreRoot};
 
+mod content;
 mod gc;
+mod graph;
+mod index;
 pub(crate) mod ledger;
 pub(crate) mod replica;
+mod wire;
+pub(crate) use content::{
+    DirtyChunkUpdate, FileContent, ReadCache, ValidatedObjectCache, read_range, write_chunks,
+};
 pub(crate) use gc::{gc_preview, gc_quarantine, gc_restore};
+pub(crate) use graph::{NodeKind, decode_children};
+pub(crate) use index::{FileIndex, InodeEntry, InodeKind};
+use index::{IndexRoot, PageMap};
 pub(crate) use ledger::{CompactOptions, compact};
+use wire::{Wire, wire_struct};
 
 pub(crate) const ROOT_FILE: &str = "_root.age";
 pub(crate) const WRITE_MANIFEST: &str = "_write.manifest";
-pub(crate) const OBJECT_DIRECTORY: &str = "_zdrive-v2";
+pub(crate) const OBJECT_DIRECTORY: &str = "_zdrive-v3";
 pub(crate) const CHUNK_SIZE: usize = 4 * 1024 * 1024;
 /// Hard cap for one cached FUSE read response. This matches fuser 0.17's
 /// maximum request buffer and stays independent of the complete file size.
 pub(crate) const MAX_FUSE_READ_SIZE: usize = 16 * 1024 * 1024;
-pub(crate) const FORMAT_VERSION: u32 = 2;
+pub(crate) const FORMAT_VERSION: u32 = 3;
 
 pub(crate) const fn platform_supports_atomic_exchange() -> bool {
     cfg!(any(target_os = "linux", target_os = "macos"))
@@ -123,26 +130,24 @@ fn probe_atomic_exchange_internal(
 
 pub(crate) const OBJECTS_DIRECTORY: &str = "objects";
 pub(crate) const EVIDENCE_DIRECTORY: &str = "evidence";
-const ROOT_MAGIC: &str = "zerotrust-drive-v2-root";
-pub(crate) const ROOT_READY_PREFIX: &str = "_z2-head-";
-pub(crate) const MANIFEST_READY_PREFIX: &str = "_z2-manifest-";
-const MANIFEST_VERSION: u32 = 1;
-const TREE_FANOUT: u64 = 256;
-const MAX_TREE_HEIGHT: u8 = 7;
-const MAX_INDEX_CIPHERTEXT: u64 = 64 * 1024 * 1024;
+pub(crate) const ROOT_READY_PREFIX: &str = "_z3-head-";
+pub(crate) const MANIFEST_READY_PREFIX: &str = "_z3-manifest-";
+/// Bound of an index page before encryption.
+const MAX_INDEX_PAGE: u64 = 256 * 1024;
+/// The largest object is a full data chunk.
+pub(crate) const MAX_OBJECT_CIPHERTEXT: u64 = CHUNK_SIZE as u64 + CIPHERTEXT_OVERHEAD;
+const OBJECT_SUFFIX: &str = ".z3";
+/// Bound of every other metadata object before encryption.
 const MAX_METADATA_OBJECT: u64 = 64 * 1024;
 pub(crate) const MAX_ROOT_CIPHERTEXT: u64 = MAX_METADATA_OBJECT + CIPHERTEXT_OVERHEAD;
 const MAX_MANIFEST_CIPHERTEXT: u64 = 256 * 1024;
 const MAX_EVIDENCE_ENTRIES: usize = 250_000;
 const MAX_VALIDATED_OBJECT_CACHE_ENTRIES: usize = 131_072;
 const MAX_VALIDATED_GENERATIONS_CACHE: usize = 131_072;
-/// Maximum authenticated plaintext data chunks retained in a mount's v2 read
-/// cache (4 x 4 MiB = 16 MiB worst case, inside the bounded-memory budget).
+/// Most data chunks in a mount's read cache (4 x 4 MiB = 16 MiB at worst).
 pub(crate) const READ_CACHE_DATA_CHUNKS: usize = 4;
-/// Maximum parsed immutable `TreeNode` objects retained in a mount's v2 read cache.
+/// Most tree nodes in a mount's read cache.
 pub(crate) const READ_CACHE_TREE_NODES: usize = 128;
-/// Maximum parsed immutable `FileRoot` objects retained in a mount's v2 read cache.
-pub(crate) const READ_CACHE_FILE_ROOTS: usize = 256;
 const EVIDENCE_COUNT_UNKNOWN: usize = usize::MAX;
 
 fn max_evidence_entries() -> usize {
@@ -152,9 +157,10 @@ fn max_evidence_entries() -> usize {
     }
     MAX_EVIDENCE_ENTRIES
 }
-const OBJECT_AAD_PREFIX: &[u8] = b"zerotrust-drive\0v2\0object\0";
-const ROOT_AAD: &[u8] = b"zerotrust-drive\0v2\0root\0";
-const MANIFEST_AAD: &[u8] = b"zerotrust-drive\0v2\0normal-write-manifest\0";
+/// The value of format 2 on purpose: an upgrade copies data chunks unchanged.
+const DATA_AAD_PREFIX: &[u8] = b"zerotrust-drive\0v2\0object\0data\0";
+const ROOT_AAD: &[u8] = b"zerotrust-drive\0v3\0root";
+const MANIFEST_AAD: &[u8] = b"zerotrust-drive\0v3\0write-manifest";
 
 /// When an immutable object file written through a [`NamespacePin`]
 /// becomes durable.
@@ -192,7 +198,8 @@ pub(crate) struct NamespacePin {
     objects_identity: (u64, u64),
     #[cfg(unix)]
     evidence_identity: (u64, u64),
-    pending_deferred_objects: AtomicBool,
+    /// Objects were written that no directory sync covers yet.
+    pending_deferred_objects: std::sync::Mutex<bool>,
     evidence_entries: AtomicUsize,
 }
 
@@ -203,7 +210,7 @@ impl NamespacePin {
             let _ = base_path;
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
-                "pinned v2 namespace descriptors require Unix openat semantics",
+                "pinned namespace descriptors require Unix openat semantics",
             ));
         }
         #[cfg(unix)]
@@ -214,9 +221,9 @@ impl NamespacePin {
             let namespace = open_directory_nofollow(&namespace_path)?;
             let objects = open_directory_nofollow(&objects_path)?;
             let evidence = open_directory_nofollow(&evidence_path)?;
-            let namespace_name = namespace_path.file_name().ok_or_else(|| {
-                io_invalid("selected immutable v2 namespace has no final component")
-            })?;
+            let namespace_name = namespace_path
+                .file_name()
+                .ok_or_else(|| io_invalid("selected immutable namespace has no final component"))?;
             let objects_relative_path = PathBuf::from(namespace_name).join(OBJECTS_DIRECTORY);
             RelativeStorePath::new(&objects_relative_path)?;
             let store_root = StoreRoot::open_direct(base_path)?;
@@ -235,7 +242,7 @@ impl NamespacePin {
                 namespace_identity,
                 objects_identity,
                 evidence_identity,
-                pending_deferred_objects: AtomicBool::new(false),
+                pending_deferred_objects: std::sync::Mutex::new(false),
                 evidence_entries: AtomicUsize::new(EVIDENCE_COUNT_UNKNOWN),
             };
             pin.verify(base_path)?;
@@ -249,7 +256,7 @@ impl NamespacePin {
             let _ = base_path;
             Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
-                "pinned v2 namespace verification requires Unix inode identity",
+                "pinned namespace verification requires Unix inode identity",
             ))
         }
         #[cfg(unix)]
@@ -257,26 +264,26 @@ impl NamespacePin {
             let selected = namespace_directory(base_path);
             if selected != self.namespace_path {
                 return Err(namespace_changed(
-                    "the selected immutable v2 namespace name changed during a transaction",
+                    "the selected immutable namespace name changed during a transaction",
                 ));
             }
             verify_pinned_directory(
                 &self.namespace,
                 &self.namespace_path,
                 self.namespace_identity,
-                "immutable v2 namespace",
+                "immutable namespace",
             )?;
             verify_pinned_directory(
                 &self.objects,
                 &self.objects_path,
                 self.objects_identity,
-                "immutable v2 objects directory",
+                "immutable objects directory",
             )?;
             verify_pinned_directory(
                 &self.evidence,
                 &self.evidence_path,
                 self.evidence_identity,
-                "immutable v2 evidence directory",
+                "immutable evidence directory",
             )
         }
     }
@@ -320,7 +327,7 @@ impl NamespacePin {
                     require_same_directory(
                         &self.objects,
                         parent.as_file(),
-                        "immutable v2 objects directory",
+                        "immutable objects directory",
                     )?;
                     write_exclusive_verified_file_at(
                         parent.as_file(),
@@ -332,7 +339,7 @@ impl NamespacePin {
                 },
             )?;
             if created && durability == ObjectDurability::Deferred {
-                self.pending_deferred_objects.store(true, Ordering::Release);
+                *self.pending_objects() = true;
             }
             self.verify(base_path)?;
             Ok(created)
@@ -345,14 +352,22 @@ impl NamespacePin {
     /// per-file `fsync`s handed over; on Linux it persists the new entries.
     pub(crate) fn sync_objects(&self, base_path: &Path, context: &str) -> std::io::Result<()> {
         self.verify(base_path)?;
+        // Held during the sync: an object written meanwhile stays pending, and
+        // nobody takes an unfinished sync for a finished one.
+        let mut pending = self.pending_objects();
         let started = std::time::Instant::now();
         self.objects.sync_all()?;
-        crate::telemetry::duration("v2.objects_barrier", started.elapsed());
+        crate::telemetry::duration("store.objects_barrier", started.elapsed());
         fault::checkpoint(DurabilityEvent::DirectorySync, context)?;
         self.verify(base_path)?;
-        self.pending_deferred_objects
-            .store(false, Ordering::Release);
+        *pending = false;
         Ok(())
+    }
+
+    fn pending_objects(&self) -> std::sync::MutexGuard<'_, bool> {
+        self.pending_deferred_objects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Runs [`Self::sync_objects`] once if any deferred object was written
@@ -362,7 +377,8 @@ impl NamespacePin {
         base_path: &Path,
         context: &str,
     ) -> std::io::Result<()> {
-        if self.pending_deferred_objects.load(Ordering::Acquire) {
+        let pending = *self.pending_objects();
+        if pending {
             self.sync_objects(base_path, context)?;
         }
         Ok(())
@@ -402,7 +418,7 @@ impl NamespacePin {
                     require_same_directory(
                         &self.objects,
                         parent.as_file(),
-                        "immutable v2 objects directory",
+                        "immutable objects directory",
                     )?;
                     remove_damaged_file_at(parent.as_file(), exact_name, digest, max_len, keep)
                 },
@@ -428,8 +444,8 @@ impl NamespacePin {
         }
         #[cfg(unix)]
         {
-            let c_name = CString::new(name)
-                .map_err(|_| io_invalid("immutable v2 object name contains NUL"))?;
+            let c_name =
+                CString::new(name).map_err(|_| io_invalid("immutable object name contains NUL"))?;
             let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
             // SAFETY: the descriptor is owned by this pin, the name is a valid
             // C string and `stat` is a correctly sized output buffer.
@@ -448,7 +464,7 @@ impl NamespacePin {
             let stat = unsafe { stat.assume_init() };
             if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
                 return Err(io_invalid(format!(
-                    "pinned immutable v2 object {name:?} is not a regular file"
+                    "pinned immutable object {name:?} is not a regular file"
                 )));
             }
             u64::try_from(stat.st_size).map_err(|_| io_invalid("negative object length"))
@@ -463,7 +479,7 @@ impl NamespacePin {
     ) -> std::io::Result<Vec<u8>> {
         self.verify(base_path)?;
         #[cfg(test)]
-        namespace_test_hook::checkpoint("before pinned v2 object read");
+        namespace_test_hook::checkpoint("before pinned object read");
         #[cfg(not(unix))]
         {
             let _ = (name, max_len);
@@ -474,8 +490,8 @@ impl NamespacePin {
         }
         #[cfg(unix)]
         {
-            let name = CString::new(name)
-                .map_err(|_| io_invalid("immutable v2 object name contains NUL"))?;
+            let name =
+                CString::new(name).map_err(|_| io_invalid("immutable object name contains NUL"))?;
             let fd = unsafe {
                 libc::openat(
                     self.objects.as_raw_fd(),
@@ -490,7 +506,7 @@ impl NamespacePin {
             let metadata = file.metadata()?;
             if !metadata.is_file() || metadata.len() > max_len {
                 return Err(io_invalid(format!(
-                    "pinned immutable v2 object {name:?} is not a bounded regular file"
+                    "pinned immutable object {name:?} is not a bounded regular file"
                 )));
             }
             let capacity = usize::try_from(metadata.len())
@@ -503,7 +519,7 @@ impl NamespacePin {
                 .read_to_end(&mut bytes)?;
             if bytes.len() as u64 != metadata.len() {
                 return Err(io_invalid(format!(
-                    "pinned immutable v2 object {name:?} changed size while being read"
+                    "pinned immutable object {name:?} changed size while being read"
                 )));
             }
             self.verify(base_path)?;
@@ -566,7 +582,7 @@ impl NamespacePin {
     ) -> std::io::Result<usize> {
         self.verify(base_path)?;
         #[cfg(test)]
-        namespace_test_hook::checkpoint("before pinned v2 evidence inventory");
+        namespace_test_hook::checkpoint("before pinned evidence inventory");
         let mut visit = visit;
         let mut count = 0usize;
         for_each_directory_entry_name(&self.evidence, |name| {
@@ -586,7 +602,7 @@ impl NamespacePin {
     ) -> std::io::Result<()> {
         self.verify(base_path)?;
         #[cfg(test)]
-        namespace_test_hook::checkpoint("before pinned v2 evidence inventory");
+        namespace_test_hook::checkpoint("before pinned evidence inventory");
         let mut visit = visit;
         let mut count = 0usize;
         for_each_directory_entry_name(&self.evidence, |name| {
@@ -650,7 +666,7 @@ fn write_exclusive_verified_file_at(
     let created_metadata = file.metadata()?;
     if !created_metadata.is_file() || created_metadata.nlink() != 1 {
         return Err(namespace_changed(
-            "new immutable v2 object did not begin as an exclusive regular file",
+            "new immutable object did not begin as an exclusive regular file",
         ));
     }
     let created_identity = (created_metadata.dev(), created_metadata.ino());
@@ -661,7 +677,7 @@ fn write_exclusive_verified_file_at(
         match durability {
             ObjectDurability::Immediate => {
                 file.sync_all()?;
-                crate::telemetry::duration("v2.fsync", synced.elapsed());
+                crate::telemetry::duration("store.fsync", synced.elapsed());
             }
             ObjectDurability::Deferred => {
                 // A plain fsync even on macOS, where `sync_all` would also drain
@@ -670,7 +686,7 @@ fn write_exclusive_verified_file_at(
                 if unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
-                crate::telemetry::duration("v2.deferred_fsync", synced.elapsed());
+                crate::telemetry::duration("store.deferred_fsync", synced.elapsed());
             }
         }
         Ok(())
@@ -689,10 +705,10 @@ fn write_exclusive_verified_file_at(
         fault::checkpoint(DurabilityEvent::DirectorySync, context)?;
     }
     #[cfg(test)]
-    namespace_test_hook::checkpoint("before pinned v2 object name verification");
+    namespace_test_hook::checkpoint("before pinned object name verification");
     let mut verified = openat_nofollow(directory, name, libc::O_RDONLY, 0).map_err(|error| {
         namespace_changed(format!(
-            "new immutable v2 object {name:?} disappeared before publication verification: {error}"
+            "new immutable object {name:?} disappeared before publication verification: {error}"
         ))
     })?;
     let verified_metadata = verified.metadata()?;
@@ -702,7 +718,7 @@ fn write_exclusive_verified_file_at(
         || verified_metadata.len() != bytes.len() as u64
     {
         return Err(namespace_changed(format!(
-            "new immutable v2 object {name:?} changed identity, link count, type, or length before publication verification"
+            "new immutable object {name:?} changed identity, link count, type, or length before publication verification"
         )));
     }
     let mut compared = 0usize;
@@ -717,14 +733,14 @@ fn write_exclusive_verified_file_at(
             .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EFBIG))?;
         if bytes.get(compared..end) != Some(&buffer[..read]) {
             return Err(namespace_changed(format!(
-                "new immutable v2 object {name:?} changed bytes before publication verification"
+                "new immutable object {name:?} changed bytes before publication verification"
             )));
         }
         compared = end;
     }
     if compared != bytes.len() {
         return Err(namespace_changed(format!(
-            "new immutable v2 object {name:?} changed length while being verified"
+            "new immutable object {name:?} changed length while being verified"
         )));
     }
     Ok(true)
@@ -747,7 +763,7 @@ fn unlink_partial_exclusive_file_at(directory: &File, name: &OsStr, created_iden
     {
         return;
     }
-    let Ok(c_name) = c_name(name, "pinned v2 entry name") else {
+    let Ok(c_name) = c_name(name, "pinned entry name") else {
         return;
     };
     // SAFETY: the descriptor is owned by the caller and the name is a single
@@ -772,7 +788,7 @@ fn remove_damaged_file_at(
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() > max_len {
         return Err(io_invalid(format!(
-            "immutable v2 object {name:?} is not a bounded regular file; preserving it"
+            "immutable object {name:?} is not a bounded regular file; preserving it"
         )));
     }
     let mut bytes = Vec::new();
@@ -781,7 +797,7 @@ fn remove_damaged_file_at(
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 != metadata.len() {
         return Err(namespace_changed(format!(
-            "immutable v2 object {name:?} changed size while being checked"
+            "immutable object {name:?} changed size while being checked"
         )));
     }
     if digest_bytes(&bytes) == *digest {
@@ -792,10 +808,10 @@ fn remove_damaged_file_at(
         openat_nofollow(directory, name, libc::O_RDONLY | libc::O_NONBLOCK, 0)?.metadata()?;
     if (current.dev(), current.ino()) != (metadata.dev(), metadata.ino()) {
         return Err(namespace_changed(format!(
-            "immutable v2 object {name:?} was replaced while being checked"
+            "immutable object {name:?} was replaced while being checked"
         )));
     }
-    let c_name = c_name(name, "pinned v2 entry name")?;
+    let c_name = c_name(name, "pinned entry name")?;
     // SAFETY: the descriptor is owned by the caller and the name is a single
     // NUL-free path component.
     if unsafe { libc::unlinkat(directory.as_raw_fd(), c_name.as_ptr(), 0) } != 0 {
@@ -821,7 +837,7 @@ fn openat_nofollow(
     flags: libc::c_int,
     mode: libc::mode_t,
 ) -> std::io::Result<File> {
-    let name = c_name(name, "pinned v2 entry name")?;
+    let name = c_name(name, "pinned entry name")?;
     let fd = unsafe {
         libc::openat(
             directory.as_raw_fd(),
@@ -839,7 +855,7 @@ fn openat_nofollow(
 
 #[cfg(unix)]
 fn entry_exists_at(directory: &File, name: &OsStr) -> std::io::Result<bool> {
-    let name = c_name(name, "pinned v2 entry name")?;
+    let name = c_name(name, "pinned entry name")?;
     let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
     let result = unsafe {
         libc::fstatat(
@@ -865,7 +881,7 @@ fn entry_exists_at(directory: &File, name: &OsStr) -> std::io::Result<bool> {
 fn entry_exists_at(_directory: &File, _name: &OsStr) -> std::io::Result<bool> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
-        "pinned v2 entry inspection requires openat",
+        "pinned entry inspection requires openat",
     ))
 }
 
@@ -879,7 +895,7 @@ fn read_bounded_regular_at(
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() > max_len {
         return Err(io_invalid(format!(
-            "pinned v2 entry {name:?} is not a bounded regular file"
+            "pinned entry {name:?} is not a bounded regular file"
         )));
     }
     let capacity = usize::try_from(metadata.len())
@@ -892,7 +908,7 @@ fn read_bounded_regular_at(
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 != metadata.len() {
         return Err(io_invalid(format!(
-            "pinned v2 entry {name:?} changed size while being read"
+            "pinned entry {name:?} changed size while being read"
         )));
     }
     Ok(bytes)
@@ -906,7 +922,7 @@ fn read_bounded_regular_at(
 ) -> std::io::Result<Vec<u8>> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
-        "pinned v2 reads require openat",
+        "pinned reads require openat",
     ))
 }
 
@@ -982,7 +998,7 @@ fn for_each_directory_entry_name(
 ) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
-        "pinned v2 directory scans require openat",
+        "pinned directory scans require openat",
     ))
 }
 
@@ -1120,453 +1136,148 @@ mod namespace_test_hook {
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ObjectReadCounts {
+pub(crate) struct ObjectCounts {
     pub(crate) data: usize,
     pub(crate) tree: usize,
-    pub(crate) file_root: usize,
     pub(crate) index: usize,
     pub(crate) generation: usize,
 }
 
 #[cfg(test)]
-mod object_read_counter {
-    use super::{ObjectKind, ObjectReadCounts};
-    use std::cell::Cell;
-
-    thread_local! {
-        static COUNTS: Cell<ObjectReadCounts> = const {
-            Cell::new(ObjectReadCounts {
-                data: 0,
-                tree: 0,
-                file_root: 0,
-                index: 0,
-                generation: 0,
-            })
-        };
-    }
-
-    pub(crate) struct Guard {
-        previous: ObjectReadCounts,
-    }
-
-    impl Guard {
-        pub(crate) fn start() -> Self {
-            let previous = COUNTS.with(|cell| cell.replace(ObjectReadCounts::default()));
-            Self { previous }
-        }
-
-        pub(crate) fn snapshot(&self) -> ObjectReadCounts {
-            COUNTS.with(Cell::get)
-        }
-
-        pub(crate) fn reset(&self) {
-            COUNTS.with(|cell| cell.set(ObjectReadCounts::default()));
-        }
-    }
-
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            COUNTS.with(|cell| cell.set(self.previous));
-        }
-    }
-
-    pub(super) fn record(kind: ObjectKind) {
-        COUNTS.with(|cell| {
-            let mut counts = cell.get();
-            match kind {
-                ObjectKind::Data => counts.data += 1,
-                ObjectKind::Tree => counts.tree += 1,
-                ObjectKind::FileRoot => counts.file_root += 1,
-                ObjectKind::Index => counts.index += 1,
-                ObjectKind::Generation => counts.generation += 1,
-            }
-            cell.set(counts);
-        });
-    }
-}
-
-#[cfg(test)]
-pub(crate) use object_read_counter::Guard as ObjectReadCounterGuard;
-
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ObjectWriteCounts {
-    pub(crate) data: usize,
-    pub(crate) tree: usize,
-    pub(crate) file_root: usize,
-    pub(crate) index: usize,
-    pub(crate) generation: usize,
-}
-
-#[cfg(test)]
-impl ObjectWriteCounts {
+impl ObjectCounts {
     pub(crate) fn total(self) -> usize {
-        self.data + self.tree + self.file_root + self.index + self.generation
+        self.data + self.tree + self.index + self.generation
     }
+
+    fn add(&mut self, kind: ObjectKind) {
+        match kind {
+            ObjectKind::Data => self.data += 1,
+            ObjectKind::Tree => self.tree += 1,
+            ObjectKind::Index => self.index += 1,
+            ObjectKind::Generation => self.generation += 1,
+        }
+    }
+}
+
+/// Counts the objects that the current thread reads or writes while the guard
+/// lives.
+#[cfg(test)]
+macro_rules! object_counter {
+    ($module:ident, $guard:ident) => {
+        mod $module {
+            use super::{ObjectCounts, ObjectKind};
+            use std::cell::Cell;
+
+            thread_local! {
+                static COUNTS: Cell<ObjectCounts> = Cell::new(ObjectCounts::default());
+            }
+
+            pub(crate) struct Guard {
+                previous: ObjectCounts,
+            }
+
+            impl Guard {
+                pub(crate) fn start() -> Self {
+                    let previous = COUNTS.replace(ObjectCounts::default());
+                    Self { previous }
+                }
+
+                pub(crate) fn snapshot(&self) -> ObjectCounts {
+                    COUNTS.get()
+                }
+
+                pub(crate) fn reset(&self) {
+                    COUNTS.set(ObjectCounts::default());
+                }
+            }
+
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    COUNTS.set(self.previous);
+                }
+            }
+
+            pub(super) fn record(kind: ObjectKind) {
+                let mut counts = COUNTS.get();
+                counts.add(kind);
+                COUNTS.set(counts);
+            }
+        }
+
+        pub(crate) use $module::Guard as $guard;
+    };
 }
 
 #[cfg(test)]
-mod object_write_counter {
-    use super::{ObjectKind, ObjectWriteCounts};
-    use std::cell::Cell;
-
-    thread_local! {
-        static COUNTS: Cell<ObjectWriteCounts> = const {
-            Cell::new(ObjectWriteCounts {
-                data: 0,
-                tree: 0,
-                file_root: 0,
-                index: 0,
-                generation: 0,
-            })
-        };
-    }
-
-    pub(crate) struct Guard {
-        previous: ObjectWriteCounts,
-    }
-
-    impl Guard {
-        pub(crate) fn start() -> Self {
-            let previous = COUNTS.with(|cell| cell.replace(ObjectWriteCounts::default()));
-            Self { previous }
-        }
-
-        pub(crate) fn snapshot(&self) -> ObjectWriteCounts {
-            COUNTS.with(Cell::get)
-        }
-
-        pub(crate) fn reset(&self) {
-            COUNTS.with(|cell| cell.set(ObjectWriteCounts::default()));
-        }
-    }
-
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            COUNTS.with(|cell| cell.set(self.previous));
-        }
-    }
-
-    pub(super) fn record(kind: ObjectKind) {
-        COUNTS.with(|cell| {
-            let mut counts = cell.get();
-            match kind {
-                ObjectKind::Data => counts.data += 1,
-                ObjectKind::Tree => counts.tree += 1,
-                ObjectKind::FileRoot => counts.file_root += 1,
-                ObjectKind::Index => counts.index += 1,
-                ObjectKind::Generation => counts.generation += 1,
-            }
-            cell.set(counts);
-        });
-    }
-}
-
+object_counter!(object_read_counter, ObjectReadCounterGuard);
 #[cfg(test)]
-pub(crate) use object_write_counter::Guard as ObjectWriteCounterGuard;
+object_counter!(object_write_counter, ObjectWriteCounterGuard);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ValidatedTreeSummary {
-    max_rel_chunk: u64,
-    rightmost_chunk_len: u32,
-}
-
-/// Per-pass memoization cache of immutable v2 objects already authenticated
-/// during one audit, recovery, or mount validation pass.
-///
-/// Entries are keyed by immutable `ObjectRef` (plus file size for file roots
-/// and height for tree nodes) so objects shared across retained generations or
-/// revisited during mount validation are not re-read and re-decrypted. Total
-/// entries stay strictly bounded by `max_entries`; past that bound validation
-/// falls back to reading and authenticating objects from disk.
-pub(crate) struct ValidatedObjectCache {
-    file_roots: HashSet<(ObjectRef, u64)>,
-    trees: HashMap<(ObjectRef, u8), ValidatedTreeSummary>,
-    data_chunks: HashMap<ObjectRef, u32>,
-    max_entries: usize,
-}
-
-impl Default for ValidatedObjectCache {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ValidatedObjectCache {
-    pub(crate) fn new() -> Self {
-        Self::with_max_entries(MAX_VALIDATED_OBJECT_CACHE_ENTRIES)
-    }
-
-    pub(crate) fn with_max_entries(max_entries: usize) -> Self {
-        Self {
-            file_roots: HashSet::new(),
-            trees: HashMap::new(),
-            data_chunks: HashMap::new(),
-            max_entries,
-        }
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.file_roots.len() + self.trees.len() + self.data_chunks.len()
-    }
-
-    fn has_capacity(&self) -> bool {
-        self.len() < self.max_entries
-    }
-
-    fn contains_file_root(&self, reference: ObjectRef, size: u64) -> bool {
-        self.file_roots.contains(&(reference, size))
-    }
-
-    fn insert_file_root(&mut self, reference: ObjectRef, size: u64) {
-        if self.file_roots.contains(&(reference, size)) || self.max_entries == 0 {
-            return;
-        }
-        if !self.has_capacity() {
-            // Keep file-root memoization available even when a very large
-            // store's chunks saturate the overall entry budget.
-            if self.file_roots.len() < self.max_entries / 4
-                && let Some(&evict) = self.data_chunks.keys().next()
-            {
-                self.data_chunks.remove(&evict);
-            } else {
-                return;
-            }
-        }
-        if self.file_roots.try_reserve(1).is_ok() {
-            self.file_roots.insert((reference, size));
-        }
-    }
-
-    fn get_tree(&self, reference: ObjectRef, height: u8) -> Option<ValidatedTreeSummary> {
-        self.trees.get(&(reference, height)).copied()
-    }
-
-    fn insert_tree(&mut self, reference: ObjectRef, height: u8, summary: ValidatedTreeSummary) {
-        if self.trees.contains_key(&(reference, height)) || !self.has_capacity() {
-            return;
-        }
-        if self.trees.try_reserve(1).is_ok() {
-            self.trees.insert((reference, height), summary);
-        }
-    }
-
-    fn get_data_chunk_len(&self, reference: ObjectRef) -> Option<u32> {
-        self.data_chunks.get(&reference).copied()
-    }
-
-    fn insert_data_chunk_len(&mut self, reference: ObjectRef, len: u32) {
-        if self.data_chunks.contains_key(&reference) || !self.has_capacity() {
-            return;
-        }
-        if self.data_chunks.try_reserve(1).is_ok() {
-            self.data_chunks.insert(reference, len);
-        }
-    }
-}
-
-#[derive(Debug)]
-struct LruCache<K, V> {
-    entries: HashMap<K, (V, u64)>,
-    capacity: usize,
-    clock: u64,
-}
-
-impl<K: Eq + std::hash::Hash + Copy, V: Clone> LruCache<K, V> {
-    fn new(capacity: usize) -> Self {
-        Self {
-            entries: HashMap::new(),
-            capacity,
-            clock: 0,
-        }
-    }
-
-    fn next_tick(&mut self) -> u64 {
-        if let Some(next) = self.clock.checked_add(1) {
-            self.clock = next;
-            next
-        } else {
-            self.entries.clear();
-            self.clock = 1;
-            1
-        }
-    }
-
-    fn get(&mut self, key: &K) -> Option<V> {
-        let tick = self.next_tick();
-        let entry = self.entries.get_mut(key)?;
-        entry.1 = tick;
-        Some(entry.0.clone())
-    }
-
-    fn insert(&mut self, key: K, value: V) {
-        if self.capacity == 0 {
-            return;
-        }
-        let tick = self.next_tick();
-        if let Some(entry) = self.entries.get_mut(&key) {
-            entry.0 = value;
-            entry.1 = tick;
-            return;
-        }
-        if self.entries.len() >= self.capacity
-            && let Some(&evict) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (_, last_used))| *last_used)
-                .map(|(k, _)| k)
-        {
-            self.entries.remove(&evict);
-        }
-        if self.entries.try_reserve(1).is_ok() {
-            self.entries.insert(key, (value, tick));
-        }
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-}
-
-#[derive(Debug)]
-struct ReadCacheState {
-    data_chunks: LruCache<ObjectRef, Arc<Vec<u8>>>,
-    trees: LruCache<ObjectRef, Arc<TreeNode>>,
-    file_roots: LruCache<ObjectRef, FileRoot>,
-}
-
-/// Mount-scoped bounded LRU cache of authenticated, immutable v2 objects keyed
-/// by `ObjectRef` (16-byte object id + 32-byte ciphertext digest).
-///
-/// Entries are inserted strictly after full ciphertext digest verification,
-/// AEAD decryption under the mount key, and structural validation. Because
-/// referenced v2 objects are immutable and bound to their ciphertext digest,
-/// valid entries never need invalidation within one mount/key scope.
-#[derive(Debug)]
-pub(crate) struct ReadCache {
-    inner: Mutex<ReadCacheState>,
-}
-
-impl Default for ReadCache {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ReadCache {
-    pub(crate) fn new() -> Self {
-        Self::with_capacities(
-            READ_CACHE_DATA_CHUNKS,
-            READ_CACHE_TREE_NODES,
-            READ_CACHE_FILE_ROOTS,
-        )
-    }
-
-    pub(crate) fn with_capacities(data_chunks: usize, trees: usize, file_roots: usize) -> Self {
-        Self {
-            inner: Mutex::new(ReadCacheState {
-                data_chunks: LruCache::new(data_chunks),
-                trees: LruCache::new(trees),
-                file_roots: LruCache::new(file_roots),
-            }),
-        }
-    }
-
-    fn get_data(&self, reference: &ObjectRef) -> Option<Arc<Vec<u8>>> {
-        self.inner.lock().unwrap().data_chunks.get(reference)
-    }
-
-    fn insert_data(&self, reference: ObjectRef, bytes: Arc<Vec<u8>>) {
-        self.inner
-            .lock()
-            .unwrap()
-            .data_chunks
-            .insert(reference, bytes);
-    }
-
-    fn get_tree(&self, reference: &ObjectRef) -> Option<Arc<TreeNode>> {
-        self.inner.lock().unwrap().trees.get(reference)
-    }
-
-    fn insert_tree(&self, reference: ObjectRef, node: Arc<TreeNode>) {
-        self.inner.lock().unwrap().trees.insert(reference, node);
-    }
-
-    fn get_file_root(&self, reference: &ObjectRef) -> Option<FileRoot> {
-        self.inner.lock().unwrap().file_roots.get(reference)
-    }
-
-    fn insert_file_root(&self, reference: ObjectRef, root: FileRoot) {
-        self.inner
-            .lock()
-            .unwrap()
-            .file_roots
-            .insert(reference, root);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn counts(&self) -> (usize, usize, usize) {
-        let state = self.inner.lock().unwrap();
-        (
-            state.data_chunks.len(),
-            state.trees.len(),
-            state.file_roots.len(),
-        )
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Hash)]
+/// Serialized only inside the encrypted epoch records of a remote; the store
+/// itself uses the binary encoding in `wire`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ObjectRef {
     id: [u8; 16],
     digest: [u8; 32],
 }
 
+wire_struct!(ObjectRef {
+    id: [u8; 16],
+    digest: [u8; 32],
+});
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ObjectKind {
     Data,
     Tree,
-    FileRoot,
     Index,
     Generation,
 }
 
 impl ObjectKind {
-    fn tag(self) -> &'static [u8] {
-        match self {
-            Self::Data => b"data",
-            Self::Tree => b"tree",
-            Self::FileRoot => b"file-root",
-            Self::Index => b"index",
-            Self::Generation => b"generation",
-        }
-    }
-
     fn max_plaintext_len(self) -> u64 {
         match self {
             Self::Data => CHUNK_SIZE as u64,
-            Self::Index => MAX_INDEX_CIPHERTEXT - CIPHERTEXT_OVERHEAD,
-            Self::Tree | Self::FileRoot | Self::Generation => MAX_METADATA_OBJECT,
+            Self::Index => MAX_INDEX_PAGE,
+            Self::Tree | Self::Generation => MAX_METADATA_OBJECT,
         }
+    }
+
+    fn max_ciphertext_len(self) -> u64 {
+        self.max_plaintext_len() + CIPHERTEXT_OVERHEAD
+    }
+
+    /// Binds a ciphertext to its kind and object id.
+    fn aad(self, id: &[u8; 16]) -> Vec<u8> {
+        let prefix: &[u8] = match self {
+            Self::Data => DATA_AAD_PREFIX,
+            Self::Tree => b"zerotrust-drive\0v3\0object\0tree\0",
+            Self::Index => b"zerotrust-drive\0v3\0object\0index\0",
+            Self::Generation => b"zerotrust-drive\0v3\0object\0generation\0",
+        };
+        [prefix, id].concat()
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// What the only mutable file, `_root.age`, says.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct RootPointer {
-    magic: String,
     format_version: u32,
     generation: ObjectRef,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+wire_struct!(RootPointer {
+    format_version: u32,
+    generation: ObjectRef,
+});
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OriginCheckpoint {
     /// Strictly monotonic compaction sequence (1 for first origin checkpoint, prior + 1 thereafter).
     pub(crate) sequence: u64,
     /// Exact generation reference that was canonical head immediately before this checkpoint.
     pub(crate) prior_head: ObjectRef,
-    /// Generation number of `prior_head` (must equal `generation.number - 1`).
+    /// Generation number of `prior_head` (must equal the checkpoint's number - 1).
     pub(crate) prior_head_number: u64,
     /// Active lineage origin immediately before this checkpoint (`G_1` or prior `OriginCheckpoint`).
     pub(crate) prior_origin: ObjectRef,
@@ -1576,6 +1287,15 @@ pub(crate) struct OriginCheckpoint {
     /// compactions so every later head stays bound to the first generation.
     pub(crate) genesis_origin: ObjectRef,
 }
+
+wire_struct!(OriginCheckpoint {
+    sequence: u64,
+    prior_head: ObjectRef,
+    prior_head_number: u64,
+    prior_origin: ObjectRef,
+    prior_origin_number: u64,
+    genesis_origin: ObjectRef,
+});
 
 impl OriginCheckpoint {
     pub(crate) fn validate(
@@ -1597,71 +1317,98 @@ impl OriginCheckpoint {
             })
         {
             return Err(io_invalid(
-                "authenticated v2 origin checkpoint metadata is malformed",
+                "authenticated origin checkpoint metadata is malformed",
             ));
         }
         Ok(())
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Generation {
-    format_version: u32,
+/// The place of a generation in the history of its store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GenerationLink {
     number: u64,
     lineage_id: [u8; 16],
-    index: ObjectRef,
+    /// The generation this one replaced.
     previous: Option<ObjectRef>,
+    /// The oldest generation that is still reachable through `previous`.
     origin: Option<ObjectRef>,
-    /// Present ONLY on an origin-checkpoint generation (number > 1, previous == None, origin == None).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Only a checkpoint has this, and then neither `previous` nor `origin`.
     checkpoint: Option<OriginCheckpoint>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FileRoot {
-    format_version: u32,
-    size: u64,
-    height: u8,
-    tree: Option<ObjectRef>,
-}
+wire_struct!(GenerationLink {
+    number: u64,
+    lineage_id: [u8; 16],
+    previous: Option<ObjectRef>,
+    origin: Option<ObjectRef>,
+    checkpoint: Option<OriginCheckpoint>,
+});
 
-impl FileRoot {
-    fn empty() -> Self {
-        Self {
-            format_version: FORMAT_VERSION,
-            size: 0,
-            height: 0,
-            tree: None,
+impl GenerationLink {
+    fn check(&self, reference: ObjectRef) -> std::io::Result<()> {
+        if self.number == 0 {
+            return Err(io_invalid("authenticated generation is malformed"));
         }
+        if self.previous == Some(reference) {
+            return Err(io_invalid("authenticated generation references itself"));
+        }
+        match &self.checkpoint {
+            None => {
+                let first = self.number == 1;
+                if self.previous.is_none() != first || self.origin.is_none() != first {
+                    return Err(io_invalid(
+                        "authenticated generation has inconsistent parent/origin metadata",
+                    ));
+                }
+            }
+            Some(checkpoint) => {
+                if self.number == 1 || self.previous.is_some() || self.origin.is_some() {
+                    return Err(io_invalid(
+                        "authenticated origin-checkpoint generation has invalid parent/origin metadata",
+                    ));
+                }
+                checkpoint.validate(self.number, Some(reference))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The oldest reachable generation; `reference` is this generation.
+    fn origin_or(&self, reference: ObjectRef) -> ObjectRef {
+        self.origin.unwrap_or(reference)
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TreeNode {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Generation {
     format_version: u32,
-    height: u8,
-    slots: Vec<TreeSlot>,
+    store_id: [u8; 16],
+    link: GenerationLink,
+    index: IndexRoot,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TreeSlot {
-    slot: u8,
-    child: ObjectRef,
-}
+wire_struct!(Generation {
+    format_version: u32,
+    store_id: [u8; 16],
+    link: GenerationLink,
+    index: IndexRoot,
+});
 
+/// The published generation that the next commit replaces.
 #[derive(Clone, Debug)]
 pub(crate) struct CommitState {
-    pub(crate) number: u64,
     pub(crate) generation: ObjectRef,
-    pub(crate) parent: Option<ObjectRef>,
-    pub(crate) origin: Option<ObjectRef>,
-    pub(crate) lineage_id: [u8; 16],
+    pub(crate) link: GenerationLink,
     pub(crate) root_fingerprint: RecoveryFingerprint,
-    pub(crate) checkpoint: Option<OriginCheckpoint>,
+    /// Which index pages the generation already has.
+    pages: Arc<PageMap>,
+}
+
+impl CommitState {
+    pub(crate) fn number(&self) -> u64 {
+        self.link.number
+    }
 }
 
 #[derive(Debug)]
@@ -1671,12 +1418,11 @@ pub(crate) struct CommitFailure {
     pub(crate) own_intent_may_be_durable: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct WriteManifest {
-    manifest_version: u32,
+    format_version: u32,
     transaction_id: [u8; 16],
-    kdf_fingerprint: RecoveryFingerprint,
+    store_id: [u8; 16],
     old_root: Option<RecoveryFingerprint>,
     new_root: RecoveryFingerprint,
     previous_generation: Option<ObjectRef>,
@@ -1686,9 +1432,38 @@ struct WriteManifest {
     lineage_id: [u8; 16],
     root_ready_name: String,
     manifest_ready_name: String,
-    /// Present ONLY when `new_generation` is an `OriginCheckpoint` generation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Present only when `new_generation` is a checkpoint.
     checkpoint_origin: Option<OriginCheckpoint>,
+}
+
+wire_struct!(WriteManifest {
+    format_version: u32,
+    transaction_id: [u8; 16],
+    store_id: [u8; 16],
+    old_root: Option<RecoveryFingerprint>,
+    new_root: RecoveryFingerprint,
+    previous_generation: Option<ObjectRef>,
+    origin_generation: Option<ObjectRef>,
+    new_generation: ObjectRef,
+    generation_number: u64,
+    lineage_id: [u8; 16],
+    root_ready_name: String,
+    manifest_ready_name: String,
+    checkpoint_origin: Option<OriginCheckpoint>,
+});
+
+impl WriteManifest {
+    /// The link that the generation record of this commit must have.
+    fn link(&self) -> GenerationLink {
+        let continues = self.checkpoint_origin.is_none();
+        GenerationLink {
+            number: self.generation_number,
+            lineage_id: self.lineage_id,
+            previous: self.previous_generation.filter(|_| continues),
+            origin: self.origin_generation.filter(|_| continues),
+            checkpoint: self.checkpoint_origin.clone(),
+        }
+    }
 }
 
 fn io_invalid(message: impl Into<String>) -> std::io::Error {
@@ -1738,57 +1513,31 @@ fn canonical_chunk_slice(bytes: &[u8]) -> &[u8] {
 }
 
 /// Canonical digest of a chunk's logical bytes, trimming trailing zeroes
-/// because sparse v2 reads synthesize zeroes past a stored chunk tail.
+/// because sparse reads synthesize zeroes past a stored chunk tail.
 pub(crate) fn canonical_chunk_digest(bytes: &[u8]) -> [u8; 32] {
     digest_bytes(canonical_chunk_slice(bytes))
 }
 
 fn object_name(id: &[u8; 16]) -> String {
-    format!("{}.z2", to_hex(id))
+    format!("{}{OBJECT_SUFFIX}", to_hex(id))
 }
 
 pub(crate) fn namespace_directory(base_path: &Path) -> PathBuf {
     base_path.join(OBJECT_DIRECTORY)
 }
 
-fn object_path(base_path: &Path, reference: &ObjectRef) -> std::io::Result<PathBuf> {
-    Ok(namespace_directory(base_path)
+fn object_path(base_path: &Path, reference: &ObjectRef) -> PathBuf {
+    namespace_directory(base_path)
         .join(OBJECTS_DIRECTORY)
-        .join(object_name(&reference.id)))
-}
-
-fn object_aad(kind: ObjectKind, id: &[u8; 16]) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(OBJECT_AAD_PREFIX.len() + kind.tag().len() + 1 + id.len());
-    aad.extend_from_slice(OBJECT_AAD_PREFIX);
-    aad.extend_from_slice(kind.tag());
-    aad.push(0);
-    aad.extend_from_slice(id);
-    aad
-}
-
-pub(crate) fn encode_file_root(reference: &ObjectRef) -> String {
-    format!("z2:{}:{}", to_hex(&reference.id), to_hex(&reference.digest))
-}
-
-pub(crate) fn decode_file_root(value: &str) -> Option<ObjectRef> {
-    let mut parts = value.split(':');
-    if parts.next()? != "z2" {
-        return None;
-    }
-    let id = from_hex(parts.next()?)?;
-    let digest = from_hex(parts.next()?)?;
-    if parts.next().is_some() {
-        return None;
-    }
-    Some(ObjectRef { id, digest })
+        .join(object_name(&reference.id))
 }
 
 fn ensure_directory(path: &Path, parent: &Path) -> std::io::Result<()> {
     match fs::create_dir(path) {
         Ok(()) => {
-            fault::checkpoint(DurabilityEvent::Write, "create v2 directory")?;
+            fault::checkpoint(DurabilityEvent::Write, "create directory")?;
             File::open(parent)?.sync_all()?;
-            fault::checkpoint(DurabilityEvent::DirectorySync, "persist v2 directory")?;
+            fault::checkpoint(DurabilityEvent::DirectorySync, "persist directory")?;
         }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error),
@@ -1796,7 +1545,7 @@ fn ensure_directory(path: &Path, parent: &Path) -> std::io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.file_type().is_dir() || metadata.file_type().is_symlink() {
         return Err(io_invalid(format!(
-            "{} is not a real v2 backing directory",
+            "{} is not a real backing directory",
             path.display()
         )));
     }
@@ -1804,10 +1553,10 @@ fn ensure_directory(path: &Path, parent: &Path) -> std::io::Result<()> {
 }
 
 pub(crate) fn ensure_layout(base_path: &Path) -> std::io::Result<()> {
-    let v2 = namespace_directory(base_path);
-    ensure_directory(&v2, base_path)?;
-    ensure_directory(&v2.join(OBJECTS_DIRECTORY), &v2)?;
-    ensure_directory(&v2.join(EVIDENCE_DIRECTORY), &v2)
+    let namespace = namespace_directory(base_path);
+    ensure_directory(&namespace, base_path)?;
+    ensure_directory(&namespace.join(OBJECTS_DIRECTORY), &namespace)?;
+    ensure_directory(&namespace.join(EVIDENCE_DIRECTORY), &namespace)
 }
 
 fn open_new_file(path: &Path) -> std::io::Result<File> {
@@ -1824,13 +1573,13 @@ fn open_new_file(path: &Path) -> std::io::Result<File> {
 pub(crate) fn write_new_file(path: &Path, bytes: &[u8], context: &str) -> std::io::Result<()> {
     let parent = path
         .parent()
-        .ok_or_else(|| io_invalid("v2 target has no parent directory"))?;
+        .ok_or_else(|| io_invalid("target has no parent directory"))?;
     let mut file = open_new_file(path)?;
     file.write_all(bytes)?;
     fault::checkpoint(DurabilityEvent::Write, context)?;
     let synced = std::time::Instant::now();
     file.sync_all()?;
-    crate::telemetry::duration("v2.fsync", synced.elapsed());
+    crate::telemetry::duration("store.fsync", synced.elapsed());
     fault::checkpoint(DurabilityEvent::FileSync, context)?;
     drop(file);
     File::open(parent)?.sync_all()?;
@@ -1871,1457 +1620,220 @@ fn read_bounded_regular(path: &Path, max_len: u64) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn write_object(
-    base_path: &Path,
-    key: &[u8; 32],
-    kind: ObjectKind,
-    plaintext: &[u8],
-) -> std::io::Result<ObjectRef> {
-    write_object_with_pin(base_path, key, kind, plaintext, None)
+/// The objects of one open store: where they are, the key that opens them and
+/// the directories they are reached through.
+#[derive(Clone, Copy)]
+pub(crate) struct Objects<'a> {
+    pub(crate) base_path: &'a Path,
+    pub(crate) key: &'a StoreKey,
+    pub(crate) pin: &'a NamespacePin,
 }
 
-fn write_object_with_pin(
-    base_path: &Path,
-    key: &[u8; 32],
-    kind: ObjectKind,
-    plaintext: &[u8],
-    namespace_pin: Option<&NamespacePin>,
-) -> std::io::Result<ObjectRef> {
-    write_object_with_pin_and_durability(
-        base_path,
-        key,
-        kind,
-        plaintext,
-        ObjectDurability::Immediate,
-        namespace_pin,
-    )
-}
-
-fn write_object_with_pin_and_durability(
-    base_path: &Path,
-    key: &[u8; 32],
-    kind: ObjectKind,
-    plaintext: &[u8],
-    durability: ObjectDurability,
-    namespace_pin: Option<&NamespacePin>,
-) -> std::io::Result<ObjectRef> {
-    if plaintext.len() as u64 > kind.max_plaintext_len() {
-        return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
-    }
-    if let Some(pin) = namespace_pin {
-        pin.verify(base_path)?;
-    } else {
-        ensure_layout(base_path)?;
-    }
-    loop {
-        let mut id = [0u8; 16];
-        crate::crypto::fill_random(&mut id);
-        let ciphertext =
-            encrypt_bytes(key, plaintext, &object_aad(kind, &id)).map_err(std::io::Error::other)?;
-        let reference = ObjectRef {
-            id,
-            digest: digest_bytes(&ciphertext),
-        };
-        let name = object_name(&reference.id);
-        let result = match namespace_pin {
-            Some(pin) => pin.write_object_file(
-                base_path,
-                &name,
+impl Objects<'_> {
+    /// Encrypts `plaintext` into a new object under a fresh random name.
+    fn write(
+        self,
+        kind: ObjectKind,
+        plaintext: &[u8],
+        durability: ObjectDurability,
+    ) -> std::io::Result<ObjectRef> {
+        if plaintext.len() as u64 > kind.max_plaintext_len() {
+            return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
+        }
+        loop {
+            let mut id = [0u8; 16];
+            crate::crypto::fill_random(&mut id);
+            let ciphertext = encrypt_bytes(&self.key.data_key, plaintext, &kind.aad(&id))
+                .map_err(std::io::Error::other)?;
+            let reference = ObjectRef {
+                id,
+                digest: digest_bytes(&ciphertext),
+            };
+            if self.pin.write_object_file(
+                self.base_path,
+                &object_name(&reference.id),
                 &ciphertext,
                 durability,
-                "publish immutable v2 object",
-            ),
-            None => {
-                let path = object_path(base_path, &reference)?;
-                match write_new_file(&path, &ciphertext, "publish immutable v2 object") {
-                    Ok(()) => Ok(true),
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-                    Err(error) => Err(error),
-                }
-            }
-        };
-        match result {
-            Ok(true) => {
+                "publish immutable object",
+            )? {
                 #[cfg(test)]
                 object_write_counter::record(kind);
-                crate::telemetry::counter("v2.objects_written", 1);
-                crate::telemetry::counter("v2.bytes_written", ciphertext.len() as u64);
+                crate::telemetry::counter("store.objects_written", 1);
+                crate::telemetry::counter("store.bytes_written", ciphertext.len() as u64);
                 return Ok(reference);
             }
-            Ok(false) => continue,
-            Err(error) => return Err(error),
         }
+    }
+
+    /// Reads an object and checks its digest, encryption and size.
+    fn read(self, kind: ObjectKind, reference: &ObjectRef) -> std::io::Result<Vec<u8>> {
+        #[cfg(test)]
+        object_read_counter::record(kind);
+        let name = object_name(&reference.id);
+        let ciphertext =
+            self.pin
+                .read_object_file(self.base_path, &name, kind.max_ciphertext_len())?;
+        if digest_bytes(&ciphertext) != reference.digest {
+            return Err(io_invalid(format!(
+                "immutable object {} has the wrong complete ciphertext digest",
+                self.pin.objects_path.join(&name).display()
+            )));
+        }
+        decrypt_bytes_owned(&self.key.data_key, ciphertext, &kind.aad(&reference.id))
+            .map_err(io_invalid)
+    }
+
+    fn read_generation(self, reference: ObjectRef) -> std::io::Result<Generation> {
+        let bytes = self.read(ObjectKind::Generation, &reference)?;
+        parse_generation(self.key, reference, &bytes)
     }
 }
 
-fn read_object(
-    base_path: &Path,
-    key: &[u8; 32],
-    kind: ObjectKind,
-    reference: &ObjectRef,
-) -> std::io::Result<Vec<u8>> {
-    read_object_with_pin(base_path, key, kind, reference, None)
-}
-
+/// Opens object bytes that did not come from this store's directory.
 fn decrypt_object_bytes(
-    key: &[u8; 32],
+    key: &StoreKey,
     kind: ObjectKind,
     reference: &ObjectRef,
     ciphertext: &[u8],
 ) -> std::io::Result<Vec<u8>> {
-    let max_ciphertext = kind
-        .max_plaintext_len()
-        .checked_add(CIPHERTEXT_OVERHEAD)
-        .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EFBIG))?;
-    if ciphertext.len() as u64 > max_ciphertext {
-        return Err(io_invalid(
-            "immutable v2 object exceeds its ciphertext bound",
-        ));
+    if ciphertext.len() as u64 > kind.max_ciphertext_len() {
+        return Err(io_invalid("immutable object exceeds its ciphertext bound"));
     }
     if digest_bytes(ciphertext) != reference.digest {
         return Err(io_invalid(format!(
-            "immutable v2 object {} has the wrong complete ciphertext digest",
+            "immutable object {} has the wrong complete ciphertext digest",
             object_name(&reference.id)
         )));
     }
-    let plaintext = crate::crypto::decrypt_bytes(key, ciphertext, &object_aad(kind, &reference.id))
-        .map_err(io_invalid)?;
-    if plaintext.len() as u64 > kind.max_plaintext_len() {
-        return Err(io_invalid("authenticated v2 object exceeds its type bound"));
-    }
-    Ok(plaintext)
+    crate::crypto::decrypt_bytes(&key.data_key, ciphertext, &kind.aad(&reference.id))
+        .map_err(io_invalid)
 }
 
-fn read_object_with_pin(
-    base_path: &Path,
-    key: &[u8; 32],
-    kind: ObjectKind,
-    reference: &ObjectRef,
-    namespace_pin: Option<&NamespacePin>,
-) -> std::io::Result<Vec<u8>> {
-    #[cfg(test)]
-    object_read_counter::record(kind);
-    let max_ciphertext = kind
-        .max_plaintext_len()
-        .checked_add(CIPHERTEXT_OVERHEAD)
-        .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EFBIG))?;
-    let name = object_name(&reference.id);
-    let (ciphertext, unpinned_path) = match namespace_pin {
-        Some(pin) => (
-            pin.read_object_file(base_path, &name, max_ciphertext)?,
-            None,
-        ),
-        None => {
-            let path = object_path(base_path, reference)?;
-            let ciphertext = read_bounded_regular(&path, max_ciphertext)?;
-            (ciphertext, Some(path))
-        }
-    };
-    if digest_bytes(&ciphertext) != reference.digest {
-        // Pinned reads already retain the exact objects-directory capability.
-        // Build this diagnostic path only on corruption so the normal read
-        // path does not re-resolve provider-controlled namespace topology.
-        let path = match unpinned_path {
-            Some(path) => path,
-            None => namespace_pin
-                .map(|pin| pin.objects_path.join(&name))
-                .ok_or_else(|| io_invalid("v2 object read lost its namespace location"))?,
-        };
-        return Err(io_invalid(format!(
-            "immutable v2 object {} has the wrong complete ciphertext digest",
-            path.display()
-        )));
-    }
-    let plaintext = decrypt_bytes_owned(key, ciphertext, &object_aad(kind, &reference.id))
-        .map_err(io_invalid)?;
-    if plaintext.len() as u64 > kind.max_plaintext_len() {
-        return Err(io_invalid("authenticated v2 object exceeds its type bound"));
-    }
-    Ok(plaintext)
-}
-
-fn serialize_metadata<T: Serialize>(value: &T, label: &str) -> std::io::Result<Vec<u8>> {
-    let bytes = serde_json::to_vec(value)
-        .map_err(|error| io_invalid(format!("serialize v2 {label}: {error}")))?;
-    if bytes.len() as u64 > MAX_METADATA_OBJECT {
-        return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
-    }
-    Ok(bytes)
-}
-
-fn read_tree(
-    base_path: &Path,
-    key: &[u8; 32],
-    reference: &ObjectRef,
-    expected_height: u8,
-) -> std::io::Result<TreeNode> {
-    read_tree_with_pin(base_path, key, reference, expected_height, None)
-}
-
-fn parse_tree_plaintext(expected_height: u8, bytes: &[u8]) -> std::io::Result<TreeNode> {
-    let node: TreeNode = serde_json::from_slice(bytes)
-        .map_err(|error| io_invalid(format!("parse authenticated v2 tree node: {error}")))?;
-    if node.format_version != FORMAT_VERSION || node.height != expected_height {
-        return Err(io_invalid("v2 tree node version/height mismatch"));
-    }
-    if node.slots.is_empty() || node.slots.len() > TREE_FANOUT as usize {
-        return Err(io_invalid("v2 tree node has an invalid fanout"));
-    }
-    let mut previous = None;
-    for entry in &node.slots {
-        if previous.is_some_and(|slot| slot >= entry.slot) {
-            return Err(io_invalid("v2 tree slots are not strictly ordered"));
-        }
-        previous = Some(entry.slot);
-    }
-    Ok(node)
-}
-
-fn read_tree_with_pin(
-    base_path: &Path,
-    key: &[u8; 32],
-    reference: &ObjectRef,
-    expected_height: u8,
-    namespace_pin: Option<&NamespacePin>,
-) -> std::io::Result<TreeNode> {
-    let bytes = read_object_with_pin(base_path, key, ObjectKind::Tree, reference, namespace_pin)?;
-    parse_tree_plaintext(expected_height, &bytes)
-}
-
-fn read_tree_with_pin_and_cache(
-    base_path: &Path,
-    key: &[u8; 32],
-    reference: &ObjectRef,
-    expected_height: u8,
-    namespace_pin: Option<&NamespacePin>,
-    read_cache: Option<&ReadCache>,
-) -> std::io::Result<Arc<TreeNode>> {
-    if let Some(cache) = read_cache
-        && let Some(node) = cache.get_tree(reference)
-    {
-        if node.format_version != FORMAT_VERSION || node.height != expected_height {
-            return Err(io_invalid("v2 tree node version/height mismatch"));
-        }
-        return Ok(node);
-    }
-    let node = Arc::new(read_tree_with_pin(
-        base_path,
-        key,
-        reference,
-        expected_height,
-        namespace_pin,
-    )?);
-    if let Some(cache) = read_cache {
-        cache.insert_tree(*reference, Arc::clone(&node));
-    }
-    Ok(node)
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-fn write_tree(base_path: &Path, key: &[u8; 32], node: &TreeNode) -> std::io::Result<ObjectRef> {
-    write_tree_with_pin(base_path, key, node, None)
-}
-
-fn write_tree_with_pin(
-    base_path: &Path,
-    key: &[u8; 32],
-    node: &TreeNode,
-    namespace_pin: Option<&NamespacePin>,
-) -> std::io::Result<ObjectRef> {
-    write_tree_with_pin_and_durability(
-        base_path,
-        key,
-        node,
-        ObjectDurability::Immediate,
-        namespace_pin,
-    )
-}
-
-fn write_tree_with_pin_and_durability(
-    base_path: &Path,
-    key: &[u8; 32],
-    node: &TreeNode,
-    durability: ObjectDurability,
-    namespace_pin: Option<&NamespacePin>,
-) -> std::io::Result<ObjectRef> {
-    write_object_with_pin_and_durability(
-        base_path,
-        key,
-        ObjectKind::Tree,
-        &serialize_metadata(node, "tree node")?,
-        durability,
-        namespace_pin,
-    )
-}
-
-fn digit(chunk_index: u64, height: u8) -> u8 {
-    ((chunk_index >> (u32::from(height) * 8)) & 0xff) as u8
-}
-
-fn required_height(chunk_index: u64) -> u8 {
-    let mut value = chunk_index;
-    let mut height = 0u8;
-    while value >= TREE_FANOUT {
-        value >>= 8;
-        height += 1;
-    }
-    height
-}
-
-fn find_child(node: &TreeNode, slot: u8) -> Option<ObjectRef> {
-    node.slots
-        .binary_search_by_key(&slot, |entry| entry.slot)
-        .ok()
-        .map(|index| node.slots[index].child)
-}
-
-fn get_chunk_ref(
-    base_path: &Path,
-    key: &[u8; 32],
-    node_ref: Option<ObjectRef>,
-    height: u8,
-    chunk_index: u64,
-    namespace_pin: Option<&NamespacePin>,
-) -> std::io::Result<Option<ObjectRef>> {
-    get_chunk_ref_cached(
-        base_path,
-        key,
-        node_ref,
-        height,
-        chunk_index,
-        namespace_pin,
-        None,
-    )
-}
-
-fn get_chunk_ref_cached(
-    base_path: &Path,
-    key: &[u8; 32],
-    mut node_ref: Option<ObjectRef>,
-    mut height: u8,
-    chunk_index: u64,
-    namespace_pin: Option<&NamespacePin>,
-    read_cache: Option<&ReadCache>,
-) -> std::io::Result<Option<ObjectRef>> {
-    // A short tree addresses only 256^(height + 1) chunks. Without this
-    // guard, the radix digits of a far sparse read would wrap and could alias
-    // a populated low chunk after a truncate-only growth.
-    if required_height(chunk_index) > height {
-        return Ok(None);
-    }
-    while let Some(reference) = node_ref {
-        let node = read_tree_with_pin_and_cache(
-            base_path,
-            key,
-            &reference,
-            height,
-            namespace_pin,
-            read_cache,
-        )?;
-        node_ref = find_child(&node, digit(chunk_index, height));
-        if height == 0 {
-            return Ok(node_ref);
-        }
-        height -= 1;
-    }
-    Ok(None)
-}
-
-fn cow_set_chunk(
-    base_path: &Path,
-    key: &[u8; 32],
-    node_ref: Option<ObjectRef>,
-    height: u8,
-    chunk_index: u64,
-    data_ref: Option<ObjectRef>,
-    namespace_pin: Option<&NamespacePin>,
-) -> std::io::Result<Option<ObjectRef>> {
-    let mut node = match node_ref {
-        Some(reference) => read_tree_with_pin(base_path, key, &reference, height, namespace_pin)?,
-        None => TreeNode {
-            format_version: FORMAT_VERSION,
-            height,
-            slots: Vec::new(),
-        },
-    };
-    let slot = digit(chunk_index, height);
-    let old_child = find_child(&node, slot);
-    let child = if height == 0 {
-        data_ref
-    } else {
-        cow_set_chunk(
-            base_path,
-            key,
-            old_child,
-            height - 1,
-            chunk_index,
-            data_ref,
-            namespace_pin,
-        )?
-    };
-    match node.slots.binary_search_by_key(&slot, |entry| entry.slot) {
-        Ok(index) => match child {
-            Some(child) => node.slots[index].child = child,
-            None => {
-                node.slots.remove(index);
-            }
-        },
-        Err(index) => {
-            if let Some(child) = child {
-                node.slots.insert(index, TreeSlot { slot, child });
-            }
-        }
-    }
-    if node.slots.is_empty() {
-        Ok(None)
-    } else {
-        write_tree_with_pin(base_path, key, &node, namespace_pin).map(Some)
-    }
-}
-
-fn grow_tree(
-    base_path: &Path,
-    key: &[u8; 32],
-    mut tree: Option<ObjectRef>,
-    mut current_height: u8,
-    required: u8,
-    namespace_pin: Option<&NamespacePin>,
-) -> std::io::Result<(Option<ObjectRef>, u8)> {
-    if required > MAX_TREE_HEIGHT {
-        return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
-    }
-    while current_height < required {
-        if let Some(child) = tree {
-            tree = Some(write_tree_with_pin(
-                base_path,
-                key,
-                &TreeNode {
-                    format_version: FORMAT_VERSION,
-                    height: current_height + 1,
-                    slots: vec![TreeSlot { slot: 0, child }],
-                },
-                namespace_pin,
-            )?);
-        }
-        current_height += 1;
-    }
-    Ok((tree, current_height))
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-fn load_file_root(
-    base_path: &Path,
-    key: &[u8; 32],
-    encoded: &str,
-    expected_size: u64,
-) -> std::io::Result<FileRoot> {
-    load_file_root_with_pin(base_path, key, encoded, expected_size, None)
-}
-
-fn load_file_root_with_pin(
-    base_path: &Path,
-    key: &[u8; 32],
-    encoded: &str,
-    expected_size: u64,
-    namespace_pin: Option<&NamespacePin>,
-) -> std::io::Result<FileRoot> {
-    load_file_root_with_pin_and_cache(base_path, key, encoded, expected_size, namespace_pin, None)
-}
-
-fn parse_file_root_plaintext(expected_size: u64, bytes: &[u8]) -> std::io::Result<FileRoot> {
-    let root: FileRoot = serde_json::from_slice(bytes)
-        .map_err(|error| io_invalid(format!("parse authenticated v2 file root: {error}")))?;
-    if root.format_version != FORMAT_VERSION
-        || root.size != expected_size
-        || root.height > MAX_TREE_HEIGHT
-        || (root.tree.is_none() && root.height != 0)
-    {
-        return Err(io_invalid("authenticated v2 file root is inconsistent"));
-    }
-    Ok(root)
-}
-
-fn load_file_root_with_pin_and_cache(
-    base_path: &Path,
-    key: &[u8; 32],
-    encoded: &str,
-    expected_size: u64,
-    namespace_pin: Option<&NamespacePin>,
-    read_cache: Option<&ReadCache>,
-) -> std::io::Result<FileRoot> {
-    if encoded.is_empty() {
-        if expected_size == 0 {
-            return Ok(FileRoot::empty());
-        }
-        return Err(io_invalid(
-            "nonempty v2 file has no authenticated file root",
-        ));
-    }
-    let reference = decode_file_root(encoded)
-        .ok_or_else(|| io_invalid("v2 file has an invalid authenticated root reference"))?;
-    if let Some(cache) = read_cache
-        && let Some(root) = cache.get_file_root(&reference)
-    {
-        if root.format_version != FORMAT_VERSION
-            || root.size != expected_size
-            || root.height > MAX_TREE_HEIGHT
-            || (root.tree.is_none() && root.height != 0)
-        {
-            return Err(io_invalid("authenticated v2 file root is inconsistent"));
-        }
-        return Ok(root);
-    }
-    let bytes = read_object_with_pin(
-        base_path,
-        key,
-        ObjectKind::FileRoot,
-        &reference,
-        namespace_pin,
-    )?;
-    let root = parse_file_root_plaintext(expected_size, &bytes)?;
-    if let Some(cache) = read_cache {
-        cache.insert_file_root(reference, root.clone());
-    }
-    Ok(root)
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-fn write_file_root(base_path: &Path, key: &[u8; 32], root: &FileRoot) -> std::io::Result<String> {
-    write_file_root_with_pin(base_path, key, root, None)
-}
-
-fn write_file_root_with_pin(
-    base_path: &Path,
-    key: &[u8; 32],
-    root: &FileRoot,
-    namespace_pin: Option<&NamespacePin>,
-) -> std::io::Result<String> {
-    write_file_root_with_pin_and_durability(
-        base_path,
-        key,
-        root,
-        ObjectDurability::Immediate,
-        namespace_pin,
-    )
-}
-
-fn write_file_root_with_pin_and_durability(
-    base_path: &Path,
-    key: &[u8; 32],
-    root: &FileRoot,
-    durability: ObjectDurability,
-    namespace_pin: Option<&NamespacePin>,
-) -> std::io::Result<String> {
-    let reference = write_object_with_pin_and_durability(
-        base_path,
-        key,
-        ObjectKind::FileRoot,
-        &serialize_metadata(root, "file root")?,
-        durability,
-        namespace_pin,
-    )?;
-    Ok(encode_file_root(&reference))
-}
-
-fn load_chunk(
-    base_path: &Path,
-    key: &[u8; 32],
-    root: &FileRoot,
-    chunk_index: u64,
-    namespace_pin: Option<&NamespacePin>,
-) -> std::io::Result<Vec<u8>> {
-    let Some(reference) = get_chunk_ref(
-        base_path,
-        key,
-        root.tree,
-        root.height,
-        chunk_index,
-        namespace_pin,
-    )?
-    else {
-        return Ok(Vec::new());
-    };
-    let bytes = read_object_with_pin(base_path, key, ObjectKind::Data, &reference, namespace_pin)?;
-    if bytes.len() > CHUNK_SIZE {
-        return Err(io_invalid("authenticated v2 data chunk is oversized"));
-    }
-    Ok(bytes)
-}
-
-fn load_chunk_cached(
-    base_path: &Path,
-    key: &[u8; 32],
-    root: &FileRoot,
-    chunk_index: u64,
-    namespace_pin: Option<&NamespacePin>,
-    read_cache: Option<&ReadCache>,
-) -> std::io::Result<Option<Arc<Vec<u8>>>> {
-    let Some(reference) = get_chunk_ref_cached(
-        base_path,
-        key,
-        root.tree,
-        root.height,
-        chunk_index,
-        namespace_pin,
-        read_cache,
-    )?
-    else {
-        return Ok(None);
-    };
-    if let Some(cache) = read_cache
-        && let Some(bytes) = cache.get_data(&reference)
-    {
-        return Ok(Some(bytes));
-    }
-    let bytes = read_object_with_pin(base_path, key, ObjectKind::Data, &reference, namespace_pin)?;
-    if bytes.len() > CHUNK_SIZE {
-        return Err(io_invalid("authenticated v2 data chunk is oversized"));
-    }
-    let bytes = Arc::new(bytes);
-    if let Some(cache) = read_cache {
-        cache.insert_data(reference, Arc::clone(&bytes));
-    }
-    Ok(Some(bytes))
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn read_file_range(
-    base_path: &Path,
-    key: &[u8; 32],
-    encoded_root: &str,
-    file_size: u64,
-    offset: u64,
-    requested: usize,
-) -> std::io::Result<Vec<u8>> {
-    read_file_range_with_pin_and_cache(
-        base_path,
-        key,
-        encoded_root,
-        file_size,
-        offset,
-        requested,
-        None,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn read_file_range_with_pin_and_cache(
-    base_path: &Path,
-    key: &[u8; 32],
-    encoded_root: &str,
-    file_size: u64,
-    offset: u64,
-    requested: usize,
-    namespace_pin: Option<&NamespacePin>,
-    read_cache: Option<&ReadCache>,
-) -> std::io::Result<Vec<u8>> {
-    if offset >= file_size || requested == 0 {
-        return Ok(Vec::new());
-    }
-    let root = load_file_root_with_pin_and_cache(
-        base_path,
-        key,
-        encoded_root,
-        file_size,
-        namespace_pin,
-        read_cache,
-    )?;
-    let remaining = file_size - offset;
-    // Cached FUSE reads must return the complete requested range except at EOF;
-    // otherwise the kernel substitutes zeroes for the missing tail. The
-    // negotiated request ceiling bounds this response, while the loop below
-    // retains only one decrypted data chunk at a time (plus the bounded read
-    // cache when supplied by a mount).
-    let result_len = usize::try_from(remaining.min(requested as u64))
-        .map_err(|_| std::io::Error::from_raw_os_error(libc::EFBIG))?;
-    if result_len > MAX_FUSE_READ_SIZE {
-        return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
-    }
-    let mut result = Vec::new();
-    result
-        .try_reserve_exact(result_len)
-        .map_err(|_| std::io::Error::from_raw_os_error(libc::ENOMEM))?;
-    result.resize(result_len, 0);
-
-    let mut result_offset = 0usize;
-    while result_offset < result.len() {
-        let absolute = offset
-            .checked_add(result_offset as u64)
-            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EFBIG))?;
-        let chunk_index = absolute / CHUNK_SIZE as u64;
-        let within = (absolute % CHUNK_SIZE as u64) as usize;
-        let take = (CHUNK_SIZE - within).min(result.len() - result_offset);
-        if let Some(chunk) = load_chunk_cached(
-            base_path,
-            key,
-            &root,
-            chunk_index,
-            namespace_pin,
-            read_cache,
-        )? && within < chunk.len()
-        {
-            let available = take.min(chunk.len() - within);
-            result[result_offset..result_offset + available]
-                .copy_from_slice(&chunk[within..within + available]);
-        }
-        result_offset += take;
-    }
-    Ok(result)
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn write_file_range(
-    base_path: &Path,
-    key: &[u8; 32],
-    encoded_root: &str,
-    file_size: u64,
-    offset: u64,
-    data: &[u8],
-) -> std::io::Result<(String, u64)> {
-    write_file_range_with_pin(base_path, key, encoded_root, file_size, offset, data, None)
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn write_file_range_with_pin(
-    base_path: &Path,
-    key: &[u8; 32],
-    encoded_root: &str,
-    file_size: u64,
-    offset: u64,
-    data: &[u8],
-    namespace_pin: Option<&NamespacePin>,
-) -> std::io::Result<(String, u64)> {
-    if data.is_empty() {
-        return Ok((encoded_root.to_string(), file_size));
-    }
-    if let Some(pin) = namespace_pin {
-        pin.verify(base_path)?;
-    }
-    let end = offset
-        .checked_add(data.len() as u64)
-        .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EFBIG))?;
-    let mut root = load_file_root_with_pin(base_path, key, encoded_root, file_size, namespace_pin)?;
-    let last_chunk = (end - 1) / CHUNK_SIZE as u64;
-    let (tree, height) = grow_tree(
-        base_path,
-        key,
-        root.tree,
-        root.height,
-        required_height(last_chunk),
-        namespace_pin,
-    )?;
-    root.tree = tree;
-    root.height = height;
-
-    let mut source_offset = 0usize;
-    let mut tree_changed = false;
-    while source_offset < data.len() {
-        let absolute = offset
-            .checked_add(source_offset as u64)
-            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EFBIG))?;
-        let chunk_index = absolute / CHUNK_SIZE as u64;
-        let within = (absolute % CHUNK_SIZE as u64) as usize;
-        let take = (CHUNK_SIZE - within).min(data.len() - source_offset);
-        let mut chunk = load_chunk(base_path, key, &root, chunk_index, namespace_pin)?;
-        let needed = within + take;
-        let incoming = &data[source_offset..source_offset + take];
-        if incoming
-            .iter()
-            .enumerate()
-            .all(|(index, byte)| chunk.get(within + index).copied().unwrap_or(0) == *byte)
-        {
-            source_offset += take;
-            continue;
-        }
-        if chunk.len() < needed {
-            chunk
-                .try_reserve(needed - chunk.len())
-                .map_err(|_| std::io::Error::from_raw_os_error(libc::ENOMEM))?;
-            chunk.resize(needed, 0);
-        }
-        chunk[within..needed].copy_from_slice(incoming);
-        let data_ref = if chunk.iter().all(|byte| *byte == 0) {
-            None
-        } else {
-            Some(write_object_with_pin(
-                base_path,
-                key,
-                ObjectKind::Data,
-                &chunk,
-                namespace_pin,
-            )?)
-        };
-        root.tree = cow_set_chunk(
-            base_path,
-            key,
-            root.tree,
-            root.height,
-            chunk_index,
-            data_ref,
-            namespace_pin,
-        )?;
-        tree_changed = true;
-        source_offset += take;
-    }
-    if root.tree.is_none() {
-        root.height = 0;
-    }
-    let new_size = root.size.max(end);
-    if !tree_changed && new_size == root.size {
-        return Ok((encoded_root.to_string(), root.size));
-    }
-    root.size = new_size;
-    let encoded = write_file_root_with_pin(base_path, key, &root, namespace_pin)?;
-    Ok((encoded, root.size))
-}
-
-/// One full visible dirty chunk supplied by the write overlay for batched
-/// materialization into an immutable v2 file tree.
-pub(crate) struct DirtyChunkUpdate<'a> {
-    pub(crate) chunk_index: u64,
-    pub(crate) bytes: &'a [u8],
-    /// Canonical digest of the untouched base chunk from `base_root` when the
-    /// chunk lies strictly before any `discard_from` shrink. When the updated
-    /// chunk hashes to the same canonical digest, no new data object or tree
-    /// rewrite is needed for this slot.
-    pub(crate) base_canonical_digest: Option<[u8; 32]>,
-}
-
-fn set_tree_slot(node: &mut TreeNode, slot: u8, child: Option<ObjectRef>) {
-    match node.slots.binary_search_by_key(&slot, |entry| entry.slot) {
-        Ok(index) => match child {
-            Some(child) => node.slots[index].child = child,
-            None => {
-                node.slots.remove(index);
-            }
-        },
-        Err(index) => {
-            if let Some(child) = child {
-                node.slots.insert(index, TreeSlot { slot, child });
-            }
-        }
-    }
-}
-
-/// Applies a sorted batch of chunk slot updates and optional post-shrink
-/// pruning to one subtree rooted at `node_ref`, writing each changed tree node
-/// bottom-up once.
-#[allow(clippy::too_many_arguments)]
-fn cow_apply_batch(
-    base_path: &Path,
-    key: &[u8; 32],
-    mut node_ref: Option<ObjectRef>,
-    height: u8,
-    prefix: u64,
-    prune_after_chunk: Option<u64>,
-    updates: &[(u64, Option<ObjectRef>)],
-    durability: ObjectDurability,
-    namespace_pin: Option<&NamespacePin>,
-) -> std::io::Result<Option<ObjectRef>> {
-    let subtree_mask: u64 = if height >= MAX_TREE_HEIGHT {
-        u64::MAX
-    } else {
-        (1u64 << (u32::from(height + 1) * 8)) - 1
-    };
-    let subtree_max = prefix | subtree_mask;
-
-    let effective_prune = match prune_after_chunk {
-        Some(max_chunk) if node_ref.is_some() => {
-            if prefix > max_chunk {
-                node_ref = None;
-                None
-            } else if max_chunk >= subtree_max {
-                None
-            } else {
-                Some(max_chunk)
-            }
-        }
-        _ => None,
-    };
-
-    if effective_prune.is_none() && updates.is_empty() {
-        return Ok(node_ref);
-    }
-
-    let original = match node_ref {
-        Some(reference) => Some(read_tree_with_pin(
-            base_path,
-            key,
-            &reference,
-            height,
-            namespace_pin,
-        )?),
-        None => None,
-    };
-    let mut node = match &original {
-        Some(existing) => existing.clone(),
-        None => TreeNode {
-            format_version: FORMAT_VERSION,
-            height,
-            slots: Vec::new(),
-        },
-    };
-
-    if let Some(max_chunk) = effective_prune {
-        let max_slot = digit(max_chunk, height);
-        node.slots.retain(|entry| entry.slot <= max_slot);
-    }
-
-    if height == 0 {
-        for &(chunk_index, data_ref) in updates {
-            set_tree_slot(&mut node, digit(chunk_index, 0), data_ref);
-        }
-    } else {
-        let prune_slot = effective_prune.map(|max_chunk| digit(max_chunk, height));
-        let mut prune_slot_handled = false;
-
-        let mut index = 0usize;
-        while index < updates.len() {
-            let slot = digit(updates[index].0, height);
-            let start = index;
-            while index < updates.len() && digit(updates[index].0, height) == slot {
-                index += 1;
-            }
-            let group = &updates[start..index];
-            let child_prefix = prefix | (u64::from(slot) << (u32::from(height) * 8));
-            let old_child = find_child(&node, slot);
-            let child_prune = if prune_slot == Some(slot) {
-                prune_slot_handled = true;
-                effective_prune
-            } else {
-                None
-            };
-            let new_child = cow_apply_batch(
-                base_path,
-                key,
-                old_child,
-                height - 1,
-                child_prefix,
-                child_prune,
-                group,
-                durability,
-                namespace_pin,
-            )?;
-            set_tree_slot(&mut node, slot, new_child);
-        }
-
-        if let Some(slot) = prune_slot
-            && !prune_slot_handled
-            && let Some(old_child) = find_child(&node, slot)
-        {
-            let child_prefix = prefix | (u64::from(slot) << (u32::from(height) * 8));
-            let new_child = cow_apply_batch(
-                base_path,
-                key,
-                Some(old_child),
-                height - 1,
-                child_prefix,
-                effective_prune,
-                &[],
-                durability,
-                namespace_pin,
-            )?;
-            set_tree_slot(&mut node, slot, new_child);
-        }
-    }
-
-    if node.slots.is_empty() {
-        Ok(None)
-    } else if original.as_ref() == Some(&node) {
-        Ok(node_ref)
-    } else {
-        write_tree_with_pin_and_durability(base_path, key, &node, durability, namespace_pin)
-            .map(Some)
-    }
-}
-
-/// Applies `updates` and `prune_after_chunk` to `(base_tree, base_height)`,
-/// growing the tree in memory to `height >= base_height` without writing
-/// intermediate wrapper nodes.
-#[allow(clippy::too_many_arguments)]
-fn apply_batch_at_height(
-    base_path: &Path,
-    key: &[u8; 32],
-    base_tree: Option<ObjectRef>,
-    base_height: u8,
-    height: u8,
-    prefix: u64,
-    prune_after_chunk: Option<u64>,
-    updates: &[(u64, Option<ObjectRef>)],
-    durability: ObjectDurability,
-    namespace_pin: Option<&NamespacePin>,
-) -> std::io::Result<Option<ObjectRef>> {
-    if height == base_height {
-        return cow_apply_batch(
-            base_path,
-            key,
-            base_tree,
-            base_height,
-            prefix,
-            prune_after_chunk,
-            updates,
-            durability,
-            namespace_pin,
-        );
-    }
-
-    let mut node = TreeNode {
-        format_version: FORMAT_VERSION,
-        height,
-        slots: Vec::new(),
-    };
-    let mut slot_zero_handled = false;
-
-    let mut index = 0usize;
-    while index < updates.len() {
-        let slot = digit(updates[index].0, height);
-        let start = index;
-        while index < updates.len() && digit(updates[index].0, height) == slot {
-            index += 1;
-        }
-        let group = &updates[start..index];
-        let child_prefix = prefix | (u64::from(slot) << (u32::from(height) * 8));
-        let new_child = if slot == 0 {
-            slot_zero_handled = true;
-            apply_batch_at_height(
-                base_path,
-                key,
-                base_tree,
-                base_height,
-                height - 1,
-                child_prefix,
-                prune_after_chunk,
-                group,
-                durability,
-                namespace_pin,
-            )?
-        } else {
-            cow_apply_batch(
-                base_path,
-                key,
-                None,
-                height - 1,
-                child_prefix,
-                None,
-                group,
-                durability,
-                namespace_pin,
-            )?
-        };
-        set_tree_slot(&mut node, slot, new_child);
-    }
-
-    if !slot_zero_handled && base_tree.is_some() {
-        let new_child = apply_batch_at_height(
-            base_path,
-            key,
-            base_tree,
-            base_height,
-            height - 1,
-            prefix,
-            prune_after_chunk,
-            &[],
-            durability,
-            namespace_pin,
-        )?;
-        set_tree_slot(&mut node, 0, new_child);
-    }
-
-    if node.slots.is_empty() {
-        Ok(None)
-    } else {
-        write_tree_with_pin_and_durability(base_path, key, &node, durability, namespace_pin)
-            .map(Some)
-    }
-}
-
-/// Materializes a batch of full visible dirty chunks (plus any overlay shrink
-/// and target logical size) into an immutable v2 file root in one pass:
-/// loads the existing file root once, writes each changed data chunk and each
-/// changed tree node bottom-up once using `durability`, and writes at most one
-/// new file root.
-///
-/// When `durability == ObjectDurability::Deferred` and `namespace_pin` is
-/// `Some`, callers must run [`NamespacePin::sync_objects`] (or
-/// [`NamespacePin::sync_pending_objects`], which
-/// `commit_with_optional_pin` runs automatically) before publishing any
-/// generation or root that references the returned file root.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn write_file_chunks_with_pin<'a, I>(
-    base_path: &Path,
-    key: &[u8; 32],
-    encoded_root: &str,
-    base_size: u64,
-    logical_size: u64,
-    discard_from: Option<u64>,
-    chunks: I,
-    durability: ObjectDurability,
-    namespace_pin: Option<&NamespacePin>,
-) -> std::io::Result<(String, u64)>
-where
-    I: IntoIterator<Item = DirtyChunkUpdate<'a>>,
-{
-    if let Some(pin) = namespace_pin {
-        pin.verify(base_path)?;
-    }
-    let effective_discard = discard_from.map_or(logical_size, |value| value.min(logical_size));
-    let visible_base = base_size.min(effective_discard);
-
-    if logical_size == 0 {
-        if base_size == 0 {
-            return Ok((encoded_root.to_string(), 0));
-        }
-        let mut root =
-            load_file_root_with_pin(base_path, key, encoded_root, base_size, namespace_pin)?;
-        root.tree = None;
-        root.height = 0;
-        root.size = 0;
-        let encoded = write_file_root_with_pin_and_durability(
-            base_path,
-            key,
-            &root,
-            durability,
-            namespace_pin,
-        )?;
-        if let Some(pin) = namespace_pin {
-            pin.verify(base_path)?;
-        }
-        return Ok((encoded, 0));
-    }
-
-    let shrink_boundary = if visible_base < base_size {
-        Some(visible_base / CHUNK_SIZE as u64)
-    } else {
-        None
-    };
-
-    let mut normalized: BTreeMap<u64, (&'a [u8], Option<[u8; 32]>)> = BTreeMap::new();
-    for update in chunks {
-        let offset = update
-            .chunk_index
-            .checked_mul(CHUNK_SIZE as u64)
-            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EFBIG))?;
-        if offset >= logical_size {
-            continue;
-        }
-        let max_len = usize::try_from((logical_size - offset).min(CHUNK_SIZE as u64))
-            .map_err(|_| std::io::Error::from_raw_os_error(libc::EFBIG))?;
-        let effective_bytes = &update.bytes[..update.bytes.len().min(max_len)];
-        let trusted_base_digest = match shrink_boundary {
-            Some(boundary) if update.chunk_index >= boundary => None,
-            _ => update.base_canonical_digest,
-        };
-        normalized.insert(update.chunk_index, (effective_bytes, trusted_base_digest));
-    }
-
-    let mut pending_chunks: BTreeMap<u64, Option<&'a [u8]>> = BTreeMap::new();
-    for (&chunk_index, &(bytes, base_digest)) in &normalized {
-        let canonical = canonical_chunk_slice(bytes);
-        if let Some(expected_base_digest) = base_digest
-            && digest_bytes(canonical) == expected_base_digest
-        {
-            continue;
-        }
-        if canonical.is_empty() {
-            pending_chunks.insert(chunk_index, None);
-        } else {
-            pending_chunks.insert(chunk_index, Some(canonical));
-        }
-    }
-
-    if visible_base == base_size && pending_chunks.is_empty() && logical_size == base_size {
-        return Ok((encoded_root.to_string(), base_size));
-    }
-
-    let mut root = load_file_root_with_pin(base_path, key, encoded_root, base_size, namespace_pin)?;
-
-    let (base_tree, base_height, prune_after_chunk, tail_truncation) =
-        if visible_base == 0 && base_size > 0 {
-            (None, 0u8, None, None)
-        } else if visible_base < base_size {
-            let max_chunk = (visible_base - 1) / CHUNK_SIZE as u64;
-            let tail_len = (visible_base % CHUNK_SIZE as u64) as usize;
-            let truncated_tail = if tail_len != 0 && !normalized.contains_key(&max_chunk) {
-                let mut tail = load_chunk(base_path, key, &root, max_chunk, namespace_pin)?;
-                if tail.len() > tail_len {
-                    tail.truncate(tail_len);
-                    let data_ref = if tail.iter().all(|&byte| byte == 0) {
-                        None
-                    } else {
-                        Some(write_object_with_pin_and_durability(
-                            base_path,
-                            key,
-                            ObjectKind::Data,
-                            &tail,
-                            durability,
-                            namespace_pin,
-                        )?)
-                    };
-                    Some((max_chunk, data_ref))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            (root.tree, root.height, Some(max_chunk), truncated_tail)
-        } else {
-            (root.tree, root.height, None, None)
-        };
-
-    let mut slot_updates: BTreeMap<u64, Option<ObjectRef>> = BTreeMap::new();
-    if let Some((chunk_index, data_ref)) = tail_truncation {
-        slot_updates.insert(chunk_index, data_ref);
-    }
-    for (chunk_index, maybe_bytes) in pending_chunks {
-        let data_ref = match maybe_bytes {
-            Some(bytes) => Some(write_object_with_pin_and_durability(
-                base_path,
-                key,
-                ObjectKind::Data,
-                bytes,
-                durability,
-                namespace_pin,
-            )?),
-            None => None,
-        };
-        slot_updates.insert(chunk_index, data_ref);
-    }
-
-    let max_written_height = slot_updates
-        .iter()
-        .filter_map(|(&chunk_index, data_ref)| data_ref.map(|_| required_height(chunk_index)))
-        .max()
-        .unwrap_or(0);
-    if max_written_height > MAX_TREE_HEIGHT {
-        return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
-    }
-    let target_height = base_height.max(max_written_height);
-
-    // A short tree addresses only 256^(target_height + 1) chunks; drop any
-    // clear-only update above that range so its low digits cannot alias a
-    // populated low slot.
-    let sorted_updates: Vec<(u64, Option<ObjectRef>)> = slot_updates
-        .into_iter()
-        .filter(|&(chunk_index, data_ref)| {
-            data_ref.is_some() || required_height(chunk_index) <= target_height
-        })
-        .collect();
-
-    let new_tree = if base_tree.is_none() && sorted_updates.is_empty() {
-        None
-    } else {
-        apply_batch_at_height(
-            base_path,
-            key,
-            base_tree,
-            base_height,
-            target_height,
-            0,
-            prune_after_chunk,
-            &sorted_updates,
-            durability,
-            namespace_pin,
-        )?
-    };
-    let new_height = if new_tree.is_none() { 0 } else { target_height };
-
-    if new_tree == root.tree && new_height == root.height && logical_size == root.size {
-        return Ok((encoded_root.to_string(), root.size));
-    }
-
-    root.tree = new_tree;
-    root.height = new_height;
-    root.size = logical_size;
-    let encoded =
-        write_file_root_with_pin_and_durability(base_path, key, &root, durability, namespace_pin)?;
-    if let Some(pin) = namespace_pin {
-        pin.verify(base_path)?;
-    }
-    Ok((encoded, root.size))
-}
-
-/// Writes `plaintext` as one complete new file.
-#[cfg(test)]
-pub(crate) fn import_authenticated_file(
-    base_path: &Path,
-    key: &[u8; 32],
-    plaintext: &[u8],
-) -> std::io::Result<String> {
-    write_file_range(base_path, key, "", 0, 0, plaintext).map(|(root, _)| root)
-}
-
-fn prune_after(
-    base_path: &Path,
-    key: &[u8; 32],
+fn parse_generation(
+    key: &StoreKey,
     reference: ObjectRef,
-    height: u8,
-    max_chunk: u64,
-    namespace_pin: Option<&NamespacePin>,
-) -> std::io::Result<Option<ObjectRef>> {
-    let original = read_tree_with_pin(base_path, key, &reference, height, namespace_pin)?;
-    let max_slot = digit(max_chunk, height);
-    let mut node = original.clone();
-    node.slots.retain(|entry| entry.slot <= max_slot);
-    if height > 0
-        && let Ok(index) = node
-            .slots
-            .binary_search_by_key(&max_slot, |entry| entry.slot)
-    {
-        let child = prune_after(
-            base_path,
-            key,
-            node.slots[index].child,
-            height - 1,
-            max_chunk,
-            namespace_pin,
-        )?;
-        match child {
-            Some(child) => node.slots[index].child = child,
-            None => {
-                node.slots.remove(index);
-            }
-        }
+    bytes: &[u8],
+) -> std::io::Result<Generation> {
+    let generation: Generation = wire::from_bytes(bytes)
+        .map_err(|error| io_invalid(format!("parse authenticated generation: {error}")))?;
+    if generation.format_version != FORMAT_VERSION {
+        return Err(io_invalid("authenticated generation is malformed"));
     }
-    if node.slots.is_empty() {
-        Ok(None)
-    } else if node == original {
-        Ok(Some(reference))
-    } else {
-        write_tree_with_pin(base_path, key, &node, namespace_pin).map(Some)
+    if generation.store_id != key.store_id {
+        return Err(io_invalid("generation belongs to a different store"));
     }
+    generation.link.check(reference)?;
+    generation.index.check()?;
+    Ok(generation)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn truncate_file(
-    base_path: &Path,
-    key: &[u8; 32],
-    encoded_root: &str,
-    old_size: u64,
-    new_size: u64,
-) -> std::io::Result<String> {
-    truncate_file_with_pin(base_path, key, encoded_root, old_size, new_size, None)
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn truncate_file_with_pin(
-    base_path: &Path,
-    key: &[u8; 32],
-    encoded_root: &str,
-    old_size: u64,
-    new_size: u64,
-    namespace_pin: Option<&NamespacePin>,
-) -> std::io::Result<String> {
-    if old_size == new_size {
-        return Ok(encoded_root.to_string());
-    }
-    if let Some(pin) = namespace_pin {
-        pin.verify(base_path)?;
-    }
-    let mut root = load_file_root_with_pin(base_path, key, encoded_root, old_size, namespace_pin)?;
-    if new_size == 0 {
-        root.tree = None;
-        root.height = 0;
-    } else if new_size < old_size {
-        let max_chunk = (new_size - 1) / CHUNK_SIZE as u64;
-        if let Some(tree) = root.tree
-            && required_height(max_chunk) <= root.height
-        {
-            root.tree = prune_after(base_path, key, tree, root.height, max_chunk, namespace_pin)?;
-        }
-        let tail_len = (new_size % CHUNK_SIZE as u64) as usize;
-        if tail_len != 0 {
-            let mut tail = load_chunk(base_path, key, &root, max_chunk, namespace_pin)?;
-            if tail.len() > tail_len {
-                tail.truncate(tail_len);
-                let data_ref = if tail.iter().all(|byte| *byte == 0) {
-                    None
-                } else {
-                    Some(write_object_with_pin(
-                        base_path,
-                        key,
-                        ObjectKind::Data,
-                        &tail,
-                        namespace_pin,
-                    )?)
-                };
-                root.tree = cow_set_chunk(
-                    base_path,
-                    key,
-                    root.tree,
-                    root.height,
-                    max_chunk,
-                    data_ref,
-                    namespace_pin,
-                )?;
-            }
-        }
-    }
-    if root.tree.is_none() {
-        root.height = 0;
-    }
-    root.size = new_size;
-    let encoded = write_file_root_with_pin(base_path, key, &root, namespace_pin)?;
-    if let Some(pin) = namespace_pin {
-        pin.verify(base_path)?;
-    }
-    Ok(encoded)
-}
-
+/// Writes the changed index pages and the generation record for the commit
+/// after `previous`. Nothing is durable yet.
 fn write_generation(
-    base_path: &Path,
-    key: &[u8; 32],
-    index_json: &[u8],
+    objects: Objects<'_>,
+    index: &FileIndex,
+    contents: &BTreeMap<u64, FileContent>,
     previous: Option<&CommitState>,
-    namespace_pin: Option<&NamespacePin>,
-) -> std::io::Result<(ObjectRef, u64, [u8; 16])> {
-    if index_json.len() as u64 > ObjectKind::Index.max_plaintext_len() {
-        return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
-    }
-    let index =
-        write_object_with_pin(base_path, key, ObjectKind::Index, index_json, namespace_pin)?;
-    let number = previous
-        .map_or(Ok(1), |state| state.number.checked_add(1).ok_or(()))
-        .map_err(|()| std::io::Error::from_raw_os_error(libc::EOVERFLOW))?;
-    let lineage_id = previous.map(|state| state.lineage_id).unwrap_or_else(|| {
-        let mut lineage = [0u8; 16];
-        crate::crypto::fill_random(&mut lineage);
-        lineage
-    });
+) -> std::io::Result<(ObjectRef, GenerationLink, PageMap)> {
+    let (root, pages) = index::write(
+        objects,
+        previous.map(|state| state.pages.as_ref()),
+        index,
+        contents,
+        ObjectDurability::Deferred,
+    )?;
+    let link = match previous {
+        Some(state) => GenerationLink {
+            number: state
+                .link
+                .number
+                .checked_add(1)
+                .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EOVERFLOW))?,
+            lineage_id: state.link.lineage_id,
+            previous: Some(state.generation),
+            origin: Some(state.link.origin_or(state.generation)),
+            checkpoint: None,
+        },
+        None => {
+            let mut lineage_id = [0u8; 16];
+            crate::crypto::fill_random(&mut lineage_id);
+            GenerationLink {
+                number: 1,
+                lineage_id,
+                previous: None,
+                origin: None,
+                checkpoint: None,
+            }
+        }
+    };
+    let reference = write_generation_record(objects, link.clone(), root)?;
+    Ok((reference, link, pages))
+}
+
+fn write_generation_record(
+    objects: Objects<'_>,
+    link: GenerationLink,
+    index: IndexRoot,
+) -> std::io::Result<ObjectRef> {
     let generation = Generation {
         format_version: FORMAT_VERSION,
-        number,
-        lineage_id,
+        store_id: objects.key.store_id,
+        link,
         index,
-        previous: previous.map(|state| state.generation),
-        origin: previous.map(|state| state.origin.unwrap_or(state.generation)),
-        checkpoint: None,
     };
-    let reference = write_object_with_pin(
-        base_path,
-        key,
+    objects.write(
         ObjectKind::Generation,
-        &serialize_metadata(&generation, "generation")?,
-        namespace_pin,
-    )?;
-    Ok((reference, number, lineage_id))
+        &wire::to_bytes(&generation),
+        ObjectDurability::Deferred,
+    )
+}
+
+/// Encrypts a control record. Its fingerprint identifies the exact bytes.
+fn seal_record<T: Wire>(
+    key: &StoreKey,
+    record: &T,
+    aad: &[u8],
+) -> std::io::Result<(Vec<u8>, RecoveryFingerprint)> {
+    let ciphertext = encrypt_bytes(&key.data_key, &wire::to_bytes(record), aad)
+        .map_err(std::io::Error::other)?;
+    let fingerprint = ciphertext_bytes_fingerprint(&ciphertext).map_err(std::io::Error::other)?;
+    Ok((ciphertext, fingerprint))
+}
+
+/// Opens a control record, which [`seal_record`] wrote.
+fn open_record<T: Wire>(
+    key: &StoreKey,
+    ciphertext: Vec<u8>,
+    aad: &[u8],
+    what: &str,
+) -> std::io::Result<T> {
+    let plaintext = decrypt_bytes_owned(&key.data_key, ciphertext, aad)
+        .map_err(|error| io_invalid(format!("authenticate {what}: {error}")))?;
+    wire::from_bytes(&plaintext)
+        .map_err(|error| io_invalid(format!("parse authenticated {what}: {error}")))
 }
 
 fn prepare_root(
-    key: &[u8; 32],
+    key: &StoreKey,
     generation: ObjectRef,
 ) -> std::io::Result<(Vec<u8>, RecoveryFingerprint)> {
     let pointer = RootPointer {
-        magic: ROOT_MAGIC.to_string(),
         format_version: FORMAT_VERSION,
         generation,
     };
-    let plaintext = serialize_metadata(&pointer, "root pointer")?;
-    let ciphertext = encrypt_bytes(key, &plaintext, ROOT_AAD).map_err(std::io::Error::other)?;
-    let fingerprint = ciphertext_bytes_fingerprint(&ciphertext).map_err(std::io::Error::other)?;
-    Ok((ciphertext, fingerprint))
+    seal_record(key, &pointer, ROOT_AAD)
+}
+
+/// The generation that the bytes of a `_root.age` file point to.
+pub(crate) fn decode_root(key: &StoreKey, ciphertext: Vec<u8>) -> std::io::Result<ObjectRef> {
+    if ciphertext.len() as u64 > MAX_ROOT_CIPHERTEXT {
+        return Err(io_invalid("root record exceeds its size bound"));
+    }
+    let pointer: RootPointer = open_record(key, ciphertext, ROOT_AAD, "root")?;
+    if pointer.format_version != FORMAT_VERSION {
+        return Err(io_invalid("authenticated root has an unsupported format"));
+    }
+    Ok(pointer.generation)
 }
 
 fn root_fingerprint(base_path: &Path) -> std::io::Result<Option<RecoveryFingerprint>> {
@@ -3338,289 +1850,349 @@ fn root_fingerprint(base_path: &Path) -> std::io::Result<Option<RecoveryFingerpr
     }
 }
 
-fn validate_manifest(manifest: &WriteManifest) -> std::io::Result<()> {
+/// Refuses to go on when `_kdf.json` is missing, damaged or belongs to another
+/// store. A passphrase change keeps the store id, so it is no difference.
+fn check_store_identity(base_path: &Path, key: &StoreKey) -> std::io::Result<()> {
+    match crate::crypto::load_store_id(base_path).map_err(io_invalid)? {
+        Some(store_id) if store_id == key.store_id => Ok(()),
+        Some(_) => Err(io_invalid("_kdf.json belongs to a different store")),
+        None => Err(io_invalid("_kdf.json is missing")),
+    }
+}
+
+fn validate_manifest(key: &StoreKey, manifest: &WriteManifest) -> std::io::Result<()> {
+    if manifest.store_id != key.store_id {
+        return Err(io_invalid("write manifest belongs to a different store"));
+    }
     let transaction_hex = to_hex(&manifest.transaction_id);
     let canonical_ready_names = manifest.root_ready_name
         == format!("{ROOT_READY_PREFIX}{transaction_hex}.ready")
         && manifest.manifest_ready_name
             == format!("{MANIFEST_READY_PREFIX}{transaction_hex}.ready");
-    if manifest.manifest_version != MANIFEST_VERSION
+    let first = manifest.generation_number == 1;
+    if manifest.format_version != FORMAT_VERSION
         || manifest.generation_number == 0
-        || ((manifest.generation_number == 1) != manifest.old_root.is_none())
-        || (manifest.generation_number == 1
-            && (manifest.previous_generation.is_some()
-                || manifest.origin_generation.is_some()
-                || manifest.checkpoint_origin.is_some()))
-        || (manifest.generation_number > 1
-            && (manifest.previous_generation.is_none() || manifest.origin_generation.is_none()))
-        || !manifest.kdf_fingerprint.is_exact()
-        || manifest
-            .old_root
-            .as_ref()
-            .is_some_and(|value| !value.has_full_content_identity())
-        || !manifest.new_root.has_full_content_identity()
+        || manifest.old_root.is_none() != first
+        || manifest.previous_generation.is_none() != first
+        || manifest.origin_generation.is_none() != first
+        || (first && manifest.checkpoint_origin.is_some())
         || !canonical_ready_names
     {
-        return Err(io_invalid("authenticated v2 write manifest is malformed"));
+        return Err(io_invalid("authenticated write manifest is malformed"));
     }
-    if let Some(ckpt) = &manifest.checkpoint_origin {
-        ckpt.validate(manifest.generation_number, Some(manifest.new_generation))?;
-        if manifest.previous_generation != Some(ckpt.prior_head)
-            || manifest.origin_generation != Some(ckpt.prior_origin)
+    if let Some(checkpoint) = &manifest.checkpoint_origin {
+        checkpoint.validate(manifest.generation_number, Some(manifest.new_generation))?;
+        if manifest.previous_generation != Some(checkpoint.prior_head)
+            || manifest.origin_generation != Some(checkpoint.prior_origin)
         {
             return Err(io_invalid(
-                "authenticated v2 checkpoint write manifest disagrees with its origin checkpoint",
+                "authenticated checkpoint write manifest disagrees with its origin checkpoint",
             ));
         }
     }
     Ok(())
 }
 
-fn decode_manifest_ciphertext(
-    key: &[u8; 32],
-    ciphertext: Vec<u8>,
-) -> std::io::Result<WriteManifest> {
-    let plaintext = decrypt_bytes_owned(key, ciphertext, MANIFEST_AAD)
-        .map_err(|error| io_invalid(format!("authenticate v2 write manifest: {error}")))?;
-    let manifest: WriteManifest = serde_json::from_slice(&plaintext)
-        .map_err(|error| io_invalid(format!("parse authenticated v2 write manifest: {error}")))?;
-    validate_manifest(&manifest)?;
+fn decode_manifest(key: &StoreKey, ciphertext: Vec<u8>) -> std::io::Result<WriteManifest> {
+    let manifest: WriteManifest = open_record(key, ciphertext, MANIFEST_AAD, "write manifest")?;
+    validate_manifest(key, &manifest)?;
     Ok(manifest)
 }
 
-/// Validate retained normal-write manifests before treating an absent
-/// canonical manifest as a completed transaction. This closes the race where
-/// a sync provider replaces `_write.manifest` between our byte comparison and
-/// namespace move: the raced bytes remain under the transaction-bound
-/// retained name and are rejected here on the next mount.
-fn audit_manifest_evidence(
-    base_path: &Path,
-    key: &[u8; 32],
-    namespace_pin: Option<&NamespacePin>,
-    validated_objects: &mut ValidatedObjectCache,
+/// What one mount, recovery or cleanup has completely checked already.
+#[derive(Debug, Default)]
+pub(crate) struct Validation {
+    pub(crate) contents: ValidatedObjectCache,
+    /// Generations whose history down to the origin was checked too.
+    generations: HashMap<ObjectRef, GenerationLink>,
+}
+
+impl Validation {
+    pub(crate) fn covers(&self, generation: &ObjectRef) -> bool {
+        self.generations.contains_key(generation)
+    }
+
+    fn link(&self, objects: Objects<'_>, reference: ObjectRef) -> std::io::Result<GenerationLink> {
+        match self.generations.get(&reference) {
+            Some(link) => Ok(link.clone()),
+            None => Ok(objects.read_generation(reference)?.link),
+        }
+    }
+
+    fn remember(&mut self, reference: ObjectRef, link: GenerationLink) {
+        if self.generations.len() < MAX_VALIDATED_GENERATIONS_CACHE
+            && self.generations.try_reserve(1).is_ok()
+        {
+            self.generations.insert(reference, link);
+        }
+    }
+}
+
+/// Reads everything that the files of `index` consist of.
+pub(crate) fn validate_files(
+    objects: Objects<'_>,
+    index: &FileIndex,
+    validation: &mut Validation,
 ) -> std::io::Result<()> {
-    audit_manifest_evidence_inner(base_path, key, namespace_pin, validated_objects, true)
+    index
+        .iter()
+        .try_for_each(|(inode, entry)| validate_file(objects, inode, entry, validation))
+}
+
+fn validate_file(
+    objects: Objects<'_>,
+    inode: u64,
+    entry: &InodeEntry,
+    validation: &mut Validation,
+) -> std::io::Result<()> {
+    content::validate(
+        objects,
+        &entry.content,
+        entry.size,
+        &mut validation.contents,
+    )
+    .map_err(|error| {
+        io_invalid(format!(
+            "encrypted file inode {inode} is not completely materialized and authenticated: {error}"
+        ))
+    })
+}
+
+/// Checks a generation and every older one down to its origin.
+///
+/// The newest one is checked completely. An older one costs only the index
+/// pages in which it differs from the next newer one, and the files on them
+/// that the newest one does not have in the same state.
+fn validate_lineage(
+    objects: Objects<'_>,
+    newest: ObjectRef,
+    validation: &mut Validation,
+) -> std::io::Result<()> {
+    let checked = walk_lineage(objects, newest, validation);
+    if checked.is_err() {
+        // The walk remembers generations before it has seen their origin.
+        validation.generations.clear();
+    }
+    checked
+}
+
+fn walk_lineage(
+    objects: Objects<'_>,
+    newest: ObjectRef,
+    validation: &mut Validation,
+) -> std::io::Result<()> {
+    if validation.covers(&newest) {
+        return Ok(());
+    }
+    let generation = objects.read_generation(newest)?;
+    let (head, mut pages) = index::load(objects, &generation.index)?;
+    validate_files(objects, &head, validation)?;
+
+    let origin = generation.link.origin_or(newest);
+    let mut reference = newest;
+    let mut link = generation.link;
+    loop {
+        validation.remember(reference, link.clone());
+        // The last one is the declared origin: a generation without a parent
+        // is its own origin, and every parent was compared with it below.
+        let Some(parent_reference) = link.previous else {
+            return Ok(());
+        };
+        let known = validation.generations.get(&parent_reference).cloned();
+        let (parent, parent_index) = match known {
+            Some(parent) => (parent, None),
+            None => {
+                let parent = objects.read_generation(parent_reference)?;
+                (parent.link, Some(parent.index))
+            }
+        };
+        if parent.number.checked_add(1) != Some(link.number)
+            || parent.lineage_id != link.lineage_id
+            || parent.origin_or(parent_reference) != origin
+        {
+            return Err(io_invalid(
+                "authenticated generation lineage has an inconsistent parent",
+            ));
+        }
+        let Some(parent_index) = parent_index else {
+            return Ok(());
+        };
+        pages.follow(objects, &parent_index, &mut |records| {
+            records
+                .iter()
+                .filter(|(inode, entry)| {
+                    head.get(*inode)
+                        .is_none_or(|new| new.content != entry.content || new.size != entry.size)
+                })
+                .try_for_each(|(inode, entry)| validate_file(objects, *inode, entry, validation))
+        })?;
+        reference = parent_reference;
+        link = parent;
+    }
+}
+
+/// Checks the retained manifests of finished commits before a missing
+/// `_write.manifest` counts as a finished commit. A sync provider can replace
+/// that file between our comparison and the move into `evidence/`; the wrong
+/// bytes then have a transaction-bound name and are refused here.
+fn audit_manifest_evidence(
+    objects: Objects<'_>,
+    validation: &mut Validation,
+) -> std::io::Result<()> {
+    audit_manifest_evidence_inner(objects, validation, true)
 }
 
 fn audit_manifest_evidence_inner(
-    base_path: &Path,
-    key: &[u8; 32],
-    namespace_pin: Option<&NamespacePin>,
-    validated_objects: &mut ValidatedObjectCache,
+    objects: Objects<'_>,
+    validation: &mut Validation,
     enforce_cap: bool,
 ) -> std::io::Result<()> {
-    let evidence = namespace_pin.map_or_else(
-        || namespace_directory(base_path).join(EVIDENCE_DIRECTORY),
-        |pin| pin.evidence_path.clone(),
-    );
-    let mut validated_generations = HashSet::new();
-    if let Some(pin) = namespace_pin {
-        let visit = |raw_name: &OsStr| {
-            audit_manifest_evidence_entry(
-                base_path,
-                &evidence,
-                key,
-                raw_name,
-                Some(pin),
-                &mut validated_generations,
-                validated_objects,
-            )
-        };
-        if enforce_cap {
-            pin.for_each_evidence_entry(base_path, visit)
-        } else {
-            let count = pin.for_each_evidence_entry_unbounded(base_path, visit)?;
-            pin.set_evidence_entry_count(count);
-            Ok(())
+    let mut primed = false;
+    let visit = |raw_name: &OsStr| {
+        if !primed {
+            primed = true;
+            // Nearly every manifest belongs to the current history. Checking
+            // that first costs one walk instead of one per manifest. A
+            // failure is reported by the checks that need the result.
+            let _ = read_bounded_regular(&objects.base_path.join(ROOT_FILE), MAX_ROOT_CIPHERTEXT)
+                .and_then(|root| decode_root(objects.key, root))
+                .and_then(|head| validate_lineage(objects, head, validation));
         }
+        audit_manifest_evidence_entry(objects, raw_name, validation)
+    };
+    if enforce_cap {
+        objects
+            .pin
+            .for_each_evidence_entry(objects.base_path, visit)
     } else {
-        let entries = match fs::read_dir(&evidence) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error),
-        };
-        for entry in entries {
-            let raw_name = entry?.file_name();
-            audit_manifest_evidence_entry(
-                base_path,
-                &evidence,
-                key,
-                &raw_name,
-                None,
-                &mut validated_generations,
-                validated_objects,
-            )?;
-        }
+        let count = objects
+            .pin
+            .for_each_evidence_entry_unbounded(objects.base_path, visit)?;
+        objects.pin.set_evidence_entry_count(count);
         Ok(())
     }
 }
 
-fn audit_manifest_evidence_entry(
-    base_path: &Path,
-    evidence: &Path,
-    key: &[u8; 32],
-    raw_name: &OsStr,
-    namespace_pin: Option<&NamespacePin>,
-    validated_generations: &mut HashSet<ObjectRef>,
-    validated_objects: &mut ValidatedObjectCache,
-) -> std::io::Result<()> {
-    let Some(name) = raw_name.to_str().map(str::to_string) else {
-        return Err(io_invalid(
-            "v2 evidence directory contains a non-UTF-8 entry",
-        ));
-    };
+enum EvidenceKind {
+    /// A manifest that was published as `_write.manifest`.
+    Manifest {
+        durable: bool,
+    },
+    ManifestReady,
+    Root,
+}
+
+/// Splits the name of a transaction's evidence file into the hexadecimal
+/// transaction id and its kind. Other names do not start with `normal-`.
+fn parse_evidence_name(raw_name: &OsStr) -> std::io::Result<Option<(&str, EvidenceKind)>> {
+    let name = raw_name
+        .to_str()
+        .ok_or_else(|| io_invalid("evidence directory contains a non-UTF-8 entry"))?;
     let Some(rest) = name.strip_prefix("normal-") else {
+        return Ok(None);
+    };
+    let (transaction, suffix) = rest
+        .split_at_checked(32)
+        .ok_or_else(|| io_invalid("evidence has a truncated transaction name"))?;
+    if from_hex::<16>(transaction).is_none() {
+        return Err(io_invalid(
+            "manifest evidence has an invalid transaction name",
+        ));
+    }
+    let is_retained = |value: &str| {
+        value == "retained"
+            || value.strip_prefix("retained-").is_some_and(|number| {
+                !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+            })
+    };
+    let kind = if suffix == "-manifest.durable" {
+        Some(EvidenceKind::Manifest { durable: true })
+    } else if suffix.strip_prefix("-manifest.").is_some_and(is_retained) {
+        Some(EvidenceKind::Manifest { durable: false })
+    } else if suffix
+        .strip_prefix("-manifest-ready.")
+        .is_some_and(is_retained)
+    {
+        Some(EvidenceKind::ManifestReady)
+    } else if suffix.strip_prefix("-root.").is_some_and(is_retained) {
+        Some(EvidenceKind::Root)
+    } else {
+        None
+    };
+    kind.map(|kind| Some((transaction, kind))).ok_or_else(|| {
+        io_invalid(format!(
+            "evidence directory contains an unexpected or provider-conflicted transaction entry {name:?}"
+        ))
+    })
+}
+
+fn audit_manifest_evidence_entry(
+    objects: Objects<'_>,
+    raw_name: &OsStr,
+    validation: &mut Validation,
+) -> std::io::Result<()> {
+    let Some((transaction, kind)) = parse_evidence_name(raw_name)? else {
         return Ok(());
     };
-    let transaction_hex = rest
-        .get(..32)
-        .ok_or_else(|| io_invalid("v2 evidence has a truncated transaction name"))?;
-    let transaction_id = from_hex::<16>(transaction_hex)
-        .ok_or_else(|| io_invalid("v2 manifest evidence has an invalid transaction name"))?;
-    let suffix = rest
-        .get(32..)
-        .ok_or_else(|| io_invalid("v2 evidence has an invalid transaction name"))?;
-    let numbered_retained = |value: &str| {
-        value.strip_prefix("retained-").is_some_and(|number| {
-            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
-        })
+    let (label, published) = match kind {
+        EvidenceKind::Root => return Ok(()),
+        EvidenceKind::Manifest { .. } => ("manifest evidence", true),
+        EvidenceKind::ManifestReady => ("manifest-ready evidence", false),
     };
-    let manifest_suffix = suffix.strip_prefix("-manifest.");
-    let manifest_ready_suffix = suffix.strip_prefix("-manifest-ready.");
-    let root_suffix = suffix.strip_prefix("-root.");
-    let allowed = manifest_suffix
-        .is_some_and(|value| value == "durable" || value == "retained" || numbered_retained(value))
-        || manifest_ready_suffix
-            .is_some_and(|value| value == "retained" || numbered_retained(value))
-        || root_suffix.is_some_and(|value| value == "retained" || numbered_retained(value));
-    if !allowed {
+    let path = objects.pin.evidence_path.join(raw_name);
+    let path = path.display();
+
+    let ciphertext = objects
+        .pin
+        .read_evidence_file(raw_name, MAX_MANIFEST_CIPHERTEXT)?;
+    let manifest = decode_manifest(objects.key, ciphertext.clone()).map_err(|error| {
+        io_invalid(format!("retained {label} {path} is not authentic: {error}"))
+    })?;
+    if from_hex(transaction) != Some(manifest.transaction_id) {
         return Err(io_invalid(format!(
-            "v2 evidence directory contains an unexpected or provider-conflicted transaction entry {name:?}"
+            "retained {label} {path} is bound to a different transaction"
         )));
     }
-    let read_evidence = |name: &OsStr| match namespace_pin {
-        Some(pin) => pin.read_evidence_file(name, MAX_MANIFEST_CIPHERTEXT),
-        None => read_bounded_regular(&evidence.join(name), MAX_MANIFEST_CIPHERTEXT),
-    };
-    let Some(manifest_suffix) = manifest_suffix else {
-        if let Some(ready_suffix) = manifest_ready_suffix {
-            let ciphertext = read_evidence(raw_name)?;
-            let manifest = decode_manifest_ciphertext(key, ciphertext).map_err(|error| {
-                io_invalid(format!(
-                    "retained v2 manifest-ready evidence {} is not authentic: {error}",
-                    evidence.join(raw_name).display()
-                ))
-            })?;
-            if manifest.transaction_id != transaction_id {
-                return Err(io_invalid(format!(
-                    "retained v2 manifest-ready evidence {} is bound to a different transaction",
-                    evidence.join(raw_name).display()
-                )));
-            }
-            validate_manifest_new_lineage(
-                base_path,
-                key,
-                &manifest,
-                namespace_pin,
-                validated_generations,
-                validated_objects,
+    if published && let Some(expected) = &manifest.old_root {
+        let root = objects
+            .pin
+            .read_evidence_file(
+                OsStr::new(&format!("normal-{transaction}-root.retained")),
+                MAX_ROOT_CIPHERTEXT,
             )
             .map_err(|error| {
                 io_invalid(format!(
-                    "retained v2 manifest-ready evidence {} does not retain its complete authenticated new-generation lineage: {error}",
-                    evidence.join(raw_name).display()
+                    "completed {label} {path} has no readable displaced-root evidence: {error}"
                 ))
             })?;
-            debug_assert!(ready_suffix == "retained" || numbered_retained(ready_suffix));
-        }
-        return Ok(());
-    };
-    let ciphertext = read_evidence(raw_name)?;
-    let manifest = decode_manifest_ciphertext(key, ciphertext.clone()).map_err(|error| {
+        validate_replaced_root(objects, &manifest, expected, root, validation).map_err(
+            |error| {
+                io_invalid(format!(
+                    "displaced-root evidence for completed {label} {path} cannot be verified: {error}"
+                ))
+            },
+        )?;
+    }
+    validate_new_generation(objects, &manifest, validation).map_err(|error| {
         io_invalid(format!(
-            "retained v2 manifest evidence {} is not authentic: {error}",
-            evidence.join(raw_name).display()
+            "retained {label} {path} does not retain its complete authenticated new-generation lineage: {error}"
         ))
     })?;
-    if manifest.transaction_id != transaction_id {
-        return Err(io_invalid(format!(
-            "retained v2 manifest evidence {} is bound to a different transaction",
-            evidence.join(raw_name).display()
-        )));
-    }
-    if let Some(expected_old_root) = manifest.old_root.as_ref() {
-        let root_name = OsString::from(format!("normal-{transaction_hex}-root.retained"));
-        let root_bytes = match namespace_pin {
-            Some(pin) => pin.read_evidence_file(&root_name, MAX_ROOT_CIPHERTEXT),
-            None => read_bounded_regular(&evidence.join(&root_name), MAX_ROOT_CIPHERTEXT),
-        }
-        .map_err(|error| {
-            io_invalid(format!(
-                "completed v2 manifest evidence {} has no readable displaced-root evidence: {error}",
-                evidence.join(raw_name).display()
-            ))
-        })?;
-        let actual_old_root =
-            ciphertext_bytes_fingerprint(&root_bytes).map_err(std::io::Error::other)?;
-        if &actual_old_root != expected_old_root {
-            return Err(io_invalid(format!(
-                "displaced-root evidence for completed v2 manifest {} differs from its authenticated old root",
-                evidence.join(raw_name).display()
-            )));
-        }
-        let (old_index, old_state) = match namespace_pin {
-            Some(pin) => load_root_bytes_with_pin(base_path, key, root_bytes, Some(pin)),
-            None => load_root_bytes(base_path, key, root_bytes),
-        }
-        .map_err(|error| {
-            io_invalid(format!(
-                "displaced-root evidence for completed v2 manifest {} cannot load its authenticated generation: {error}",
-                evidence.join(raw_name).display()
-            ))
-        })?;
-        validate_completed_manifest_old_lineage(
-            base_path,
-            key,
-            &manifest,
-            &old_index,
-            &old_state,
-            namespace_pin,
-            validated_generations,
-            validated_objects,
-        )
-        .map_err(|error| {
-            io_invalid(format!(
-                "displaced-root evidence for completed v2 manifest {} does not retain a complete authenticated generation lineage: {error}",
-                evidence.join(raw_name).display()
-            ))
-        })?;
-    }
-    validate_manifest_new_lineage(
-        base_path,
-        key,
-        &manifest,
-        namespace_pin,
-        validated_generations,
-        validated_objects,
-    )
-    .map_err(|error| {
-        io_invalid(format!(
-            "retained v2 manifest evidence {} does not retain its complete authenticated new-generation lineage: {error}",
-            evidence.join(raw_name).display()
-        ))
-    })?;
-    if manifest_suffix != "durable" {
-        let durable_name = OsString::from(format!("normal-{transaction_hex}-manifest.durable"));
-        let expected = read_evidence(&durable_name).map_err(|error| {
-            io_invalid(format!(
-                "retained v2 manifest evidence {} has no readable durable anchor: {error}",
-                evidence.join(raw_name).display()
-            ))
-        })?;
+    if matches!(kind, EvidenceKind::Manifest { durable: false }) {
+        let expected = objects
+            .pin
+            .read_evidence_file(
+                OsStr::new(&format!("normal-{transaction}-manifest.durable")),
+                MAX_MANIFEST_CIPHERTEXT,
+            )
+            .map_err(|error| {
+                io_invalid(format!(
+                    "retained {label} {path} has no readable durable anchor: {error}"
+                ))
+            })?;
         if ciphertext != expected {
             return Err(io_invalid(format!(
-                "retained v2 manifest evidence {} differs from its durable transaction anchor",
-                evidence.join(raw_name).display()
+                "retained {label} {path} differs from its durable anchor"
             )));
         }
     }
@@ -3684,8 +2256,8 @@ fn renameat_noreplace(
     target_directory: &File,
     target_name: &OsStr,
 ) -> std::io::Result<()> {
-    let source_name = c_name(source_name, "v2 evidence source name")?;
-    let target_name = c_name(target_name, "v2 evidence target name")?;
+    let source_name = c_name(source_name, "evidence source name")?;
+    let target_name = c_name(target_name, "evidence target name")?;
     let result = unsafe {
         libc::renameat2(
             source_directory.as_raw_fd(),
@@ -3709,8 +2281,8 @@ fn renameat_noreplace(
     target_directory: &File,
     target_name: &OsStr,
 ) -> std::io::Result<()> {
-    let source_name = c_name(source_name, "v2 evidence source name")?;
-    let target_name = c_name(target_name, "v2 evidence target name")?;
+    let source_name = c_name(source_name, "evidence source name")?;
+    let target_name = c_name(target_name, "evidence target name")?;
     let result = unsafe {
         libc::renameatx_np(
             source_directory.as_raw_fd(),
@@ -3747,8 +2319,8 @@ fn linkat_noreplace(
     target_directory: &File,
     target_name: &OsStr,
 ) -> std::io::Result<()> {
-    let source_name = c_name(source_name, "v2 evidence source name")?;
-    let target_name = c_name(target_name, "v2 evidence target name")?;
+    let source_name = c_name(source_name, "evidence source name")?;
+    let target_name = c_name(target_name, "evidence target name")?;
     let result = unsafe {
         libc::linkat(
             source_directory.as_raw_fd(),
@@ -3831,7 +2403,7 @@ fn rename_exchange(_first: &Path, _second: &Path) -> std::io::Result<()> {
 pub(crate) fn publish_noreplace(source: &Path, target: &Path) -> std::io::Result<bool> {
     match rename_noreplace(source, target) {
         Ok(()) => {
-            fault::checkpoint(DurabilityEvent::Rename, "publish authenticated v2 manifest")?;
+            fault::checkpoint(DurabilityEvent::Rename, "publish authenticated manifest")?;
             Ok(false)
         }
         Err(rename_error) if rename_error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -3839,7 +2411,7 @@ pub(crate) fn publish_noreplace(source: &Path, target: &Path) -> std::io::Result
         }
         Err(rename_error) => match fs::hard_link(source, target) {
             Ok(()) => {
-                fault::checkpoint(DurabilityEvent::Rename, "publish authenticated v2 manifest")?;
+                fault::checkpoint(DurabilityEvent::Rename, "publish authenticated manifest")?;
                 Ok(true)
             }
             Err(link_error) => Err(std::io::Error::other(format!(
@@ -3870,14 +2442,14 @@ fn publish_root(
         || fingerprint_file(root_ready, MAX_ROOT_CIPHERTEXT)? != manifest.new_root
     {
         return Err(io_invalid(
-            "canonical or staged v2 root changed immediately before atomic publication",
+            "canonical or staged root changed immediately before atomic publication",
         ));
     }
     let retained_ready = if manifest.old_root.is_some() {
         rename_exchange(root_ready, &root_path)?;
         fault::checkpoint(
             DurabilityEvent::Rename,
-            "atomically exchange authenticated v2 root",
+            "atomically exchange authenticated root",
         )?;
         true
     } else {
@@ -3886,7 +2458,7 @@ fn publish_root(
     File::open(base_path)?.sync_all()?;
     fault::checkpoint(
         DurabilityEvent::DirectorySync,
-        "persist authenticated v2 root publication",
+        "persist authenticated root publication",
     )?;
 
     // Inspect the displaced name first. If it is the exact old root, we can
@@ -3923,16 +2495,16 @@ fn publish_root(
         rename_exchange(root_ready, &root_path)?;
         fault::checkpoint(
             DurabilityEvent::Rename,
-            "roll back conflicted authenticated v2 root exchange",
+            "roll back conflicted authenticated root exchange",
         )?;
         File::open(base_path)?.sync_all()?;
         fault::checkpoint(
             DurabilityEvent::DirectorySync,
-            "persist conflicted v2 root rollback",
+            "persist conflicted root rollback",
         )?;
     }
     Err(io_invalid(
-        "v2 root publication encountered changed canonical or staging bytes; preserving all generations and transaction evidence",
+        "root publication encountered changed canonical or staging bytes; preserving all generations and transaction evidence",
     ))
 }
 
@@ -3943,7 +2515,7 @@ fn evidence_name(stem: &str, suffix: &str) -> std::io::Result<String> {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
     {
-        return Err(io_invalid("invalid v2 evidence name"));
+        return Err(io_invalid("invalid evidence name"));
     }
     if suffix.is_empty()
         || suffix.len() > 32
@@ -3951,18 +2523,12 @@ fn evidence_name(stem: &str, suffix: &str) -> std::io::Result<String> {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
     {
-        return Err(io_invalid("invalid v2 evidence suffix"));
+        return Err(io_invalid("invalid evidence suffix"));
     }
     Ok(format!("{stem}.{suffix}"))
 }
 
-fn evidence_path(base_path: &Path, stem: &str, suffix: &str) -> std::io::Result<PathBuf> {
-    Ok(namespace_directory(base_path)
-        .join(EVIDENCE_DIRECTORY)
-        .join(evidence_name(stem, suffix)?))
-}
-
-fn retained_fingerprint_with_pin(
+fn retained_fingerprint(
     base_path: &Path,
     evidence_stem: &str,
     max_len: u64,
@@ -3979,17 +2545,6 @@ fn retained_fingerprint_with_pin(
     }?;
     namespace_pin.verify(base_path)?;
     Ok(fingerprint)
-}
-
-fn verify_retained(path: &Path, expected: &[u8]) -> std::io::Result<()> {
-    let actual = read_bounded_regular(path, expected.len() as u64)?;
-    if actual != expected {
-        return Err(io_invalid(format!(
-            "retained transaction evidence {} differs from its authenticated expected bytes",
-            path.display()
-        )));
-    }
-    Ok(())
 }
 
 fn verify_retained_at(
@@ -4009,15 +2564,15 @@ fn verify_retained_at(
 fn source_parent_and_name(path: &Path) -> std::io::Result<(File, OsString)> {
     let parent = path
         .parent()
-        .ok_or_else(|| io_invalid("v2 transaction evidence has no parent directory"))?;
+        .ok_or_else(|| io_invalid("transaction evidence has no parent directory"))?;
     let name = path
         .file_name()
-        .ok_or_else(|| io_invalid("v2 transaction evidence has no file name"))?
+        .ok_or_else(|| io_invalid("transaction evidence has no file name"))?
         .to_os_string();
     Ok((open_directory_nofollow(parent)?, name))
 }
 
-pub(crate) fn retain_known_file_with_pin(
+pub(crate) fn retain_known_file(
     base_path: &Path,
     path: &Path,
     expected: &[u8],
@@ -4032,7 +2587,7 @@ pub(crate) fn retain_known_file_with_pin(
         Ok(actual) if actual == expected => {}
         Ok(_) => {
             return Err(io_invalid(format!(
-                "refusing to retain changed v2 transaction evidence as if it were known {}",
+                "refusing to retain changed transaction evidence as if it were known {}",
                 path.display()
             )));
         }
@@ -4047,7 +2602,7 @@ pub(crate) fn retain_known_file_with_pin(
                     namespace_pin.verify(base_path)
                 }
                 false => Err(namespace_changed(format!(
-                    "known v2 transaction evidence {} disappeared before it reached the pinned evidence directory",
+                    "known transaction evidence {} disappeared before it reached the pinned evidence directory",
                     path.display()
                 ))),
             };
@@ -4069,10 +2624,10 @@ pub(crate) fn retain_known_file_with_pin(
                 break;
             }
         }
-        duplicate.ok_or_else(|| io_invalid("too many replayed v2 evidence names"))?
+        duplicate.ok_or_else(|| io_invalid("too many replayed evidence names"))?
     };
     #[cfg(test)]
-    namespace_test_hook::checkpoint("before pinned v2 evidence rename");
+    namespace_test_hook::checkpoint("before pinned evidence rename");
     renameat_noreplace(
         &source_parent,
         &source_name,
@@ -4086,133 +2641,12 @@ pub(crate) fn retain_known_file_with_pin(
     source_parent.sync_all()?;
     fault::checkpoint(DurabilityEvent::DirectorySync, context)?;
     #[cfg(test)]
-    namespace_test_hook::checkpoint("before pinned v2 evidence target verification");
+    namespace_test_hook::checkpoint("before pinned evidence target verification");
     verify_retained_at(namespace_pin, &target, expected)?;
     namespace_pin.verify(base_path)
 }
 
-pub(crate) fn retain_known_file(
-    base_path: &Path,
-    path: &Path,
-    expected: &[u8],
-    evidence_stem: &str,
-    context: &str,
-) -> std::io::Result<()> {
-    ensure_layout(base_path)?;
-    let retained = evidence_path(base_path, evidence_stem, "retained")?;
-    match read_bounded_regular(path, expected.len() as u64) {
-        Ok(actual) if actual == expected => {}
-        Ok(_) => {
-            return Err(io_invalid(format!(
-                "refusing to retain changed v2 transaction evidence as if it were known {}",
-                path.display()
-            )));
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return match backing_entry_exists(&retained)? {
-                true => verify_retained(&retained, expected),
-                false => Ok(()),
-            };
-        }
-        Err(error) => return Err(error),
-    }
-    // A crash after destination-directory fsync but before source-directory
-    // fsync may legitimately replay the old source name while an exact retained
-    // name is already durable. Move each replay to a monotonically numbered,
-    // transaction-bound duplicate instead of unlinking it. Normal cleanup uses
-    // only `.retained`; extra names are created only after such a replay.
-    let target = if !backing_entry_exists(&retained)? {
-        retained
-    } else {
-        verify_retained(&retained, expected)?;
-        let mut duplicate = None;
-        for number in 1..=1024u16 {
-            let candidate = evidence_path(base_path, evidence_stem, &format!("retained-{number}"))?;
-            if backing_entry_exists(&candidate)? {
-                verify_retained(&candidate, expected)?;
-            } else {
-                duplicate = Some(candidate);
-                break;
-            }
-        }
-        duplicate.ok_or_else(|| io_invalid("too many replayed v2 evidence names"))?
-    };
-    let source_parent = path
-        .parent()
-        .ok_or_else(|| io_invalid("v2 transaction evidence has no parent directory"))?;
-    let evidence = namespace_directory(base_path).join(EVIDENCE_DIRECTORY);
-    rename_noreplace(path, &target)?;
-    fault::checkpoint(DurabilityEvent::Rename, context)?;
-    fault::checkpoint(DurabilityEvent::Cleanup, context)?;
-    File::open(&evidence)?.sync_all()?;
-    fault::checkpoint(DurabilityEvent::DirectorySync, context)?;
-    if source_parent != evidence {
-        File::open(source_parent)?.sync_all()?;
-        fault::checkpoint(DurabilityEvent::DirectorySync, context)?;
-    }
-    verify_retained(&target, expected)
-}
-
 fn retain_manifest_last(
-    base_path: &Path,
-    path: &Path,
-    expected: &[u8],
-    evidence_stem: &str,
-) -> std::io::Result<()> {
-    ensure_layout(base_path)?;
-    let durable = evidence_path(base_path, evidence_stem, "durable")?;
-    match fs::hard_link(path, &durable) {
-        Ok(()) => {
-            fault::checkpoint(
-                DurabilityEvent::Write,
-                "create durable v2 manifest evidence link",
-            )?;
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            verify_retained(&durable, expected)?;
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            verify_retained(&durable, expected)?;
-            return Ok(());
-        }
-        Err(link_error) => match write_new_file(
-            &durable,
-            expected,
-            "write durable v2 manifest evidence copy",
-        ) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                verify_retained(&durable, expected)?;
-            }
-            Err(error) => {
-                return Err(std::io::Error::other(format!(
-                    "cannot preserve durable manifest evidence (hard link: {link_error}; copy: {error})"
-                )));
-            }
-        },
-    }
-    verify_retained(&durable, expected)?;
-    File::open(&durable)?.sync_all()?;
-    fault::checkpoint(
-        DurabilityEvent::FileSync,
-        "persist durable v2 manifest evidence link",
-    )?;
-    let evidence = namespace_directory(base_path).join(EVIDENCE_DIRECTORY);
-    File::open(&evidence)?.sync_all()?;
-    fault::checkpoint(
-        DurabilityEvent::DirectorySync,
-        "persist durable v2 manifest evidence name",
-    )?;
-    retain_known_file(
-        base_path,
-        path,
-        expected,
-        evidence_stem,
-        "retain committed v2 write manifest last",
-    )
-}
-
-fn retain_manifest_last_with_pin(
     base_path: &Path,
     path: &Path,
     expected: &[u8],
@@ -4226,7 +2660,7 @@ fn retain_manifest_last_with_pin(
         read_bounded_regular_at(&source_parent, &source_name, expected.len() as u64)?;
     if source_bytes != expected {
         return Err(io_invalid(format!(
-            "refusing to retain changed v2 manifest {} as authenticated durable evidence",
+            "refusing to retain changed manifest {} as authenticated durable evidence",
             path.display()
         )));
     }
@@ -4234,7 +2668,7 @@ fn retain_manifest_last_with_pin(
         verify_retained_at(namespace_pin, &durable, expected)?;
     } else {
         #[cfg(test)]
-        namespace_test_hook::checkpoint("before pinned v2 manifest evidence link");
+        namespace_test_hook::checkpoint("before pinned manifest evidence link");
         match linkat_noreplace(
             &source_parent,
             &source_name,
@@ -4249,7 +2683,7 @@ fn retain_manifest_last_with_pin(
         }
         fault::checkpoint(
             DurabilityEvent::Write,
-            "create durable pinned v2 manifest evidence link",
+            "create durable pinned manifest evidence link",
         )?;
     }
     verify_retained_at(namespace_pin, &durable, expected)?;
@@ -4257,26 +2691,26 @@ fn retain_manifest_last_with_pin(
     durable_file.sync_all()?;
     fault::checkpoint(
         DurabilityEvent::FileSync,
-        "persist durable pinned v2 manifest evidence",
+        "persist durable pinned manifest evidence",
     )?;
     namespace_pin.evidence.sync_all()?;
     fault::checkpoint(
         DurabilityEvent::DirectorySync,
-        "persist durable pinned v2 manifest evidence name",
+        "persist durable pinned manifest evidence name",
     )?;
-    retain_known_file_with_pin(
+    retain_known_file(
         base_path,
         path,
         expected,
         evidence_stem,
-        "retain committed v2 write manifest last",
+        "retain committed write manifest last",
         namespace_pin,
     )
 }
 
 fn read_manifest(
     base_path: &Path,
-    key: &[u8; 32],
+    key: &StoreKey,
 ) -> std::io::Result<Option<(WriteManifest, Vec<u8>)>> {
     let path = base_path.join(WRITE_MANIFEST);
     let ciphertext = match read_bounded_regular(&path, MAX_MANIFEST_CIPHERTEXT) {
@@ -4284,534 +2718,249 @@ fn read_manifest(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    let manifest = decode_manifest_ciphertext(key, ciphertext.clone())?;
+    let manifest = decode_manifest(key, ciphertext.clone())?;
     Ok(Some((manifest, ciphertext)))
 }
 
 pub(crate) fn authenticate_recovery_intent_before_probe(
-    base_path: &Path,
-    key: &[u8; 32],
-    kdf_fingerprint: &RecoveryFingerprint,
-    namespace_pin: &NamespacePin,
-    validated_objects: &mut ValidatedObjectCache,
+    objects: Objects<'_>,
+    validation: &mut Validation,
 ) -> std::io::Result<()> {
-    namespace_pin.verify(base_path)?;
-    audit_manifest_evidence(base_path, key, Some(namespace_pin), validated_objects)?;
+    let Objects {
+        base_path,
+        key,
+        pin,
+    } = objects;
+    pin.verify(base_path)?;
+    audit_manifest_evidence(objects, validation)?;
     let Some((manifest, _)) = read_manifest(base_path, key)? else {
         return Err(io_invalid(
-            "v2 recovery intent disappeared before atomic-exchange preflight",
+            "recovery intent disappeared before atomic-exchange preflight",
         ));
     };
-    if &manifest.kdf_fingerprint != kdf_fingerprint {
-        return Err(io_invalid(
-            "KDF metadata differs from the authenticated v2 write manifest",
-        ));
-    }
+    check_store_identity(base_path, key)?;
     let current = root_fingerprint(base_path)?;
     if current != manifest.old_root && current.as_ref() != Some(&manifest.new_root) {
         return Err(io_invalid(
-            "canonical v2 root is neither the authenticated old nor new generation",
+            "canonical root is neither the authenticated old nor new generation",
         ));
     }
-    namespace_pin.verify(base_path)
+    pin.verify(base_path)
 }
 
-fn read_generation_record(
-    base_path: &Path,
-    key: &[u8; 32],
-    reference: ObjectRef,
-) -> std::io::Result<Generation> {
-    read_generation_record_with_pin(base_path, key, reference, None)
-}
-
-fn parse_generation_plaintext(
-    reference: ObjectRef,
-    generation_bytes: &[u8],
-) -> std::io::Result<Generation> {
-    let generation: Generation = serde_json::from_slice(generation_bytes)
-        .map_err(|error| io_invalid(format!("parse authenticated v2 generation: {error}")))?;
-    if generation.format_version != FORMAT_VERSION || generation.number == 0 {
-        return Err(io_invalid("authenticated v2 generation is malformed"));
-    }
-    if generation.previous == Some(reference) {
-        return Err(io_invalid("authenticated v2 generation references itself"));
-    }
-    match &generation.checkpoint {
-        None => {
-            if (generation.number == 1
-                && (generation.previous.is_some() || generation.origin.is_some()))
-                || (generation.number > 1
-                    && (generation.previous.is_none() || generation.origin.is_none()))
-            {
-                return Err(io_invalid(
-                    "authenticated v2 generation has inconsistent parent/origin metadata",
-                ));
-            }
-        }
-        Some(checkpoint) => {
-            if generation.number <= 1
-                || generation.previous.is_some()
-                || generation.origin.is_some()
-            {
-                return Err(io_invalid(
-                    "authenticated v2 origin-checkpoint generation has invalid parent/origin metadata",
-                ));
-            }
-            checkpoint.validate(generation.number, Some(reference))?;
-        }
-    }
-    Ok(generation)
-}
-
-fn parse_index_plaintext(index_bytes: &[u8]) -> std::io::Result<DiskIndex> {
-    let mut index: DiskIndex = serde_json::from_slice(index_bytes)
-        .map_err(|error| io_invalid(format!("parse authenticated v2 index: {error}")))?;
-    validate_disk_index(&index).map_err(io_invalid)?;
-    index.rebuild_child_names();
-    Ok(index)
-}
-
-fn read_generation_record_with_pin(
-    base_path: &Path,
-    key: &[u8; 32],
-    reference: ObjectRef,
-    namespace_pin: Option<&NamespacePin>,
-) -> std::io::Result<Generation> {
-    let generation_bytes = read_object_with_pin(
-        base_path,
-        key,
-        ObjectKind::Generation,
-        &reference,
-        namespace_pin,
-    )?;
-    parse_generation_plaintext(reference, &generation_bytes)
-}
-
-fn load_generation_with_pin(
-    base_path: &Path,
-    key: &[u8; 32],
-    reference: ObjectRef,
-    namespace_pin: Option<&NamespacePin>,
-) -> std::io::Result<(Generation, DiskIndex)> {
-    let generation = read_generation_record_with_pin(base_path, key, reference, namespace_pin)?;
-    let index_bytes = read_object_with_pin(
-        base_path,
-        key,
-        ObjectKind::Index,
-        &generation.index,
-        namespace_pin,
-    )?;
-    let index = parse_index_plaintext(&index_bytes)?;
-    Ok((generation, index))
-}
-
-fn load_root_bytes(
-    base_path: &Path,
-    key: &[u8; 32],
-    ciphertext: Vec<u8>,
-) -> std::io::Result<(DiskIndex, CommitState)> {
-    load_root_bytes_with_pin(base_path, key, ciphertext, None)
-}
-
-fn load_root_bytes_with_pin(
-    base_path: &Path,
-    key: &[u8; 32],
-    ciphertext: Vec<u8>,
-    namespace_pin: Option<&NamespacePin>,
-) -> std::io::Result<(DiskIndex, CommitState)> {
-    let fingerprint = ciphertext_bytes_fingerprint(&ciphertext).map_err(std::io::Error::other)?;
-    let plaintext = decrypt_bytes_owned(key, ciphertext, ROOT_AAD).map_err(io_invalid)?;
-    let pointer: RootPointer = serde_json::from_slice(&plaintext)
-        .map_err(|error| io_invalid(format!("parse authenticated v2 root: {error}")))?;
-    if pointer.magic != ROOT_MAGIC || pointer.format_version != FORMAT_VERSION {
-        return Err(io_invalid(
-            "authenticated v2 root has an unsupported format",
-        ));
-    }
-    let (generation, index) =
-        load_generation_with_pin(base_path, key, pointer.generation, namespace_pin)?;
-    Ok((
-        index,
-        CommitState {
-            number: generation.number,
-            generation: pointer.generation,
-            parent: generation.previous,
-            origin: generation.origin,
-            lineage_id: generation.lineage_id,
-            root_fingerprint: fingerprint,
-            checkpoint: generation.checkpoint,
-        },
-    ))
-}
-
-fn validate_manifest_new_lineage(
-    base_path: &Path,
-    key: &[u8; 32],
+/// Checks the root that a commit replaced: its exact bytes, and that the
+/// manifest continues the history it points to.
+fn validate_replaced_root(
+    objects: Objects<'_>,
     manifest: &WriteManifest,
-    namespace_pin: Option<&NamespacePin>,
-    validated_generations: &mut HashSet<ObjectRef>,
-    validated_objects: &mut ValidatedObjectCache,
+    expected: &RecoveryFingerprint,
+    root: Vec<u8>,
+    validation: &mut Validation,
 ) -> std::io::Result<()> {
-    let (generation, index) =
-        load_generation_with_pin(base_path, key, manifest.new_generation, namespace_pin)?;
-    if generation.number != manifest.generation_number
-        || generation.lineage_id != manifest.lineage_id
-        || generation.checkpoint != manifest.checkpoint_origin
-    {
-        return Err(io_invalid(
-            "new generation does not match its authenticated write manifest",
-        ));
+    if ciphertext_bytes_fingerprint(&root).map_err(std::io::Error::other)? != *expected {
+        return Err(io_invalid("it differs from the authenticated old root"));
     }
-    let expected_origin = if manifest.checkpoint_origin.is_some() {
-        if generation.previous.is_some() || generation.origin.is_some() {
-            return Err(io_invalid(
-                "origin-checkpoint generation must not declare previous or origin links",
-            ));
-        }
-        manifest.new_generation
-    } else {
-        if generation.previous != manifest.previous_generation
-            || generation.origin != manifest.origin_generation
-        {
-            return Err(io_invalid(
-                "new generation does not match its authenticated write manifest",
-            ));
-        }
-        manifest
-            .origin_generation
-            .unwrap_or(manifest.new_generation)
-    };
-    validate_complete_generation_lineage(
-        base_path,
-        key,
-        &index,
-        manifest.new_generation,
-        generation.number,
-        generation.previous,
-        generation.checkpoint.is_some(),
-        generation.lineage_id,
-        expected_origin,
-        namespace_pin,
-        validated_generations,
-        validated_objects,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn validate_completed_manifest_old_lineage(
-    base_path: &Path,
-    key: &[u8; 32],
-    manifest: &WriteManifest,
-    old_index: &DiskIndex,
-    old_state: &CommitState,
-    namespace_pin: Option<&NamespacePin>,
-    validated_generations: &mut HashSet<ObjectRef>,
-    validated_objects: &mut ValidatedObjectCache,
-) -> std::io::Result<()> {
-    let expected_previous = manifest
-        .previous_generation
-        .ok_or_else(|| io_invalid("completed update manifest has no previous generation"))?;
-    let expected_origin = manifest
-        .origin_generation
-        .ok_or_else(|| io_invalid("completed update manifest has no origin generation"))?;
-    if old_state.generation != expected_previous
-        || old_state.number.checked_add(1) != Some(manifest.generation_number)
-        || old_state.lineage_id != manifest.lineage_id
-        || old_state.origin.unwrap_or(old_state.generation) != expected_origin
+    let reference = decode_root(objects.key, root)?;
+    let link = validation.link(objects, reference)?;
+    if manifest.previous_generation != Some(reference)
+        || link.number.checked_add(1) != Some(manifest.generation_number)
+        || link.lineage_id != manifest.lineage_id
+        || manifest.origin_generation != Some(link.origin_or(reference))
     {
         return Err(io_invalid(
             "displaced root does not match the manifest's authenticated parent lineage",
         ));
     }
-
-    validate_complete_generation_lineage(
-        base_path,
-        key,
-        old_index,
-        old_state.generation,
-        old_state.number,
-        old_state.parent,
-        old_state.checkpoint.is_some(),
-        old_state.lineage_id,
-        expected_origin,
-        namespace_pin,
-        validated_generations,
-        validated_objects,
-    )
+    validate_lineage(objects, reference, validation)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn validate_complete_generation_lineage(
-    base_path: &Path,
-    key: &[u8; 32],
-    first_index: &DiskIndex,
-    first_reference: ObjectRef,
-    first_number: u64,
-    first_previous: Option<ObjectRef>,
-    first_is_checkpoint: bool,
-    lineage_id: [u8; 16],
-    expected_origin: ObjectRef,
-    namespace_pin: Option<&NamespacePin>,
-    validated_generations: &mut HashSet<ObjectRef>,
-    validated_objects: &mut ValidatedObjectCache,
-) -> std::io::Result<()> {
-    let validate_files = |index: &DiskIndex, validated_objects: &mut ValidatedObjectCache| {
-        match namespace_pin {
-            Some(pin) => {
-                validate_reachable_files_with_pin(base_path, key, index, pin, validated_objects)
-            }
-            None => validate_reachable_files_with_cache(base_path, key, index, validated_objects),
-        }
-        .map_err(io_invalid)
-    };
-    let remember =
-        |reference: ObjectRef, validated: &mut HashSet<ObjectRef>| -> std::io::Result<bool> {
-            if validated.contains(&reference) {
-                return Ok(false);
-            }
-            if validated.len() < MAX_VALIDATED_GENERATIONS_CACHE {
-                validated
-                    .try_reserve(1)
-                    .map_err(|_| std::io::Error::from_raw_os_error(libc::ENOMEM))?;
-                validated.insert(reference);
-            }
-            Ok(true)
-        };
-
-    let mut current_reference = first_reference;
-    let mut current_number = first_number;
-    let mut current_previous = first_previous;
-    let mut current_is_checkpoint = first_is_checkpoint;
-    if !remember(current_reference, validated_generations)? {
-        return Ok(());
-    }
-    validate_files(first_index, validated_objects)?;
-    loop {
-        if current_previous.is_none() {
-            if current_number == 1 {
-                if current_reference != expected_origin || current_is_checkpoint {
-                    return Err(io_invalid(
-                        "authenticated v2 generation lineage does not terminate at its declared origin",
-                    ));
-                }
-                return Ok(());
-            }
-            if !current_is_checkpoint || current_reference != expected_origin {
-                return Err(io_invalid(
-                    "authenticated v2 generation lineage does not terminate at its declared origin checkpoint",
-                ));
-            }
-            return Ok(());
-        }
-
-        let parent_reference = current_previous.expect("checked is_some above");
-        let (parent, parent_index) =
-            load_generation_with_pin(base_path, key, parent_reference, namespace_pin)?;
-        if parent.number.checked_add(1) != Some(current_number)
-            || parent.lineage_id != lineage_id
-            || parent.origin.unwrap_or(parent_reference) != expected_origin
-        {
-            return Err(io_invalid(
-                "authenticated v2 generation lineage has an inconsistent parent",
-            ));
-        }
-        if !remember(parent_reference, validated_generations)? {
-            return Ok(());
-        }
-        validate_files(&parent_index, validated_objects)?;
-        current_reference = parent_reference;
-        current_number = parent.number;
-        current_previous = parent.previous;
-        current_is_checkpoint = parent.checkpoint.is_some();
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn validate_pending_manifest_lineages(
-    base_path: &Path,
-    key: &[u8; 32],
+fn validate_new_generation(
+    objects: Objects<'_>,
     manifest: &WriteManifest,
-    current: &Option<RecoveryFingerprint>,
-    root_ready: &Path,
-    root_evidence_stem: &str,
-    namespace_pin: &NamespacePin,
-    validated_objects: &mut ValidatedObjectCache,
+    validation: &mut Validation,
 ) -> std::io::Result<()> {
-    if current != &manifest.old_root && current.as_ref() != Some(&manifest.new_root) {
+    if validation.link(objects, manifest.new_generation)? != manifest.link() {
         return Err(io_invalid(
-            "canonical v2 root is neither the authenticated old nor new generation; preserving conflict evidence",
+            "new generation does not match its authenticated write manifest",
         ));
     }
+    validate_lineage(objects, manifest.new_generation, validation)
+}
 
-    let mut validated_generations = HashSet::new();
-    if let Some(expected_old_root) = manifest.old_root.as_ref() {
-        let (old_index, old_state) = if current.as_ref() == Some(expected_old_root) {
-            let loaded = load_with_pin(base_path, key, namespace_pin).map_err(|error| {
-                io_invalid(format!(
-                    "pending v2 write intent does not retain its complete authenticated old-generation lineage: {error}"
-                ))
-            })?;
-            if &loaded.1.root_fingerprint != expected_old_root {
-                return Err(io_invalid(
-                    "canonical displaced root changed during pending-manifest validation",
-                ));
-            }
-            loaded
+/// Checks both sides of an unfinished commit before recovery finishes it.
+fn validate_pending_manifest(
+    objects: Objects<'_>,
+    manifest: &WriteManifest,
+    current: Option<&RecoveryFingerprint>,
+    root_ready: &Path,
+    root_evidence_stem: &str,
+    validation: &mut Validation,
+) -> std::io::Result<()> {
+    let old_root = manifest.old_root.as_ref();
+    if current != old_root && current != Some(&manifest.new_root) {
+        return Err(io_invalid(
+            "canonical root is neither the authenticated old nor new generation; preserving conflict evidence",
+        ));
+    }
+    if let Some(expected) = old_root {
+        let root = if current == old_root {
+            read_bounded_backing_file(&objects.base_path.join(ROOT_FILE), MAX_ROOT_CIPHERTEXT)?
+        } else if backing_entry_exists(root_ready)? {
+            read_bounded_regular(root_ready, MAX_ROOT_CIPHERTEXT)?
         } else {
-            let root_bytes = if backing_entry_exists(root_ready)? {
-                read_bounded_regular(root_ready, MAX_ROOT_CIPHERTEXT)?
-            } else {
-                let retained = OsString::from(evidence_name(root_evidence_stem, "retained")?);
-                namespace_pin
-                    .read_evidence_file(&retained, MAX_ROOT_CIPHERTEXT)
-                    .map_err(|error| {
-                        io_invalid(format!(
-                            "pending v2 write intent has no readable displaced-root evidence: {error}"
-                        ))
-                    })?
-            };
-            let actual =
-                ciphertext_bytes_fingerprint(&root_bytes).map_err(std::io::Error::other)?;
-            if &actual != expected_old_root {
-                return Err(io_invalid(
-                    "pending v2 write intent's displaced-root evidence differs from its authenticated old root",
-                ));
-            }
-            load_root_bytes_with_pin(base_path, key, root_bytes, Some(namespace_pin)).map_err(
-                |error| {
+            let retained = OsString::from(evidence_name(root_evidence_stem, "retained")?);
+            objects
+                .pin
+                .read_evidence_file(&retained, MAX_ROOT_CIPHERTEXT)
+                .map_err(|error| {
                     io_invalid(format!(
-                        "pending v2 write intent does not retain its complete authenticated old-generation lineage: {error}"
+                        "pending write intent has no readable displaced-root evidence: {error}"
                     ))
-                },
-            )?
+                })?
         };
-        validate_completed_manifest_old_lineage(
-            base_path,
-            key,
-            manifest,
-            &old_index,
-            &old_state,
-            Some(namespace_pin),
-            &mut validated_generations,
-            validated_objects,
-        )
-        .map_err(|error| {
+        validate_replaced_root(objects, manifest, expected, root, validation).map_err(|error| {
             io_invalid(format!(
-                "pending v2 write intent does not retain its complete authenticated old-generation lineage: {error}"
+                "pending write intent does not retain its complete authenticated old-generation lineage: {error}"
             ))
         })?;
     }
-    validate_manifest_new_lineage(
-        base_path,
-        key,
-        manifest,
-        Some(namespace_pin),
-        &mut validated_generations,
-        validated_objects,
-    )
-    .map_err(|error| {
+    validate_new_generation(objects, manifest, validation).map_err(|error| {
         io_invalid(format!(
-            "pending v2 write intent does not retain its complete authenticated new-generation lineage: {error}"
+            "pending write intent does not retain its complete authenticated new-generation lineage: {error}"
         ))
     })?;
-    namespace_pin.verify(base_path)
+    objects.pin.verify(objects.base_path)
 }
 
-pub(crate) fn load(base_path: &Path, key: &[u8; 32]) -> std::io::Result<(DiskIndex, CommitState)> {
-    let path = base_path.join(ROOT_FILE);
-    let ciphertext = read_bounded_backing_file(&path, MAX_ROOT_CIPHERTEXT)?;
-    load_root_bytes(base_path, key, ciphertext)
-}
-
-pub(crate) fn load_with_pin(
-    base_path: &Path,
-    key: &[u8; 32],
-    namespace_pin: &NamespacePin,
-) -> std::io::Result<(DiskIndex, CommitState)> {
-    namespace_pin.verify(base_path)?;
-    let path = base_path.join(ROOT_FILE);
-    let ciphertext = read_bounded_backing_file(&path, MAX_ROOT_CIPHERTEXT)?;
-    let loaded = load_root_bytes_with_pin(base_path, key, ciphertext, Some(namespace_pin))?;
-    namespace_pin.verify(base_path)?;
+/// Loads the published generation. This checks its record and its index, not
+/// the files that the index lists.
+pub(crate) fn load(objects: Objects<'_>) -> std::io::Result<(FileIndex, CommitState)> {
+    objects.pin.verify(objects.base_path)?;
+    let root = read_bounded_backing_file(&objects.base_path.join(ROOT_FILE), MAX_ROOT_CIPHERTEXT)?;
+    let loaded = load_root(objects, root)?;
+    objects.pin.verify(objects.base_path)?;
     Ok(loaded)
 }
 
-pub(crate) fn active_origin_checkpoint(
-    base_path: &Path,
-    key: &[u8; 32],
-    current: &CommitState,
-) -> std::io::Result<Option<OriginCheckpoint>> {
-    let origin_ref = current.origin.unwrap_or(current.generation);
-    if origin_ref == current.generation {
-        return Ok(current.checkpoint.clone());
-    }
-    let origin_record = read_generation_record(base_path, key, origin_ref)?;
-    Ok(origin_record.checkpoint)
+/// Loads the generation that the bytes of a `_root.age` file point to.
+fn load_root(objects: Objects<'_>, root: Vec<u8>) -> std::io::Result<(FileIndex, CommitState)> {
+    let root_fingerprint = ciphertext_bytes_fingerprint(&root).map_err(std::io::Error::other)?;
+    let reference = decode_root(objects.key, root)?;
+    let generation = objects.read_generation(reference)?;
+    let (index, pages) = index::load(objects, &generation.index)?;
+    Ok((
+        index,
+        CommitState {
+            generation: reference,
+            link: generation.link,
+            root_fingerprint,
+            pages: Arc::new(pages),
+        },
+    ))
 }
 
-fn commit_with_optional_pin(
-    base_path: &Path,
-    key: &[u8; 32],
-    index_json: &[u8],
+pub(crate) fn active_origin_checkpoint(
+    objects: Objects<'_>,
+    current: &CommitState,
+) -> std::io::Result<Option<OriginCheckpoint>> {
+    match current.link.origin {
+        None => Ok(current.link.checkpoint.clone()),
+        Some(origin) => Ok(objects.read_generation(origin)?.link.checkpoint),
+    }
+}
+
+/// Publishes `index` as the generation after `previous`. `contents` replaces
+/// the content of those inodes, whose objects the caller has written already;
+/// everything the new generation needs is synced before it is published.
+pub(crate) fn commit(
+    objects: Objects<'_>,
+    index: &FileIndex,
+    contents: &BTreeMap<u64, FileContent>,
     previous: Option<&CommitState>,
-    kdf_fingerprint: &RecoveryFingerprint,
-    namespace_pin: Option<&NamespacePin>,
 ) -> Result<CommitState, CommitFailure> {
+    let Objects { base_path, pin, .. } = objects;
     let started = std::time::Instant::now();
-    let mut recovery_required = false;
-    let mut own_intent_may_be_durable = false;
+    let mut intent = IntentState::default();
     let result = (|| -> std::io::Result<CommitState> {
-        if let Some(pin) = namespace_pin {
-            pin.verify_at(base_path, "before v2 commit")?;
-        }
-        match backing_entry_exists(&base_path.join(WRITE_MANIFEST)) {
-            Ok(true) => {
-                recovery_required = true;
-                return Err(io_invalid(
-                    "an authenticated v2 write manifest is already pending recovery",
-                ));
-            }
-            Ok(false) => {}
-            Err(error) => {
-                return Err(error);
-            }
-        }
-        let expected_old = previous.map(|state| state.root_fingerprint.clone());
-        if root_fingerprint(base_path)? != expected_old {
-            recovery_required = true;
+        pin.verify_at(base_path, "before commit")?;
+        if backing_entry_exists(&base_path.join(WRITE_MANIFEST))? {
+            intent.recovery_required = true;
             return Err(io_invalid(
-                "v2 root changed before copy-on-write generation preparation",
+                "an authenticated write manifest is already pending recovery",
             ));
         }
-        if let Some(pin) = namespace_pin {
-            pin.sync_pending_objects(
-                base_path,
-                "sync deferred v2 objects before generation commit",
-            )?;
+        if root_fingerprint(base_path)?.as_ref() != previous.map(|state| &state.root_fingerprint) {
+            intent.recovery_required = true;
+            return Err(io_invalid(
+                "root changed before copy-on-write generation preparation",
+            ));
         }
-        let (generation, number, lineage_id) =
-            write_generation(base_path, key, index_json, previous, namespace_pin)?;
+        let (generation, link, pages) = write_generation(objects, index, contents, previous)?;
+        pin.sync_pending_objects(base_path, "sync deferred objects before commit")?;
+        #[cfg(all(test, debug_assertions))]
+        assert_generation_reads_back(objects, generation, index, contents, &pages);
         publish_prepared_generation(
-            base_path,
-            key,
+            objects,
             previous,
-            kdf_fingerprint,
-            generation,
-            number,
-            lineage_id,
-            None,
+            PreparedGeneration {
+                reference: generation,
+                link,
+                pages: Arc::new(pages),
+            },
             true,
-            namespace_pin,
-            &mut recovery_required,
-            &mut own_intent_may_be_durable,
+            &mut intent,
         )
     })();
-    record_commit("v2.commit", "v2.commit_failed", started, result.is_ok());
-    result.map_err(|error| CommitFailure {
-        error,
-        recovery_required,
-        own_intent_may_be_durable,
-    })
+    record_commit(
+        "store.commit",
+        "store.commit_failed",
+        started,
+        result.is_ok(),
+    );
+    result.map_err(|error| intent.failure(error))
+}
+
+/// A partial index write must leave exactly the index that a complete one
+/// would. Left out of optimized test builds, which measure speed.
+#[cfg(all(test, debug_assertions))]
+fn assert_generation_reads_back(
+    objects: Objects<'_>,
+    generation: ObjectRef,
+    index: &FileIndex,
+    contents: &BTreeMap<u64, FileContent>,
+    pages: &PageMap,
+) {
+    let _uncounted = ObjectReadCounterGuard::start();
+    let mut expected = index.clone();
+    expected.committed(contents.clone());
+    let record = objects.read_generation(generation).unwrap();
+    let (loaded, loaded_pages) = index::load(objects, &record.index).unwrap();
+    assert_eq!(loaded, expected);
+    assert_eq!(&loaded_pages, pages);
+}
+
+/// How far a failed publication may have come.
+#[derive(Clone, Copy, Debug, Default)]
+struct IntentState {
+    recovery_required: bool,
+    own_intent_may_be_durable: bool,
+}
+
+impl IntentState {
+    fn failure(self, error: std::io::Error) -> CommitFailure {
+        CommitFailure {
+            error,
+            recovery_required: self.recovery_required,
+            own_intent_may_be_durable: self.own_intent_may_be_durable,
+        }
+    }
+}
+
+/// A generation whose objects are all durable.
+struct PreparedGeneration {
+    reference: ObjectRef,
+    link: GenerationLink,
+    pages: Arc<PageMap>,
 }
 
 /// Three-state classifier for reading back `_write.manifest` after
@@ -4842,281 +2991,197 @@ fn manifest_readback_indicates_own_intent(
 /// manifest, root exchange and evidence protocol shared by local commits and
 /// remote fast-forwards. The caller has verified that no manifest is pending
 /// and that the canonical root still equals `previous`.
-#[allow(clippy::too_many_arguments)]
 fn publish_prepared_generation(
-    base_path: &Path,
-    key: &[u8; 32],
+    objects: Objects<'_>,
     previous: Option<&CommitState>,
-    kdf_fingerprint: &RecoveryFingerprint,
-    generation: ObjectRef,
-    number: u64,
-    lineage_id: [u8; 16],
-    checkpoint_origin: Option<OriginCheckpoint>,
+    prepared: PreparedGeneration,
     allow_auto_fold: bool,
-    namespace_pin: Option<&NamespacePin>,
-    recovery_required: &mut bool,
-    own_intent_may_be_durable: &mut bool,
+    intent: &mut IntentState,
 ) -> std::io::Result<CommitState> {
-    {
-        let expected_old = previous.map(|state| state.root_fingerprint.clone());
-        if let Some(pin) = namespace_pin {
-            pin.verify_at(base_path, "after v2 generation preparation")?;
-        }
-        let (root_ciphertext, new_root) = prepare_root(key, generation)?;
+    let Objects {
+        base_path,
+        key,
+        pin,
+    } = objects;
+    let check_identity = |stage: &str| {
+        check_store_identity(base_path, key)
+            .map_err(|error| io_invalid(format!("cannot publish {stage}: {error}")))
+    };
+    let old_root = previous.map(|state| state.root_fingerprint.clone());
+    pin.verify_at(base_path, "after generation preparation")?;
+    let (root_ciphertext, new_root) = prepare_root(key, prepared.reference)?;
 
-        let mut transaction_id = [0u8; 16];
-        crate::crypto::fill_random(&mut transaction_id);
-        let transaction_hex = to_hex(&transaction_id);
-        let root_ready_name = format!("{ROOT_READY_PREFIX}{transaction_hex}.ready");
-        let manifest_ready_name = format!("{MANIFEST_READY_PREFIX}{transaction_hex}.ready");
-        let root_ready = base_path.join(&root_ready_name);
-        write_new_file(&root_ready, &root_ciphertext, "stage authenticated v2 root")?;
+    let mut transaction_id = [0u8; 16];
+    crate::crypto::fill_random(&mut transaction_id);
+    let transaction_hex = to_hex(&transaction_id);
+    let root_ready_name = format!("{ROOT_READY_PREFIX}{transaction_hex}.ready");
+    let manifest_ready_name = format!("{MANIFEST_READY_PREFIX}{transaction_hex}.ready");
+    let root_ready = base_path.join(&root_ready_name);
+    let manifest_ready = base_path.join(&manifest_ready_name);
+    let manifest_path = base_path.join(WRITE_MANIFEST);
+    let evidence_prefix = format!("normal-{transaction_hex}");
+    write_new_file(&root_ready, &root_ciphertext, "stage authenticated root")?;
 
-        let manifest = WriteManifest {
-            manifest_version: MANIFEST_VERSION,
-            transaction_id,
-            kdf_fingerprint: kdf_fingerprint.clone(),
-            old_root: expected_old.clone(),
-            new_root: new_root.clone(),
-            previous_generation: previous.map(|state| state.generation),
-            origin_generation: previous.map(|state| state.origin.unwrap_or(state.generation)),
-            new_generation: generation,
-            generation_number: number,
-            lineage_id,
-            root_ready_name,
-            manifest_ready_name: manifest_ready_name.clone(),
-            checkpoint_origin: checkpoint_origin.clone(),
-        };
-        let evidence_prefix = format!("normal-{}", to_hex(&manifest.transaction_id));
-        validate_manifest(&manifest)?;
-        let manifest_json = serde_json::to_vec(&manifest)
-            .map_err(|error| io_invalid(format!("serialize v2 write manifest: {error}")))?;
-        let manifest_ciphertext =
-            encrypt_bytes(key, &manifest_json, MANIFEST_AAD).map_err(std::io::Error::other)?;
-        if manifest_ciphertext.len() as u64 > MAX_MANIFEST_CIPHERTEXT {
-            return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
+    let manifest = WriteManifest {
+        format_version: FORMAT_VERSION,
+        transaction_id,
+        store_id: key.store_id,
+        old_root,
+        new_root,
+        previous_generation: previous.map(|state| state.generation),
+        origin_generation: previous.map(|state| state.link.origin_or(state.generation)),
+        new_generation: prepared.reference,
+        generation_number: prepared.link.number,
+        lineage_id: prepared.link.lineage_id,
+        root_ready_name,
+        manifest_ready_name,
+        checkpoint_origin: prepared.link.checkpoint.clone(),
+    };
+    validate_manifest(key, &manifest)?;
+    if manifest.link() != prepared.link {
+        return Err(io_invalid(
+            "prepared generation does not continue the published one",
+        ));
+    }
+    let (manifest_ciphertext, _) = seal_record(key, &manifest, MANIFEST_AAD)?;
+    if manifest_ciphertext.len() as u64 > MAX_MANIFEST_CIPHERTEXT {
+        return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
+    }
+    write_new_file(
+        &manifest_ready,
+        &manifest_ciphertext,
+        "stage authenticated write manifest",
+    )?;
+    if root_fingerprint(base_path)? != manifest.old_root {
+        intent.recovery_required = true;
+        return Err(io_invalid(
+            "root changed during generation preparation; refusing to publish write intent",
+        ));
+    }
+    if let Err(error) = ensure_no_head_siblings(base_path) {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            intent.recovery_required = true;
         }
-        let manifest_ready = base_path.join(&manifest_ready_name);
-        write_new_file(
-            &manifest_ready,
-            &manifest_ciphertext,
-            "stage authenticated v2 write manifest",
-        )?;
-        let manifest_path = base_path.join(WRITE_MANIFEST);
-        if root_fingerprint(base_path)? != expected_old {
-            *recovery_required = true;
-            return Err(io_invalid(
-                "v2 root changed during generation preparation; refusing to publish write intent",
-            ));
+        return Err(error);
+    }
+    if let Err(error) = check_identity("the write intent") {
+        intent.recovery_required = true;
+        return Err(error);
+    }
+    pin.verify_at(base_path, "before write intent publication")?;
+    // From this point onward, even an error returned immediately after a
+    // completed namespace operation may have published authenticated intent.
+    // The caller must latch read-only and recover before retrying.
+    intent.recovery_required = true;
+    let retained_ready = match publish_noreplace(&manifest_ready, &manifest_path) {
+        Ok(retained) => {
+            intent.own_intent_may_be_durable = true;
+            retained
         }
-        if let Err(error) = ensure_no_head_siblings(base_path) {
-            if error.kind() == std::io::ErrorKind::AlreadyExists {
-                *recovery_required = true;
-            }
+        Err(error) => {
+            #[cfg(test)]
+            namespace_test_hook::checkpoint("before manifest publish failure readback");
+            let readback = read_bounded_regular(&manifest_path, MAX_MANIFEST_CIPHERTEXT);
+            intent.own_intent_may_be_durable =
+                manifest_readback_indicates_own_intent(&readback, &manifest_ciphertext);
             return Err(error);
         }
-        let pre_intent_kdf = exact_fingerprint(&base_path.join("_kdf.json")).map_err(|error| {
-            io_invalid(format!(
-                "cannot revalidate KDF immediately before v2 write intent: {error}"
-            ))
-        })?;
-        if &pre_intent_kdf != kdf_fingerprint {
-            *recovery_required = true;
-            return Err(io_invalid(
-                "KDF metadata changed during generation preparation; refusing to publish write intent",
-            ));
-        }
-        if let Some(pin) = namespace_pin {
-            pin.verify_at(base_path, "before v2 write intent publication")?;
-        }
-        // From this point onward, even an error returned immediately after a
-        // completed namespace operation may have published authenticated intent.
-        // The caller must latch read-only and recover before retrying.
-        *recovery_required = true;
-        let retained_ready = match publish_noreplace(&manifest_ready, &manifest_path) {
-            Ok(retained) => {
-                *own_intent_may_be_durable = true;
-                retained
-            }
-            Err(error) => {
-                #[cfg(test)]
-                namespace_test_hook::checkpoint("before v2 manifest publish failure readback");
-                let readback = read_bounded_regular(&manifest_path, MAX_MANIFEST_CIPHERTEXT);
-                *own_intent_may_be_durable =
-                    manifest_readback_indicates_own_intent(&readback, &manifest_ciphertext);
-                return Err(error);
-            }
-        };
-        File::open(base_path)?.sync_all()?;
-        fault::checkpoint(
-            DurabilityEvent::DirectorySync,
-            "persist authenticated v2 write manifest",
+    };
+    File::open(base_path)?.sync_all()?;
+    fault::checkpoint(
+        DurabilityEvent::DirectorySync,
+        "persist authenticated write manifest",
+    )?;
+    if retained_ready {
+        retain_known_file(
+            base_path,
+            &manifest_ready,
+            &manifest_ciphertext,
+            &format!("{evidence_prefix}-manifest-ready"),
+            "retain published manifest staging evidence",
+            pin,
         )?;
-        if retained_ready {
-            let evidence_stem = format!("{evidence_prefix}-manifest-ready");
-            match namespace_pin {
-                Some(pin) => retain_known_file_with_pin(
-                    base_path,
-                    &manifest_ready,
-                    &manifest_ciphertext,
-                    &evidence_stem,
-                    "retain published v2 manifest staging evidence",
-                    pin,
-                )?,
-                None => retain_known_file(
-                    base_path,
-                    &manifest_ready,
-                    &manifest_ciphertext,
-                    &evidence_stem,
-                    "retain published v2 manifest staging evidence",
-                )?,
-            }
-        }
-
-        if let Some(pin) = namespace_pin {
-            pin.verify_at(base_path, "after v2 write intent publication")?;
-        }
-
-        if root_fingerprint(base_path)? != expected_old {
-            return Err(io_invalid(
-                "v2 root changed after manifest publication; preserving all transaction evidence",
-            ));
-        }
-        ensure_no_head_siblings(base_path)?;
-        let actual_kdf = exact_fingerprint(&base_path.join("_kdf.json")).map_err(|error| {
-            io_invalid(format!(
-                "cannot revalidate KDF metadata before v2 root publication: {error}"
-            ))
-        })?;
-        if &actual_kdf != kdf_fingerprint {
-            return Err(io_invalid(
-                "KDF metadata changed after manifest publication; preserving all transaction evidence",
-            ));
-        }
-        if let Some(pin) = namespace_pin {
-            pin.verify_at(base_path, "before v2 root publication")?;
-        }
-        let retained_root_ready = publish_root(base_path, &root_ready, &manifest)?;
-        if let Some(pin) = namespace_pin {
-            pin.verify_at(base_path, "after v2 root publication")?;
-        }
-        ensure_no_head_siblings(base_path)?;
-        let actual_kdf = exact_fingerprint(&base_path.join("_kdf.json")).map_err(|error| {
-            io_invalid(format!(
-                "cannot revalidate KDF metadata after v2 root publication: {error}"
-            ))
-        })?;
-        if &actual_kdf != kdf_fingerprint {
-            return Err(io_invalid(
-                "KDF metadata changed across v2 root publication; preserving both roots and all transaction evidence",
-            ));
-        }
-        if retained_root_ready {
-            let expected = manifest.old_root.as_ref().unwrap_or(&manifest.new_root);
-            let displaced = read_bounded_regular(&root_ready, MAX_ROOT_CIPHERTEXT)?;
-            if ciphertext_bytes_fingerprint(&displaced).map_err(std::io::Error::other)? != *expected
-            {
-                return Err(io_invalid(
-                    "displaced v2 root changed before evidence retention; preserving the write manifest",
-                ));
-            }
-            let evidence_stem = format!("{evidence_prefix}-root");
-            match namespace_pin {
-                Some(pin) => retain_known_file_with_pin(
-                    base_path,
-                    &root_ready,
-                    &displaced,
-                    &evidence_stem,
-                    "retain displaced authenticated v2 root evidence",
-                    pin,
-                )?,
-                None => retain_known_file(
-                    base_path,
-                    &root_ready,
-                    &displaced,
-                    &evidence_stem,
-                    "retain displaced authenticated v2 root evidence",
-                )?,
-            }
-        }
-        if root_fingerprint(base_path)?.as_ref() != Some(&new_root) {
-            return Err(io_invalid(
-                "canonical v2 root changed before manifest-last completion; preserving transaction evidence",
-            ));
-        }
-        ensure_no_head_siblings(base_path)?;
-        if exact_fingerprint(&base_path.join("_kdf.json"))
-            .map_err(|error| io_invalid(format!("revalidate KDF before manifest-last: {error}")))?
-            != *kdf_fingerprint
-        {
-            return Err(io_invalid(
-                "KDF metadata changed before manifest-last completion; preserving transaction evidence",
-            ));
-        }
-        if let Some(pin) = namespace_pin {
-            pin.verify_at(base_path, "before v2 manifest completion")?;
-        }
-        let manifest_evidence_stem = format!("{evidence_prefix}-manifest");
-        match namespace_pin {
-            Some(pin) => retain_manifest_last_with_pin(
-                base_path,
-                &manifest_path,
-                &manifest_ciphertext,
-                &manifest_evidence_stem,
-                pin,
-            )?,
-            None => retain_manifest_last(
-                base_path,
-                &manifest_path,
-                &manifest_ciphertext,
-                &manifest_evidence_stem,
-            )?,
-        }
-        if let Some(pin) = namespace_pin {
-            pin.verify_at(base_path, "after v2 manifest completion")?;
-            let added = 2 + usize::from(retained_root_ready) + usize::from(retained_ready);
-            pin.record_evidence_entries_added(added);
-        }
-        let commit_state = CommitState {
-            number,
-            generation,
-            parent: if checkpoint_origin.is_some() {
-                None
-            } else {
-                previous.map(|state| state.generation)
-            },
-            origin: if checkpoint_origin.is_some() {
-                None
-            } else {
-                manifest.origin_generation
-            },
-            lineage_id: manifest.lineage_id,
-            root_fingerprint: new_root,
-            checkpoint: checkpoint_origin,
-        };
-        if allow_auto_fold && let Some(pin) = namespace_pin {
-            let threshold = ledger::evidence_fold_threshold();
-            let known = pin.evidence_entry_count();
-            let should_fold = if known != EVIDENCE_COUNT_UNKNOWN {
-                known >= threshold
-            } else if threshold <= 64 || number.is_multiple_of(256) {
-                pin.count_evidence_entries_now()? >= threshold
-            } else {
-                false
-            };
-            if should_fold {
-                ledger::fold_completed_evidence_with_pin(
-                    base_path,
-                    key,
-                    kdf_fingerprint,
-                    &commit_state,
-                    pin,
-                    ledger::FoldMode::AutoBatch(ledger::AUTO_FOLD_BATCH_TRANSACTIONS),
-                )?;
-            }
-        }
-        Ok(commit_state)
     }
+    pin.verify_at(base_path, "after write intent publication")?;
+
+    if root_fingerprint(base_path)? != manifest.old_root {
+        return Err(io_invalid(
+            "root changed after manifest publication; preserving all transaction evidence",
+        ));
+    }
+    ensure_no_head_siblings(base_path)?;
+    check_identity("the root")?;
+    pin.verify_at(base_path, "before root publication")?;
+    let retained_root_ready = publish_root(base_path, &root_ready, &manifest)?;
+    pin.verify_at(base_path, "after root publication")?;
+    ensure_no_head_siblings(base_path)?;
+    check_identity("the displaced root")?;
+    if retained_root_ready {
+        let expected = manifest.old_root.as_ref().unwrap_or(&manifest.new_root);
+        let displaced = read_bounded_regular(&root_ready, MAX_ROOT_CIPHERTEXT)?;
+        if ciphertext_bytes_fingerprint(&displaced).map_err(std::io::Error::other)? != *expected {
+            return Err(io_invalid(
+                "displaced root changed before evidence retention; preserving the write manifest",
+            ));
+        }
+        retain_known_file(
+            base_path,
+            &root_ready,
+            &displaced,
+            &format!("{evidence_prefix}-root"),
+            "retain displaced authenticated root evidence",
+            pin,
+        )?;
+    }
+    if root_fingerprint(base_path)?.as_ref() != Some(&manifest.new_root) {
+        return Err(io_invalid(
+            "canonical root changed before manifest-last completion; preserving transaction evidence",
+        ));
+    }
+    ensure_no_head_siblings(base_path)?;
+    check_identity("the manifest evidence")?;
+    pin.verify_at(base_path, "before manifest completion")?;
+    retain_manifest_last(
+        base_path,
+        &manifest_path,
+        &manifest_ciphertext,
+        &format!("{evidence_prefix}-manifest"),
+        pin,
+    )?;
+    pin.verify_at(base_path, "after manifest completion")?;
+    pin.record_evidence_entries_added(
+        2 + usize::from(retained_root_ready) + usize::from(retained_ready),
+    );
+    let state = CommitState {
+        generation: prepared.reference,
+        link: prepared.link,
+        root_fingerprint: manifest.new_root,
+        pages: prepared.pages,
+    };
+    if allow_auto_fold {
+        fold_evidence_when_due(objects, &state)?;
+    }
+    Ok(state)
+}
+
+fn fold_evidence_when_due(objects: Objects<'_>, state: &CommitState) -> std::io::Result<()> {
+    let threshold = ledger::evidence_fold_threshold();
+    let known = objects.pin.evidence_entry_count();
+    let due = if known != EVIDENCE_COUNT_UNKNOWN {
+        known >= threshold
+    } else if threshold <= 64 || state.number().is_multiple_of(256) {
+        objects.pin.count_evidence_entries_now()? >= threshold
+    } else {
+        false
+    };
+    if due {
+        ledger::fold_completed_evidence(
+            objects,
+            state,
+            ledger::FoldMode::AutoBatch(ledger::AUTO_FOLD_BATCH_TRANSACTIONS),
+        )?;
+    }
+    Ok(())
 }
 
 fn record_commit(
@@ -5131,58 +3196,7 @@ fn record_commit(
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn commit_with_phase(
-    base_path: &Path,
-    key: &[u8; 32],
-    index_json: &[u8],
-    previous: Option<&CommitState>,
-    kdf_fingerprint: &RecoveryFingerprint,
-) -> Result<CommitState, CommitFailure> {
-    if previous.is_none()
-        && !backing_entry_exists(&base_path.join(ROOT_FILE)).unwrap_or(true)
-        && let Err(error) = ensure_layout(base_path)
-    {
-        return Err(CommitFailure {
-            error,
-            recovery_required: false,
-            own_intent_may_be_durable: false,
-        });
-    }
-    let namespace_pin = NamespacePin::capture(base_path).map_err(|error| CommitFailure {
-        error,
-        recovery_required: false,
-        own_intent_may_be_durable: false,
-    })?;
-    commit_with_optional_pin(
-        base_path,
-        key,
-        index_json,
-        previous,
-        kdf_fingerprint,
-        Some(&namespace_pin),
-    )
-}
-
-pub(crate) fn commit_with_phase_pinned(
-    base_path: &Path,
-    key: &[u8; 32],
-    index_json: &[u8],
-    previous: Option<&CommitState>,
-    kdf_fingerprint: &RecoveryFingerprint,
-    namespace_pin: &NamespacePin,
-) -> Result<CommitState, CommitFailure> {
-    commit_with_optional_pin(
-        base_path,
-        key,
-        index_json,
-        previous,
-        kdf_fingerprint,
-        Some(namespace_pin),
-    )
-}
-
-/// How `fast_forward_pinned` proves a child's changed files are complete.
+/// How `fast_forward` proves a child's changed files are complete.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ChildFiles {
     /// Authenticate every file of the child that differs from its parent.
@@ -5194,660 +3208,272 @@ pub(crate) enum ChildFiles {
     ValidatedChain,
 }
 
-/// Advances the canonical root by exactly one already-materialized child
-/// generation, as a remote pull does. The child must extend `previous` on the
-/// same authenticated lineage. Files whose authenticated root and size are
-/// unchanged share `previous`'s objects; every other file must be completely
-/// present and authenticated before the shared manifest protocol publishes it.
-pub(crate) fn fast_forward_pinned(
-    base_path: &Path,
-    key: &[u8; 32],
-    previous: &CommitState,
-    generation: ObjectRef,
-    kdf_fingerprint: &RecoveryFingerprint,
-    namespace_pin: &NamespacePin,
-    child_files: ChildFiles,
-) -> Result<CommitState, CommitFailure> {
-    let started = std::time::Instant::now();
-    let mut recovery_required = false;
-    let mut own_intent_may_be_durable = false;
-    let result = (|| -> std::io::Result<CommitState> {
-        namespace_pin.verify_at(base_path, "before v2 fast-forward")?;
-        if backing_entry_exists(&base_path.join(WRITE_MANIFEST))? {
-            recovery_required = true;
-            return Err(io_invalid(
-                "an authenticated v2 write manifest is already pending recovery",
-            ));
-        }
-        if root_fingerprint(base_path)?.as_ref() != Some(&previous.root_fingerprint) {
-            recovery_required = true;
-            return Err(io_invalid("v2 root changed before fast-forward"));
-        }
-        let (child, child_index) =
-            load_generation_with_pin(base_path, key, generation, Some(namespace_pin))?;
-        let expected_origin = previous.origin.unwrap_or(previous.generation);
-        let valid_child = if let Some(ckpt) = &child.checkpoint {
-            if previous.number.checked_add(1) != Some(child.number)
-                || child.lineage_id != previous.lineage_id
-                || child.previous.is_some()
-                || child.origin.is_some()
-                || ckpt.prior_head != previous.generation
-                || ckpt.prior_head_number != previous.number
-                || ckpt.prior_origin != expected_origin
-            {
-                false
-            } else {
-                let origin_record = read_generation_record_with_pin(
-                    base_path,
-                    key,
-                    expected_origin,
-                    Some(namespace_pin),
-                )?;
-                let expected_genesis = origin_record
-                    .checkpoint
-                    .as_ref()
-                    .map_or(expected_origin, |prev| prev.genesis_origin);
-                let expected_seq = origin_record
-                    .checkpoint
-                    .as_ref()
-                    .map_or(1, |prev| prev.sequence.saturating_add(1));
-                ckpt.prior_origin_number == origin_record.number
-                    && ckpt.genesis_origin == expected_genesis
-                    && ckpt.sequence == expected_seq
-            }
-        } else {
-            previous.number.checked_add(1) == Some(child.number)
-                && child.lineage_id == previous.lineage_id
-                && child.previous == Some(previous.generation)
-                && child.origin == Some(expected_origin)
-        };
-        if !valid_child {
-            return Err(io_invalid(
-                "fast-forward target is not the authenticated child of the current v2 generation",
-            ));
-        }
-        drop(child_index);
-        if child_files == ChildFiles::Validate {
-            replica::validate_generation_delta(
-                base_path,
-                key,
-                namespace_pin,
-                Some(previous.generation),
-                generation,
-            )?;
-        }
-        namespace_pin
-            .sync_pending_objects(base_path, "sync deferred v2 objects before fast-forward")?;
-        publish_prepared_generation(
-            base_path,
-            key,
-            Some(previous),
-            kdf_fingerprint,
-            generation,
-            child.number,
-            child.lineage_id,
-            child.checkpoint,
-            true,
-            Some(namespace_pin),
-            &mut recovery_required,
-            &mut own_intent_may_be_durable,
-        )
-    })();
-    record_commit(
-        "v2.fast_forward",
-        "v2.fast_forward_failed",
-        started,
-        result.is_ok(),
-    );
-    result.map_err(|error| CommitFailure {
-        error,
-        recovery_required,
-        own_intent_may_be_durable,
+/// Whether `child` directly continues the published generation.
+fn continues(
+    objects: Objects<'_>,
+    current: &CommitState,
+    child: &GenerationLink,
+) -> std::io::Result<bool> {
+    let origin = current.link.origin_or(current.generation);
+    if current.link.number.checked_add(1) != Some(child.number)
+        || child.lineage_id != current.link.lineage_id
+    {
+        return Ok(false);
+    }
+    let Some(checkpoint) = &child.checkpoint else {
+        return Ok(child.previous == Some(current.generation) && child.origin == Some(origin));
+    };
+    Ok(*checkpoint == next_checkpoint(objects, current)?)
+}
+
+/// The checkpoint that would replace everything up to `current`.
+fn next_checkpoint(
+    objects: Objects<'_>,
+    current: &CommitState,
+) -> std::io::Result<OriginCheckpoint> {
+    let origin = current.link.origin_or(current.generation);
+    let origin_link = if origin == current.generation {
+        current.link.clone()
+    } else {
+        objects.read_generation(origin)?.link
+    };
+    let (sequence, genesis_origin) = match &origin_link.checkpoint {
+        None => (1, origin),
+        Some(earlier) => (
+            earlier
+                .sequence
+                .checked_add(1)
+                .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EOVERFLOW))?,
+            earlier.genesis_origin,
+        ),
+    };
+    Ok(OriginCheckpoint {
+        sequence,
+        prior_head: current.generation,
+        prior_head_number: current.link.number,
+        prior_origin: origin,
+        prior_origin_number: origin_link.number,
+        genesis_origin,
     })
 }
 
-#[cfg(test)]
-pub(crate) fn commit(
-    base_path: &Path,
-    key: &[u8; 32],
-    index_json: &[u8],
-    previous: Option<&CommitState>,
-    kdf_fingerprint: &RecoveryFingerprint,
-) -> std::io::Result<CommitState> {
-    commit_with_phase(base_path, key, index_json, previous, kdf_fingerprint)
-        .map_err(|failure| failure.error)
+/// Advances the canonical root by exactly one already-materialized child
+/// generation, as a remote pull does. The child must extend `previous` on the
+/// same authenticated lineage. Files whose content and size are unchanged
+/// share `previous`'s objects; every other file must be completely present and
+/// authenticated before the shared manifest protocol publishes it.
+pub(crate) fn fast_forward(
+    objects: Objects<'_>,
+    previous: &CommitState,
+    generation: ObjectRef,
+    child_files: ChildFiles,
+) -> Result<CommitState, CommitFailure> {
+    let Objects { base_path, pin, .. } = objects;
+    let started = std::time::Instant::now();
+    let mut intent = IntentState::default();
+    let result = (|| -> std::io::Result<CommitState> {
+        pin.verify_at(base_path, "before fast-forward")?;
+        if backing_entry_exists(&base_path.join(WRITE_MANIFEST))? {
+            intent.recovery_required = true;
+            return Err(io_invalid(
+                "an authenticated write manifest is already pending recovery",
+            ));
+        }
+        if root_fingerprint(base_path)?.as_ref() != Some(&previous.root_fingerprint) {
+            intent.recovery_required = true;
+            return Err(io_invalid("root changed before fast-forward"));
+        }
+        let child = objects.read_generation(generation)?;
+        if !continues(objects, previous, &child.link)? {
+            return Err(io_invalid(
+                "fast-forward target is not the authenticated child of the current generation",
+            ));
+        }
+        if child_files == ChildFiles::Validate {
+            replica::validate_generation_delta(objects, Some(previous.generation), generation)?;
+        }
+        let mut pages = PageMap::clone(&previous.pages);
+        pages.follow(objects, &child.index, &mut |_| Ok(()))?;
+        pin.sync_pending_objects(base_path, "sync deferred objects before fast-forward")?;
+        publish_prepared_generation(
+            objects,
+            Some(previous),
+            PreparedGeneration {
+                reference: generation,
+                link: child.link,
+                pages: Arc::new(pages),
+            },
+            true,
+            &mut intent,
+        )
+    })();
+    record_commit(
+        "store.fast_forward",
+        "store.fast_forward_failed",
+        started,
+        result.is_ok(),
+    );
+    result.map_err(|error| intent.failure(error))
 }
 
-pub(crate) fn recover(
-    base_path: &Path,
-    key: &[u8; 32],
-    kdf_fingerprint: &RecoveryFingerprint,
-) -> std::io::Result<bool> {
-    let mut validated_objects = ValidatedObjectCache::new();
-    recover_with_optional_pin(
-        base_path,
-        key,
-        kdf_fingerprint,
-        None,
-        &mut validated_objects,
-    )
+/// Finishes interrupted work. Returns whether there was any.
+pub(crate) fn recover(objects: Objects<'_>, validation: &mut Validation) -> std::io::Result<bool> {
+    recover_with_evidence_limit(objects, validation, true)
 }
 
-pub(crate) fn recover_with_namespace_pin(
-    base_path: &Path,
-    key: &[u8; 32],
-    kdf_fingerprint: &RecoveryFingerprint,
-    namespace_pin: &NamespacePin,
-    validated_objects: &mut ValidatedObjectCache,
-) -> std::io::Result<bool> {
-    recover_with_optional_pin(
-        base_path,
-        key,
-        kdf_fingerprint,
-        Some(namespace_pin),
-        validated_objects,
-    )
-}
-
-fn recover_with_optional_pin(
-    base_path: &Path,
-    key: &[u8; 32],
-    kdf_fingerprint: &RecoveryFingerprint,
-    namespace_pin: Option<&NamespacePin>,
-    validated_objects: &mut ValidatedObjectCache,
-) -> std::io::Result<bool> {
-    recover_with_optional_pin_inner(
-        base_path,
-        key,
-        kdf_fingerprint,
-        namespace_pin,
-        validated_objects,
-        true,
-    )
-}
-
-fn recover_with_optional_pin_inner(
-    base_path: &Path,
-    key: &[u8; 32],
-    kdf_fingerprint: &RecoveryFingerprint,
-    namespace_pin: Option<&NamespacePin>,
-    validated_objects: &mut ValidatedObjectCache,
+fn recover_with_evidence_limit(
+    objects: Objects<'_>,
+    validation: &mut Validation,
     enforce_evidence_cap: bool,
 ) -> std::io::Result<bool> {
-    let audit_owned_pin =
-        if namespace_pin.is_none() && backing_entry_exists(&namespace_directory(base_path))? {
-            Some(NamespacePin::capture(base_path)?)
-        } else {
-            None
-        };
-    let namespace_pin = namespace_pin.or(audit_owned_pin.as_ref());
-    let mut ledger_recovered = false;
-    if let Some(pin) = namespace_pin
-        && ledger::ledger_exists(base_path, Some(pin))?
-    {
-        ledger_recovered = ledger::recover_ledger_with_pin(base_path, key, kdf_fingerprint, pin)?;
-        ledger::audit_ledger_with_pin(base_path, key, kdf_fingerprint, pin)?;
-    }
-    audit_manifest_evidence_inner(
+    let Objects {
         base_path,
         key,
-        namespace_pin,
-        validated_objects,
-        enforce_evidence_cap,
-    )?;
+        pin,
+    } = objects;
+    let ledger_recovered = ledger::ledger_exists(pin)? && {
+        let recovered = ledger::recover_ledger(objects)?;
+        ledger::audit_ledger(objects)?;
+        recovered
+    };
+    audit_manifest_evidence_inner(objects, validation, enforce_evidence_cap)?;
     let Some((manifest, manifest_ciphertext)) = read_manifest(base_path, key)? else {
         return Ok(ledger_recovered);
     };
-    let recovery_owned_pin;
-    let namespace_pin = match namespace_pin {
-        Some(pin) => pin,
-        None => {
-            recovery_owned_pin = NamespacePin::capture(base_path)?;
-            &recovery_owned_pin
-        }
-    };
-    namespace_pin.verify_at(base_path, "before v2 recovery")?;
-    let evidence_prefix = format!("normal-{}", to_hex(&manifest.transaction_id));
+    pin.verify_at(base_path, "before recovery")?;
     ensure_no_head_siblings(base_path)?;
-    fault::checkpoint(DurabilityEvent::Recovery, "authenticate v2 write intent")?;
-    if &manifest.kdf_fingerprint != kdf_fingerprint {
-        return Err(io_invalid(
-            "KDF metadata differs from the authenticated v2 write manifest",
-        ));
-    }
+    fault::checkpoint(DurabilityEvent::Recovery, "authenticate write intent")?;
+    check_store_identity(base_path, key)?;
+    let evidence_prefix = format!("normal-{}", to_hex(&manifest.transaction_id));
     let root_ready = base_path.join(&manifest.root_ready_name);
     let manifest_ready = base_path.join(&manifest.manifest_ready_name);
     let root_evidence_stem = format!("{evidence_prefix}-root");
+    // What the root exchange leaves at the staging name.
+    let displaced_root = manifest.old_root.as_ref().unwrap_or(&manifest.new_root);
     let current = root_fingerprint(base_path)?;
-    validate_pending_manifest_lineages(
-        base_path,
-        key,
+    validate_pending_manifest(
+        objects,
         &manifest,
-        &current,
+        current.as_ref(),
         &root_ready,
         &root_evidence_stem,
-        namespace_pin,
-        validated_objects,
+        validation,
     )?;
     fault::checkpoint(
         DurabilityEvent::Recovery,
-        "validate pending v2 manifest lineages",
+        "validate pending manifest lineages",
     )?;
-    let retained_root_ready;
-    if current == manifest.old_root {
-        match &manifest.old_root {
-            Some(_) => {
-                let (_old_index, old_state) = load_with_pin(base_path, key, namespace_pin)?;
-                if Some(old_state.generation) != manifest.previous_generation
-                    || old_state.number.checked_add(1) != Some(manifest.generation_number)
-                    || old_state.lineage_id != manifest.lineage_id
-                    || Some(old_state.origin.unwrap_or(old_state.generation))
-                        != manifest.origin_generation
-                {
-                    return Err(io_invalid(
-                        "authenticated v2 recovery intent is not a direct child of the canonical old generation",
-                    ));
-                }
-            }
-            None => {
-                if manifest.previous_generation.is_some() || manifest.generation_number != 1 {
-                    return Err(io_invalid(
-                        "authenticated initial v2 recovery intent has a parent generation",
-                    ));
-                }
-            }
-        }
+    let retained_root_ready = if current == manifest.old_root {
         let ready = read_bounded_regular(&root_ready, MAX_ROOT_CIPHERTEXT)?;
-        let ready_fingerprint =
-            ciphertext_bytes_fingerprint(&ready).map_err(std::io::Error::other)?;
-        if ready_fingerprint != manifest.new_root {
-            return Err(io_invalid(
-                "staged v2 root differs from authenticated recovery intent",
-            ));
-        }
-        let (ready_index, state) =
-            load_root_bytes_with_pin(base_path, key, ready, Some(namespace_pin))?;
-        let (expected_parent, expected_origin) = if manifest.checkpoint_origin.is_some() {
-            (None, None)
-        } else {
-            (manifest.previous_generation, manifest.origin_generation)
-        };
-        if state.generation != manifest.new_generation
-            || state.number != manifest.generation_number
-            || state.parent != expected_parent
-            || state.origin != expected_origin
-            || state.lineage_id != manifest.lineage_id
-            || state.checkpoint != manifest.checkpoint_origin
+        if ciphertext_bytes_fingerprint(&ready).map_err(std::io::Error::other)? != manifest.new_root
         {
             return Err(io_invalid(
-                "staged v2 root generation differs from authenticated recovery intent",
+                "staged root differs from authenticated recovery intent",
             ));
         }
-        validate_disk_index(&ready_index).map_err(io_invalid)?;
-        // `validate_pending_manifest_lineages` already authenticated the
-        // complete reachable object graph for `manifest.new_generation` under
-        // this same `namespace_pin`, and `state.generation == manifest.new_generation`
-        // above binds `ready_index` to that exact immutable generation.
-        namespace_pin.verify_at(base_path, "after staged recovery generation validation")?;
-        fault::checkpoint(DurabilityEvent::Recovery, "validate old v2 generation")?;
-        namespace_pin.verify_at(base_path, "before v2 recovery root publication")?;
-        retained_root_ready = publish_root(base_path, &root_ready, &manifest)?;
-        namespace_pin.verify_at(base_path, "after v2 recovery root publication")?;
-    } else if current != Some(manifest.new_root.clone()) {
-        return Err(io_invalid(
-            "canonical v2 root is neither the authenticated old nor new generation; preserving conflict evidence",
-        ));
-    } else {
-        retained_root_ready = backing_entry_exists(&root_ready)?;
-        if retained_root_ready {
-            let expected = manifest.old_root.as_ref().unwrap_or(&manifest.new_root);
-            if fingerprint_file(&root_ready, MAX_ROOT_CIPHERTEXT)? != *expected {
-                return Err(io_invalid(
-                    "v2 root staging name differs from the authenticated displaced root; preserving all evidence",
-                ));
-            }
-        } else {
-            let retained = retained_fingerprint_with_pin(
-                base_path,
-                &root_evidence_stem,
-                MAX_ROOT_CIPHERTEXT,
-                namespace_pin,
-            )?;
-            let expected = manifest.old_root.as_ref().unwrap_or(&manifest.new_root);
-            if retained.as_ref().is_some_and(|actual| actual != expected) {
-                return Err(io_invalid(
-                    "retained v2 root evidence differs from the authenticated write manifest",
-                ));
-            }
-            if manifest.old_root.is_some() && retained.is_none() {
-                return Err(io_invalid(
-                    "authenticated old v2 root is missing from both its staging and retained evidence names",
-                ));
-            }
+        if decode_root(key, ready)? != manifest.new_generation {
+            return Err(io_invalid(
+                "staged root generation differs from authenticated recovery intent",
+            ));
         }
-    }
+        pin.verify_at(base_path, "after staged recovery generation validation")?;
+        fault::checkpoint(DurabilityEvent::Recovery, "validate old generation")?;
+        pin.verify_at(base_path, "before recovery root publication")?;
+        let retained = publish_root(base_path, &root_ready, &manifest)?;
+        pin.verify_at(base_path, "after recovery root publication")?;
+        retained
+    } else if backing_entry_exists(&root_ready)? {
+        if fingerprint_file(&root_ready, MAX_ROOT_CIPHERTEXT)? != *displaced_root {
+            return Err(io_invalid(
+                "root staging name differs from the authenticated displaced root; preserving all evidence",
+            ));
+        }
+        true
+    } else {
+        let retained =
+            retained_fingerprint(base_path, &root_evidence_stem, MAX_ROOT_CIPHERTEXT, pin)?;
+        if retained
+            .as_ref()
+            .is_some_and(|actual| actual != displaced_root)
+        {
+            return Err(io_invalid(
+                "retained root evidence differs from the authenticated write manifest",
+            ));
+        }
+        if manifest.old_root.is_some() && retained.is_none() {
+            return Err(io_invalid(
+                "authenticated old root is missing from both its staging and retained evidence names",
+            ));
+        }
+        false
+    };
     ensure_no_head_siblings(base_path)?;
-    let actual_kdf = exact_fingerprint(&base_path.join("_kdf.json")).map_err(|error| {
-        io_invalid(format!(
-            "cannot revalidate KDF metadata during v2 recovery: {error}"
-        ))
-    })?;
-    if &actual_kdf != kdf_fingerprint {
-        return Err(io_invalid(
-            "KDF metadata changed during v2 recovery; preserving both roots and all transaction evidence",
-        ));
-    }
-    namespace_pin.verify_at(base_path, "before canonical v2 recovery validation")?;
-    fault::checkpoint(DurabilityEvent::Recovery, "validate new v2 generation")?;
-    let (index, state) = load_with_pin(base_path, key, namespace_pin)?;
-    validate_disk_index(&index).map_err(io_invalid)?;
-    if state.root_fingerprint != manifest.new_root || state.generation != manifest.new_generation {
-        validate_reachable_files_with_pin(base_path, key, &index, namespace_pin, validated_objects)
-            .map_err(|error| {
-                io_invalid(format!(
-                    "canonical v2 recovery generation is not completely materialized: {error}"
-                ))
-            })?;
-    }
-    if state.generation != manifest.new_generation
-        || state.number != manifest.generation_number
-        || state.lineage_id != manifest.lineage_id
+    check_store_identity(base_path, key)?;
+    pin.verify_at(base_path, "before canonical recovery validation")?;
+    fault::checkpoint(DurabilityEvent::Recovery, "validate new generation")?;
+    let (_, state) = load(objects)?;
+    if state.root_fingerprint != manifest.new_root
+        || state.generation != manifest.new_generation
+        || state.link != manifest.link()
     {
         return Err(io_invalid(
-            "canonical v2 root does not name the authenticated recovery generation",
+            "canonical root does not name the authenticated recovery generation",
         ));
     }
-    let (expected_parent, expected_origin) = if manifest.checkpoint_origin.is_some() {
-        (None, None)
-    } else {
-        (manifest.previous_generation, manifest.origin_generation)
-    };
-    if state.parent != expected_parent {
-        return Err(io_invalid(
-            "canonical v2 generation parent differs from authenticated recovery intent",
-        ));
-    }
-    if state.origin != expected_origin {
-        return Err(io_invalid(
-            "canonical v2 generation origin differs from authenticated recovery intent",
-        ));
-    }
-    if state.checkpoint != manifest.checkpoint_origin {
-        return Err(io_invalid(
-            "canonical v2 generation checkpoint differs from authenticated recovery intent",
-        ));
-    }
-    namespace_pin.verify_at(base_path, "after canonical v2 recovery validation")?;
+    pin.verify_at(base_path, "after canonical recovery validation")?;
 
     if retained_root_ready {
-        let expected = manifest.old_root.as_ref().unwrap_or(&manifest.new_root);
         let displaced = read_bounded_regular(&root_ready, MAX_ROOT_CIPHERTEXT)?;
-        if ciphertext_bytes_fingerprint(&displaced).map_err(std::io::Error::other)? != *expected {
+        if ciphertext_bytes_fingerprint(&displaced).map_err(std::io::Error::other)?
+            != *displaced_root
+        {
             return Err(io_invalid(
-                "displaced v2 root changed before recovery evidence retention",
+                "displaced root changed before recovery evidence retention",
             ));
         }
-        retain_known_file_with_pin(
+        retain_known_file(
             base_path,
             &root_ready,
             &displaced,
             &root_evidence_stem,
-            "retain verified displaced v2 root evidence",
-            namespace_pin,
+            "retain verified displaced root evidence",
+            pin,
         )?;
     }
     if backing_entry_exists(&manifest_ready)? {
-        retain_known_file_with_pin(
+        retain_known_file(
             base_path,
             &manifest_ready,
             &manifest_ciphertext,
             &format!("{evidence_prefix}-manifest-ready"),
-            "retain verified duplicate v2 manifest staging evidence",
-            namespace_pin,
+            "retain verified duplicate manifest staging evidence",
+            pin,
         )?;
     }
     if root_fingerprint(base_path)?.as_ref() != Some(&manifest.new_root) {
         return Err(io_invalid(
-            "canonical v2 root changed before recovery manifest-last completion",
+            "canonical root changed before recovery manifest-last completion",
         ));
     }
     ensure_no_head_siblings(base_path)?;
-    if exact_fingerprint(&base_path.join("_kdf.json")).map_err(|error| {
-        io_invalid(format!(
-            "revalidate KDF before recovery manifest-last: {error}"
-        ))
-    })? != *kdf_fingerprint
-    {
-        return Err(io_invalid(
-            "KDF metadata changed before recovery manifest-last completion",
-        ));
-    }
-    namespace_pin.verify_at(base_path, "before v2 recovery manifest completion")?;
-    retain_manifest_last_with_pin(
+    check_store_identity(base_path, key)?;
+    pin.verify_at(base_path, "before recovery manifest completion")?;
+    retain_manifest_last(
         base_path,
         &base_path.join(WRITE_MANIFEST),
         &manifest_ciphertext,
         &format!("{evidence_prefix}-manifest"),
-        namespace_pin,
+        pin,
     )?;
-    namespace_pin.verify_at(base_path, "after v2 recovery manifest completion")?;
-    fault::checkpoint(DurabilityEvent::Recovery, "finish v2 recovery")?;
+    pin.verify_at(base_path, "after recovery manifest completion")?;
+    fault::checkpoint(DurabilityEvent::Recovery, "finish recovery")?;
     Ok(true)
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn validate_reachable_file(
-    base_path: &Path,
-    key: &[u8; 32],
-    encoded_root: &str,
-    size: u64,
-) -> std::io::Result<()> {
-    validate_reachable_file_internal(base_path, key, encoded_root, size, None, None)
-}
-
-pub(crate) fn validate_reachable_file_with_cache(
-    base_path: &Path,
-    key: &[u8; 32],
-    encoded_root: &str,
-    size: u64,
-    validated_objects: &mut ValidatedObjectCache,
-) -> std::io::Result<()> {
-    validate_reachable_file_internal(
-        base_path,
-        key,
-        encoded_root,
-        size,
-        None,
-        Some(validated_objects),
-    )
-}
-
-pub(crate) fn validate_reachable_file_with_pin(
-    base_path: &Path,
-    key: &[u8; 32],
-    encoded_root: &str,
-    size: u64,
-    namespace_pin: &NamespacePin,
-) -> std::io::Result<()> {
-    validate_reachable_file_internal(
-        base_path,
-        key,
-        encoded_root,
-        size,
-        Some(namespace_pin),
-        None,
-    )
-}
-
-pub(crate) fn validate_reachable_file_with_pin_cached(
-    base_path: &Path,
-    key: &[u8; 32],
-    encoded_root: &str,
-    size: u64,
-    namespace_pin: &NamespacePin,
-    validated_objects: &mut ValidatedObjectCache,
-) -> std::io::Result<()> {
-    validate_reachable_file_internal(
-        base_path,
-        key,
-        encoded_root,
-        size,
-        Some(namespace_pin),
-        Some(validated_objects),
-    )
-}
-
-fn validate_reachable_file_internal(
-    base_path: &Path,
-    key: &[u8; 32],
-    encoded_root: &str,
-    size: u64,
-    namespace_pin: Option<&NamespacePin>,
-    mut validated_objects: Option<&mut ValidatedObjectCache>,
-) -> std::io::Result<()> {
-    let decoded_ref = if encoded_root.is_empty() {
-        None
-    } else {
-        let reference = decode_file_root(encoded_root)
-            .ok_or_else(|| io_invalid("v2 file has an invalid authenticated root reference"))?;
-        if validated_objects
-            .as_deref()
-            .is_some_and(|cache| cache.contains_file_root(reference, size))
-        {
-            return Ok(());
-        }
-        Some(reference)
-    };
-    let root = load_file_root_with_pin(base_path, key, encoded_root, size, namespace_pin)?;
-    if size == 0 && root.tree.is_some() {
-        return Err(io_invalid("empty v2 file retains a data tree"));
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn visit(
-        base_path: &Path,
-        key: &[u8; 32],
-        reference: ObjectRef,
-        height: u8,
-        prefix: u64,
-        last_chunk: u64,
-        tail_len: usize,
-        namespace_pin: Option<&NamespacePin>,
-        mut validated_objects: Option<&mut ValidatedObjectCache>,
-    ) -> std::io::Result<ValidatedTreeSummary> {
-        if let Some(summary) = validated_objects
-            .as_deref()
-            .and_then(|cache| cache.get_tree(reference, height))
-        {
-            let max_chunk = prefix | summary.max_rel_chunk;
-            if max_chunk > last_chunk {
-                return Err(io_invalid("v2 file tree references data beyond EOF"));
-            }
-            if max_chunk == last_chunk && summary.rightmost_chunk_len as usize > tail_len {
-                return Err(io_invalid(
-                    "v2 file tree references a noncanonical or oversized data chunk",
-                ));
-            }
-            return Ok(summary);
-        }
-        let node = read_tree_with_pin(base_path, key, &reference, height, namespace_pin)?;
-        let mut summary: Option<ValidatedTreeSummary> = None;
-        for slot in node.slots {
-            let rel_prefix = u64::from(slot.slot) << (u32::from(height) * 8);
-            let chunk_prefix = prefix | rel_prefix;
-            if chunk_prefix > last_chunk {
-                return Err(io_invalid("v2 file tree references data beyond EOF"));
-            }
-            let slot_summary = if height == 0 {
-                let maximum = if chunk_prefix == last_chunk {
-                    tail_len
-                } else {
-                    CHUNK_SIZE
-                };
-                let chunk_len = if let Some(len) = validated_objects
-                    .as_deref()
-                    .and_then(|cache| cache.get_data_chunk_len(slot.child))
-                {
-                    if len as usize > maximum {
-                        return Err(io_invalid(
-                            "v2 file tree references a noncanonical or oversized data chunk",
-                        ));
-                    }
-                    len
-                } else {
-                    let chunk = read_object_with_pin(
-                        base_path,
-                        key,
-                        ObjectKind::Data,
-                        &slot.child,
-                        namespace_pin,
-                    )?;
-                    if chunk.is_empty()
-                        || chunk.len() > maximum
-                        || chunk.iter().all(|byte| *byte == 0)
-                    {
-                        return Err(io_invalid(
-                            "v2 file tree references a noncanonical or oversized data chunk",
-                        ));
-                    }
-                    let len = chunk.len() as u32;
-                    if let Some(cache) = validated_objects.as_deref_mut() {
-                        cache.insert_data_chunk_len(slot.child, len);
-                    }
-                    len
-                };
-                ValidatedTreeSummary {
-                    max_rel_chunk: rel_prefix,
-                    rightmost_chunk_len: chunk_len,
-                }
-            } else {
-                let child_summary = visit(
-                    base_path,
-                    key,
-                    slot.child,
-                    height - 1,
-                    chunk_prefix,
-                    last_chunk,
-                    tail_len,
-                    namespace_pin,
-                    validated_objects.as_deref_mut(),
-                )?;
-                ValidatedTreeSummary {
-                    max_rel_chunk: rel_prefix | child_summary.max_rel_chunk,
-                    rightmost_chunk_len: child_summary.rightmost_chunk_len,
-                }
-            };
-            summary = Some(slot_summary);
-        }
-        let summary = summary.ok_or_else(|| io_invalid("v2 tree node has an invalid fanout"))?;
-        if let Some(cache) = validated_objects {
-            cache.insert_tree(reference, height, summary);
-        }
-        Ok(summary)
-    }
-    if let Some(last_chunk) = size.checked_sub(1).map(|last| last / CHUNK_SIZE as u64) {
-        let tail_len = ((size - 1) % CHUNK_SIZE as u64 + 1) as usize;
-        if let Some(tree) = root.tree {
-            visit(
-                base_path,
-                key,
-                tree,
-                root.height,
-                0,
-                last_chunk,
-                tail_len,
-                namespace_pin,
-                validated_objects.as_deref_mut(),
-            )?;
-        }
-    }
-    if let (Some(reference), Some(cache)) = (decoded_ref, validated_objects) {
-        cache.insert_file_root(reference, size);
-    }
-    Ok(())
 }
 
 #[cfg(all(test, unix))]
 mod process_crash_tests;
 
+#[cfg(test)]
+pub(crate) mod testing;
 #[cfg(test)]
 mod tests;

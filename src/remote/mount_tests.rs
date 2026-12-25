@@ -8,7 +8,7 @@ use crate::remote::TestDir;
 use crate::remote::fake::{FakeDrive, Fault, Op};
 use crate::remote::gdrive::{GoogleDrive, TokenSource};
 use crate::remote::sync::tests::{Env, PASSPHRASE, Store, content};
-use crate::store;
+use crate::store::testing::load;
 
 const FAST: Timing = Timing {
     watch: Duration::from_millis(40),
@@ -58,7 +58,7 @@ fn edit(ztfs: &ZeroTrustFs, bytes: &[u8]) {
 }
 
 fn local_number(store: &Store) -> u64 {
-    store::load(&store.base, &store.key).unwrap().1.number
+    load(&store.base, &store.key).unwrap().1.number()
 }
 
 fn remote_has(env: &Env, number: u64) -> bool {
@@ -107,7 +107,7 @@ fn uploads_each_commit_and_the_final_generation_and_releases_the_lease() {
     wait_until("the commit upload", || remote_has(&env, second));
 
     // Unmounted right after a commit: the final push carries it.
-    let last_bytes = content(10, 300);
+    let last_bytes = content(10, 500);
     edit(&ztfs, &last_bytes);
     let last = local_number(&store);
     let outcome = replicator.finish(LIMIT);
@@ -260,7 +260,7 @@ fn a_diverged_remote_blocks_writes_and_names_the_way_out() {
     // The same generation number with different contents.
     let ztfs = mount(&store);
     edit(&ztfs, &content(9, 200));
-    assert_eq!(local_number(&store), other.head.number);
+    assert_eq!(local_number(&store), other.head.number());
     let mut replicator = prepared(&env, &store)
         .start_with(ztfs.inner.clone(), FAST)
         .unwrap();
@@ -555,7 +555,7 @@ fn bootstrap_uses_production_retry_policy_instead_of_startup_cap() {
     assert!(prepared.provider.deadline().is_none());
     assert_eq!(prepared.provider.retry_policy().attempts, PUSH_ATTEMPTS);
     assert_eq!(
-        Store::open(replica_dir, origin.key).contents(),
+        Store::open(replica_dir, &origin.key).contents(),
         origin.contents()
     );
 }
@@ -723,7 +723,7 @@ fn live_mount_replicates_each_commit_and_releases_its_lease() {
     wait_until("the commit upload", || root_visible(second));
     eprintln!("commit visible after {:.2?}", committed.elapsed());
 
-    let last_bytes = content(10, 300);
+    let last_bytes = content(10, 500);
     edit(&ztfs, &last_bytes);
     let last = local_number(&store);
     let unmounted = Instant::now();
@@ -737,7 +737,7 @@ fn live_mount_replicates_each_commit_and_releases_its_lease() {
 
     let (dir, base, pull_state) = empty_replica("live-mount-replica");
     assert!(live.run(Action::Pull, &base, &pull_state).unwrap().healthy);
-    assert_eq!(Store::open(dir, store.key).contents(), expected);
+    assert_eq!(Store::open(dir, &store.key).contents(), expected);
 }
 
 #[test]
@@ -754,8 +754,7 @@ fn mounted_replicator_retries_automatically_after_gc_epoch_conflict() {
         store.state(&env.folder),
         ztfs.inner.clone(),
         FAST,
-    )
-    .unwrap();
+    );
 
     // Advance local generation so sync::watch sees Relation::LocalAhead.
     edit(&ztfs, &content(42, 256));

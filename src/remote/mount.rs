@@ -20,7 +20,6 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::crypto::RecoveryFingerprint;
 use crate::fs::FsInner;
 use crate::prompt::TerminalReader;
 use crate::refusal::{self, Class, Failure};
@@ -42,7 +41,7 @@ pub(crate) const FINAL_WAIT: Duration = Duration::from_secs(600);
 /// When the unmount starts saying that it waits for the upload.
 const QUIET_WAIT: Duration = Duration::from_secs(2);
 /// Retry budget and shared wall-clock deadline for catching up an existing
-/// local v2 store before mounting: an unreachable or stalled Google Drive
+/// local store before mounting: an unreachable or stalled Google Drive
 /// mounts offline within seconds instead of stalling across requests.
 /// Bootstrapping a new or incomplete replica keeps the production policy.
 const STARTUP_ATTEMPTS: u32 = 3;
@@ -413,7 +412,7 @@ impl Prepared {
             state,
             inner,
             timing,
-        )?;
+        );
         let shared = Arc::new(Shared::default());
         let observed = Arc::clone(&shared);
         if !worker
@@ -621,8 +620,6 @@ struct Worker {
     folder_id: String,
     state: RemoteState,
     inner: Arc<FsInner>,
-    key: [u8; 32],
-    kdf_bytes: Vec<u8>,
     timing: Timing,
     leased: bool,
 }
@@ -636,26 +633,17 @@ impl Worker {
         state: RemoteState,
         inner: Arc<FsInner>,
         timing: Timing,
-    ) -> Result<Self, String> {
-        let kdf_bytes = match inner.kdf_fingerprint() {
-            RecoveryFingerprint::Exact { bytes } => bytes.clone(),
-            RecoveryFingerprint::Ciphertext { .. } => {
-                return Err("_kdf.json has an unexpected fingerprint kind".to_string());
-            }
-        };
-        let key = *inner.key.read().unwrap_or_else(PoisonError::into_inner);
-        Ok(Self {
+    ) -> Self {
+        Self {
             name,
             display,
             provider,
             folder_id,
             state,
             inner,
-            key,
-            kdf_bytes,
             timing,
             leased: false,
-        })
+        }
     }
 
     fn run(mut self, shared: &Shared) {
@@ -677,11 +665,8 @@ impl Worker {
             folder_id,
             state,
             inner,
-            key,
-            kdf_bytes,
             ..
         } = self;
-        let pin = inner.namespace_pin();
         let name = &*name;
         let log = |message: &str| note(name, message);
         let remote = Remote {
@@ -691,10 +676,9 @@ impl Worker {
         };
         let local = LocalStore {
             base: &inner.base_path,
-            key,
-            kdf_bytes,
-            kdf_fingerprint: inner.kdf_fingerprint(),
-            pin,
+            key: &inner.key,
+            kdf_bytes: inner.key_file(),
+            pin: inner.namespace_pin(),
             display,
         };
         operation(&remote, &local, state)

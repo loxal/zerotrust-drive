@@ -2,7 +2,7 @@
 
 //! Capability-rooted backing-store access and macOS coordination primitives.
 //!
-//! The direct backend is wired only for pinned v2 immutable-object
+//! The direct backend is wired only for pinned immutable-object
 //! publication. macOS coordinated mode remains deliberately disabled until
 //! every backing path has moved behind `StoreRoot`; partial coordination would
 //! advertise a guarantee the process does not provide. The native shim remains

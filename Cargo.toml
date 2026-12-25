@@ -9,11 +9,9 @@ rust-version = "1.88"
 
 [dependencies]
 fuser = "0.19"
-# AEAD: XChaCha20-Poly1305 (24-byte nonce) as of the v1 on-disk format.
-# ChaCha20-Poly1305 (12-byte nonce) is retained from the same crate for
-# reading pre-0.7 (v0) blobs during format migration only.
+# AEAD: XChaCha20-Poly1305 (24-byte nonce).
 chacha20poly1305 = "0.11"
-# Memory-hard passphrase KDF (Argon2id) — replaces the homemade v0 KDF.
+# Memory-hard passphrase KDF (Argon2id).
 # Only raw key derivation is used, so the PHC password-hash API stays off.
 argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
 # Streaming full-ciphertext fingerprints for crash-recovery manifests.

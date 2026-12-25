@@ -1346,9 +1346,9 @@ mod tests {
     /// Runs a first push while another computer writes its marker and
     /// `_kdf.json` over ours before we list the folder.
     fn push_with_rival_setup(
+        origin: &Store,
         rival_kdf: &[u8],
         rival_version: Option<&str>,
-        label: &str,
     ) -> (Result<(), RemoteError>, usize) {
         let fake = FakeYandexDisk::start();
         let folder = "disk:/ZeroTrust Drive";
@@ -1359,7 +1359,6 @@ mod tests {
             folder_id: folder,
             log: &quiet,
         };
-        let origin = Store::origin(label);
         let mut marker = crate::remote::format::Marker::new(
             &format!("{folder}/packs"),
             &format!("{folder}/roots"),
@@ -1390,19 +1389,18 @@ mod tests {
 
     #[test]
     fn yandex_first_setup_stops_when_another_store_was_created_at_once() {
-        let mut kdf = test_kdf();
-        kdf.salt[0] ^= 1;
-        let rival = Store::create("yandex-race-rival", kdf, &[]).kdf_bytes;
-        let (result, packs) = push_with_rival_setup(&rival, None, "yandex-race-other");
+        let rival = Store::create("yandex-race-rival", &[]).kdf_bytes;
+        let (result, packs) =
+            push_with_rival_setup(&Store::origin("yandex-race-other"), &rival, None);
         assert!(
             matches!(result, Err(RemoteError::Diverged(_))),
             "{result:?}"
         );
         assert_eq!(packs, 0);
 
-        let same = Store::origin("yandex-race-kdf").kdf_bytes;
         for version in [None, Some("zerotrust-drive 0.26.0")] {
-            let (result, packs) = push_with_rival_setup(&same, version, "yandex-race-same");
+            let origin = Store::origin("yandex-race-same");
+            let (result, packs) = push_with_rival_setup(&origin, &origin.kdf_bytes, version);
             assert!(result.is_ok(), "{version:?}: {result:?}");
             assert!(packs > 0);
         }
@@ -1452,7 +1450,7 @@ mod tests {
         let mut origin = Store::origin("yandex-e2e-origin");
         let pushed = sync::push(&remote, &origin.local(), &mut origin.state(folder)).unwrap();
         assert!(!pushed.up_to_date);
-        assert_eq!(pushed.number, origin.head.number);
+        assert_eq!(pushed.number, origin.head.number());
         assert!(fake.saw_oauth_header(YANDEX_OAUTH_TOKEN));
         assert!(!fake.transfer_received_auth());
 
@@ -1474,7 +1472,7 @@ mod tests {
         .unwrap();
         assert_eq!(bootstrapped.outcome, PullOutcome::Bootstrapped);
         drop(replica_state);
-        let mut replica = Store::open(replica_dir, origin.key);
+        let mut replica = Store::open(replica_dir, &origin.key);
         assert_eq!(replica.contents(), origin.contents());
 
         // 3. Second edit + push, then status + pull + verify --full on replica.
@@ -1482,7 +1480,7 @@ mod tests {
         let before = fake.child_names(&packs);
         origin.write("second.bin", content(17, 48 * 1024));
         let second = sync::push(&remote, &origin.local(), &mut origin.state(folder)).unwrap();
-        assert_eq!(second.number, origin.head.number);
+        assert_eq!(second.number, origin.head.number());
 
         let st = sync::status(&remote, &replica.local(), &mut replica.state(folder)).unwrap();
         assert_eq!(st.relation, Relation::RemoteAhead);
@@ -1544,7 +1542,7 @@ mod tests {
         // 5. Fork detection via listing: inject a rival valid root at the same generation number.
         replica.write("fork-a.txt", content(33, 1024));
         let rival_root = std::fs::read(replica.base.join(crate::store::ROOT_FILE)).unwrap();
-        let rival_name = root_record_name(replica.head.number, &md5_bytes(&rival_root));
+        let rival_name = root_record_name(replica.head.number(), &md5_bytes(&rival_root));
         // Push origin's distinct edit at the same generation number first.
         origin.write("fork-b.txt", content(44, 1024));
         sync::push(&remote, &origin.local(), &mut origin.state(folder)).unwrap();

@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
 
-//! Push and pull of a v2 store against a remote folder.
+//! Push and pull of a store against a remote folder.
 //!
 //! Remote layout, format 1, inside the configured folder:
 //!
@@ -30,12 +30,13 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use md5::Digest;
 
-use crate::crypto::RecoveryFingerprint;
+use crate::crypto::StoreKey;
 use crate::store::replica::{
-    self, ChainBase, ChainOutcome, ClosureWalker, GenerationInfo, MAX_OBJECT_CIPHERTEXT,
-    MAX_ROOT_RECORD,
+    self, ChainBase, ChainOutcome, ClosureWalker, GenerationInfo, MAX_ROOT_RECORD,
 };
-use crate::store::{self, ChildFiles, CommitState, NamespacePin, ObjectRef};
+use crate::store::{
+    self, ChildFiles, CommitState, MAX_OBJECT_CIPHERTEXT, NamespacePin, ObjectRef, Objects,
+};
 
 use super::format::{
     EPOCHS_DIR, KDF_NAME, LEASES_DIR, MARKER_NAME, MAX_PACK_OBJECTS, MAX_SMALL_FILE, Marker,
@@ -88,10 +89,9 @@ impl Remote<'_> {
 /// An unlocked local store, after crash recovery ran under the drive lock.
 pub(crate) struct LocalStore<'a> {
     pub(crate) base: &'a Path,
-    pub(crate) key: &'a [u8; 32],
+    pub(crate) key: &'a StoreKey,
     /// Exact `_kdf.json` bytes.
     pub(crate) kdf_bytes: &'a [u8],
-    pub(crate) kdf_fingerprint: &'a RecoveryFingerprint,
     pub(crate) pin: &'a NamespacePin,
     /// Canonical encrypted directory, recorded in the sync state.
     pub(crate) display: &'a str,
@@ -103,8 +103,16 @@ struct LocalHead {
 }
 
 impl LocalStore<'_> {
+    pub(crate) fn objects(&self) -> Objects<'_> {
+        Objects {
+            base_path: self.base,
+            key: self.key,
+            pin: self.pin,
+        }
+    }
+
     fn head(&self) -> Result<LocalHead, RemoteError> {
-        let (state, root_bytes) = replica::local_head(self.base, self.key, self.pin)?;
+        let (state, root_bytes) = replica::local_head(self.objects())?;
         Ok(LocalHead { state, root_bytes })
     }
 }
@@ -706,7 +714,7 @@ fn remote_head(
     remote: &Remote<'_>,
     layout: &Layout,
     mut files: Vec<RemoteFile>,
-    key: &[u8; 32],
+    key: &StoreKey,
     known: &[KnownRecord],
     on_none_authenticated: Option<fn(String) -> RemoteError>,
 ) -> Result<RemoteRoots, RemoteError> {
@@ -773,7 +781,7 @@ fn remote_head(
                         damaged.push(record);
                         continue;
                     }
-                    match replica::decode_root(key, &bytes) {
+                    match store::decode_root(key, bytes.clone()) {
                         Ok(generation) => (generation, Some(bytes)),
                         Err(error) => {
                             unauthenticated.push(DamagedRoot {
@@ -1101,7 +1109,7 @@ pub(crate) fn synced_head(
         .synced
         .as_ref()
         .filter(|synced| {
-            synced.number == head.number && synced.generation == object_hex(&head.generation)
+            synced.number == head.number() && synced.generation == object_hex(&head.generation)
         })
         .map(|synced| synced.number))
 }
@@ -1273,7 +1281,7 @@ fn list_roots_and_epochs(
     remote: &Remote<'_>,
     layout: &Layout,
     known_epoch_folders: &[RemoteFile],
-    store_key: &[u8; 32],
+    store_key: &StoreKey,
     epoch_cache: &mut EpochSessionCache,
 ) -> Result<(Vec<RemoteFile>, RemoteEpochs), RemoteError> {
     let (roots, folder_listing, known_listings) = std::thread::scope(|scope| {
@@ -1366,7 +1374,7 @@ fn push_unrecorded(
         None,
     )?
     .head;
-    let mut walker = ClosureWalker::new(local.base, local.key, local.pin);
+    let mut walker = ClosureWalker::new(local.objects());
     // A remote GC ran after an earlier push of this replica planned its
     // packs, and may have deleted some of them. The unconfirmed root can be
     // `before` or an ancestor of it.
@@ -1412,7 +1420,7 @@ fn push_unrecorded(
                     });
                 }
             } else {
-                if found.number >= head.state.number {
+                if found.number >= head.state.number() {
                     return Err(remote_not_behind(found, &head.state));
                 }
                 let remote_exists_locally =
@@ -1471,7 +1479,7 @@ fn push_unrecorded(
         Ok(ChainOutcome::Diverged) => {
             return Err(diverged(
                 before.as_ref().map_or(0, |found| found.number),
-                head.state.number,
+                head.state.number(),
             ));
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1564,7 +1572,7 @@ fn push_unrecorded(
     let needed = needed.list;
 
     let plans = plan_packs(local, &needed)?;
-    let record_name = root_record_name(head.state.number, &md5_bytes(&head.root_bytes));
+    let record_name = root_record_name(head.state.number(), &md5_bytes(&head.root_bytes));
     let record_id_needed = stale_fence_repair_record.is_none()
         && state
             .record
@@ -1612,7 +1620,7 @@ fn push_unrecorded(
 
     let mut chain: HashMap<u64, ObjectRef> = generations
         .iter()
-        .filter(|info| info.number > before_number && info.number <= head.state.number)
+        .filter(|info| info.number > before_number && info.number <= head.state.number())
         .map(|info| (info.number, info.reference))
         .collect();
     if let Some(found) = &before {
@@ -1654,7 +1662,7 @@ fn push_unrecorded(
         &pre_roots,
         local.key,
         before_number,
-        head.state.number,
+        head.state.number(),
         &chain,
         &known,
     )?;
@@ -1705,7 +1713,7 @@ fn push_unrecorded(
     record_synced(
         state,
         local.display,
-        head.state.number,
+        head.state.number(),
         &head.state.generation,
         &record,
     )?;
@@ -1716,7 +1724,7 @@ fn push_unrecorded(
             None
         } else {
             Some(CompensatedDamaged {
-                generation_number: head.state.number,
+                generation_number: head.state.number(),
                 generation: object_hex(&head.state.generation),
                 packs: index.damaged.iter().cloned().collect(),
             })
@@ -1731,7 +1739,7 @@ fn push_unrecorded(
         state.save_pack_cache(&pack_cache)?;
     }
     Ok(PushReport {
-        number: head.state.number,
+        number: head.state.number(),
         previous: before.map(|found| found.number),
         generations: generations.len(),
         objects: needed.len() + pending.len(),
@@ -1748,12 +1756,13 @@ fn next_id(ids: &mut impl Iterator<Item = String>) -> Result<String, RemoteError
 }
 
 fn remote_not_behind(found: &RemoteHead, local: &CommitState) -> RemoteError {
-    if found.number == local.number {
-        return diverged(found.number, local.number);
+    if found.number == local.number() {
+        return diverged(found.number, local.number());
     }
     RemoteError::Conflict(format!(
         "the remote holds generation {}, newer than local generation {}; run `zdrive remote pull` first",
-        found.number, local.number
+        found.number,
+        local.number()
     ))
 }
 
@@ -2038,7 +2047,7 @@ fn publish_root(
     fresh: Option<String>,
     planned_epoch: u64,
 ) -> Result<RemoteFile, RemoteError> {
-    let name = root_record_name(head.state.number, &md5_bytes(&head.root_bytes));
+    let name = root_record_name(head.state.number(), &md5_bytes(&head.root_bytes));
     let file_id = match &state.record.pending_root {
         Some(pending) if pending.name == name => pending.file_id.clone(),
         _ => {
@@ -2120,7 +2129,7 @@ fn repair_older_history(
                 {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
-                        "replicated v2 generation lineage has an inconsistent parent",
+                        "replicated generation lineage has an inconsistent parent",
                     ));
                 }
                 walker.generation(&info, &mut collect)?;
@@ -2170,7 +2179,7 @@ fn concurrent_publication(number: u64) -> RemoteError {
 fn check_intermediate_roots(
     remote: &Remote<'_>,
     files: &[RemoteFile],
-    key: &[u8; 32],
+    key: &StoreKey,
     before: u64,
     head_number: u64,
     chain: &HashMap<u64, ObjectRef>,
@@ -2228,7 +2237,7 @@ fn check_intermediate_roots(
                     ));
                     continue;
                 }
-                match replica::decode_root(key, &bytes) {
+                match store::decode_root(key, bytes) {
                     Ok(generation) => generation,
                     Err(error) => {
                         remote.note(&format!(
@@ -2257,7 +2266,7 @@ fn confirm_root(
     remote: &Remote<'_>,
     layout: &Layout,
     state: &mut RemoteState,
-    key: &[u8; 32],
+    key: &StoreKey,
     before: u64,
     head: &CommitState,
     chain: &HashMap<u64, ObjectRef>,
@@ -2273,7 +2282,7 @@ fn confirm_root(
     let ours = KnownRecord {
         id: record.id.clone(),
         authenticated: record.md5().map(|md5| Authenticated {
-            number: head.number,
+            number: head.number(),
             generation: head.generation,
             md5,
         }),
@@ -2289,10 +2298,10 @@ fn confirm_root(
     .head
     {
         Some(found)
-            if found.number == head.number
+            if found.number == head.number()
                 && found.generation == head.generation
                 && found.rivals == 0 => {}
-        Some(found) if found.number >= head.number => {
+        Some(found) if found.number >= head.number() => {
             return Err(concurrent_publication(found.number));
         }
         _ => {
@@ -2310,14 +2319,15 @@ fn confirm_root(
             ));
         }
     }
-    check_intermediate_roots(remote, &listing, key, before, head.number, chain, known)?;
+    check_intermediate_roots(remote, &listing, key, before, head.number(), chain, known)?;
     require_intact_epochs(&post_epochs)?;
     if post_epochs.current != planned_epoch {
         let keep_fence = match on_epoch_change {
             OnEpochChange::KeepRoot => {
                 return Err(RemoteError::Conflict(format!(
                     "remote GC advanced the epoch from {planned_epoch} to {} while repairing generation {}; retry push to repair",
-                    post_epochs.current, head.number
+                    post_epochs.current,
+                    head.number()
                 )));
             }
             OnEpochChange::Retract { keep_fence } => keep_fence,
@@ -2331,13 +2341,16 @@ fn confirm_root(
                 }
                 return Err(RemoteError::Conflict(format!(
                     "remote GC advanced the epoch from {planned_epoch} to {} while publishing generation {}; retracted the new root record - retry push",
-                    post_epochs.current, head.number
+                    post_epochs.current,
+                    head.number()
                 )));
             }
             Err(error) => {
                 return Err(RemoteError::Integrity(format!(
                     "remote GC advanced the epoch from {planned_epoch} to {} while publishing generation {} and retracting root record {} failed ({error}); retry push to repair",
-                    post_epochs.current, head.number, record.name
+                    post_epochs.current,
+                    head.number(),
+                    record.name
                 )));
             }
         }
@@ -2402,8 +2415,8 @@ fn pull_unrecorded(
     }
     let head = local.head()?.state;
     let mut report = PullReport {
-        number: head.number,
-        previous: Some(head.number),
+        number: head.number(),
+        previous: Some(head.number()),
         ..PullReport::default()
     };
     let Some(found) = remote_head(
@@ -2430,8 +2443,8 @@ fn pull_unrecorded(
         )?;
         return Ok(report);
     }
-    let mut walker = ClosureWalker::new(local.base, local.key, local.pin);
-    if found.number <= head.number {
+    let mut walker = ClosureWalker::new(local.objects());
+    if found.number <= head.number() {
         match walker.chain(
             head.generation,
             ChainBase::Ancestor {
@@ -2444,7 +2457,7 @@ fn pull_unrecorded(
                 report.outcome = PullOutcome::LocalAhead;
                 return Ok(report);
             }
-            Ok(ChainOutcome::Diverged) => return Err(diverged(found.number, head.number)),
+            Ok(ChainOutcome::Diverged) => return Err(diverged(found.number, head.number())),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Err(RemoteError::Local(format!(
                     "local history between remote generation {} and local origin checkpoint was compacted; restore the GC quarantine or sync from a replica holding that range",
@@ -2472,13 +2485,13 @@ fn pull_unrecorded(
     let generations = match walker.chain(
         found.generation,
         ChainBase::Ancestor {
-            number: head.number,
+            number: head.number(),
             reference: head.generation,
         },
         &mut ensure,
     ) {
         Ok(ChainOutcome::Extends(generations)) => generations,
-        Ok(ChainOutcome::Diverged) => return Err(diverged(found.number, head.number)),
+        Ok(ChainOutcome::Diverged) => return Err(diverged(found.number, head.number())),
         Err(error) => {
             let remote_err = RemoteError::from(error);
             if matches!(remote_err, RemoteError::NotFound(_)) {
@@ -2490,11 +2503,11 @@ fn pull_unrecorded(
                     local.key,
                     &mut cache,
                 ) && let Some((floor, _)) = epochs.max_retained_floor
-                    && head.number < floor
+                    && head.number() < floor
                 {
                     return Err(RemoteError::NotFound(format!(
                         "remote history before generation {floor} was reclaimed by remote garbage collection (local replica is at generation {}); re-bootstrap a fresh replica into an empty directory with `zdrive remote pull`",
-                        head.number
+                        head.number()
                     )));
                 }
             }
@@ -2510,25 +2523,16 @@ fn pull_unrecorded(
     fetcher.release_handles();
     // One authentication of every changed file of the final generation
     // replaces a per-generation pass over files later generations replace.
-    replica::validate_generation_delta(
-        local.base,
-        local.key,
-        local.pin,
-        Some(head.generation),
-        found.generation,
-    )?;
+    replica::validate_generation_delta(local.objects(), Some(head.generation), found.generation)?;
     // Unconditional: an interrupted earlier pull may have installed objects
     // this one found intact but that no barrier made durable yet.
     replica::sync_installed(local.base, local.pin)?;
     let mut current = head;
     for info in &generations {
-        current = store::fast_forward_pinned(
-            local.base,
-            local.key,
+        current = store::fast_forward(
+            local.objects(),
             &current,
             info.reference,
-            local.kdf_fingerprint,
-            local.pin,
             ChildFiles::ValidatedChain,
         )
         .map_err(|failure| {
@@ -2552,7 +2556,7 @@ fn pull_unrecorded(
     record_synced(
         state,
         local.display,
-        current.number,
+        current.number(),
         &current.generation,
         &found.record,
     )?;
@@ -2561,7 +2565,7 @@ fn pull_unrecorded(
         state.save_pack_cache(&next_cache)?;
     }
     report.outcome = PullOutcome::Advanced;
-    report.number = current.number;
+    report.number = current.number();
     report.generations = generations.len();
     Ok(report)
 }
@@ -3325,8 +3329,8 @@ fn entry_exists(path: &Path) -> std::io::Result<bool> {
     }
 }
 
-/// The remote store's `_kdf.json`, from which a new replica derives its
-/// key, with the layout that vouches for it.
+/// The remote store's `_kdf.json`, which gives a new replica its key, with the
+/// layout that vouches for it.
 pub(crate) struct RemoteKdf {
     layout: Layout,
     pub(crate) bytes: Vec<u8>,
@@ -3366,7 +3370,7 @@ pub(crate) fn bootstrap(
     remote: &Remote<'_>,
     base: &Path,
     display: &str,
-    key: &[u8; 32],
+    key: &StoreKey,
     kdf: &RemoteKdf,
     state: &mut RemoteState,
 ) -> Result<PullReport, RemoteError> {
@@ -3380,7 +3384,7 @@ fn bootstrap_unrecorded(
     remote: &Remote<'_>,
     base: &Path,
     display: &str,
-    key: &[u8; 32],
+    key: &StoreKey,
     kdf: &RemoteKdf,
     state: &mut RemoteState,
 ) -> Result<PullReport, RemoteError> {
@@ -3393,13 +3397,18 @@ fn bootstrap_unrecorded(
         // The root was published just before an interruption.
         replica::prepare_bootstrap(base, kdf_bytes)?;
         let pin = NamespacePin::capture(base)?;
-        let head = replica::finish_bootstrap(base, key, &root, &pin)?;
+        let objects = Objects {
+            base_path: base,
+            key,
+            pin: &pin,
+        };
+        let head = replica::finish_bootstrap(objects, &root)?;
         finish_pending(base, &pending)?;
         state.clear_incoming()?;
         state.clear_pack_cache()?;
         return Ok(PullReport {
             outcome: PullOutcome::Bootstrapped,
-            number: head.number,
+            number: head.number(),
             ..PullReport::default()
         });
     }
@@ -3447,7 +3456,12 @@ fn bootstrap_unrecorded(
     let empty_cache = PackCache::default();
     let wanted = fetcher.plan_wanted(resuming, &empty_cache)?;
     fetcher.prefetch(&wanted)?;
-    let mut walker = ClosureWalker::new(base, key, &pin);
+    let objects = Objects {
+        base_path: base,
+        key,
+        pin: &pin,
+    };
+    let mut walker = ClosureWalker::new(objects);
     let mut ensure =
         |reference: ObjectRef, _bound: u64| fetcher.ensure(reference).map_err(std::io::Error::from);
     let generations = match walker.chain(found.generation, ChainBase::Origin, &mut ensure)? {
@@ -3466,7 +3480,7 @@ fn bootstrap_unrecorded(
     fetcher.release_handles();
     replica::sync_installed(base, &pin)?;
     let root = head_bytes(remote, &found)?;
-    let head = replica::finish_bootstrap(base, key, &root, &pin)?;
+    let head = replica::finish_bootstrap(objects, &root)?;
     if head.generation != found.generation {
         return Err(RemoteError::Integrity(
             "the published bootstrap root names another generation".to_string(),
@@ -3474,7 +3488,7 @@ fn bootstrap_unrecorded(
     }
     let report = PullReport {
         outcome: PullOutcome::Bootstrapped,
-        number: head.number,
+        number: head.number(),
         previous: None,
         generations: generations.len(),
         objects: fetcher.installed,
@@ -3485,7 +3499,13 @@ fn bootstrap_unrecorded(
     #[cfg(test)]
     record_incoming_before_clear(&state.incoming_dir());
     state.clear_incoming()?;
-    record_synced(state, display, head.number, &head.generation, &found.record)?;
+    record_synced(
+        state,
+        display,
+        head.number(),
+        &head.generation,
+        &found.record,
+    )?;
     let next_cache = fetcher.updated_pack_cache(&empty_cache);
     state.save_pack_cache(&next_cache)?;
     Ok(report)
@@ -3534,7 +3554,7 @@ pub(crate) fn status(
 ) -> Result<StatusReport, RemoteError> {
     let head = local.head()?.state;
     let mut report = StatusReport {
-        local: head.number,
+        local: head.number(),
         remote: None,
         relation: Relation::NoRemoteStore,
         packs: 0,
@@ -3588,10 +3608,10 @@ fn relate(
         Relation::Forked
     } else if found.generation == head.generation {
         Relation::Equal
-    } else if found.number > head.number {
+    } else if found.number > head.number() {
         Relation::RemoteAhead
     } else {
-        match ClosureWalker::new(local.base, local.key, local.pin).chain(
+        match ClosureWalker::new(local.objects()).chain(
             head.generation,
             ChainBase::Ancestor {
                 number: found.number,
@@ -3631,7 +3651,7 @@ pub(crate) fn watch(
     let mut watch = Watch {
         relation: Relation::NoRemoteStore,
         remote: None,
-        local: head.number,
+        local: head.number(),
     };
     let Some(Snapshot { layout, roots, .. }) = snapshot(remote, state, false)? else {
         return Ok(watch);
@@ -3769,7 +3789,7 @@ pub(crate) fn verify(
             ));
         }
         if replica::object_exists(local.base, local.pin, &found.generation)? {
-            let mut walker = ClosureWalker::new(local.base, local.key, local.pin);
+            let mut walker = ClosureWalker::new(local.objects());
             let mut missing = 0usize;
             let mut seen = HashSet::new();
             let mut check = |reference: ObjectRef, _bound: u64| -> std::io::Result<()> {

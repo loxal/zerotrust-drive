@@ -185,7 +185,7 @@ death from selected canonical post-rename and pending-root recovery states, not 
 malformed-artifact combination. Neither test emulates power loss,
 torn sectors, controller caches, remote-provider ordering, or a device that lies about `fsync`;
 the claim still relies on the documented filesystem contract. See the
-[v2 crash-consistency argument](docs/v2-crash-consistency.md).
+[store format and crash argument](docs/store-format-v3.md).
 
 Each normal-write death is inspected in a fresh process before recovery: the
 crash-visible root must authenticate either the byte-identical old generation

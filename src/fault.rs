@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
 
-//! Deterministic durability fault injection for v2 transactions.
+//! Deterministic durability fault injection for transactions.
 //!
 //! Production builds only execute the checkpoints. Tests can arrange for the
 //! Nth checkpoint on the current thread to return an injected-crash error,

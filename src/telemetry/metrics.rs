@@ -290,8 +290,8 @@ mod tests {
         metrics.remote(RequestClass::Upload, None, 3_000);
         metrics.retry(RequestClass::List, "rate_limit", 1_500);
         metrics.retry(RequestClass::List, "rate_limit", 500);
-        metrics.duration("v2.commit", 2_000);
-        metrics.counter("v2.objects_written", 3);
+        metrics.duration("store.commit", 2_000);
+        metrics.counter("store.objects_written", 3);
 
         let body = Value::Object(metrics.take());
         assert_eq!(body["fuse"]["lookup"]["n"], 2);
@@ -305,13 +305,13 @@ mod tests {
         assert_eq!(body["remote"]["upload"]["network"], 1);
         assert_eq!(body["retries"]["list"]["rate_limit"]["n"], 2);
         assert_eq!(body["retries"]["list"]["rate_limit"]["backoff_ms"], 2_000);
-        assert_eq!(body["durations"]["v2.commit"]["n"], 1);
-        assert_eq!(body["counters"]["v2.objects_written"], 3);
+        assert_eq!(body["durations"]["store.commit"]["n"], 1);
+        assert_eq!(body["counters"]["store.objects_written"], 3);
 
         assert!(metrics.take().is_empty(), "a second take has no deltas");
-        metrics.counter("v2.objects_written", 1);
+        metrics.counter("store.objects_written", 1);
         let body = Value::Object(metrics.take());
-        assert_eq!(body["counters"]["v2.objects_written"], 1);
+        assert_eq!(body["counters"]["store.objects_written"], 1);
         assert!(body.get("durations").is_none());
     }
 

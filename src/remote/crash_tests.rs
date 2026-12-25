@@ -22,6 +22,7 @@ use super::sync::tests::{
     Env, PASSPHRASE, Store, content, damaged_evidence, object_files, quiet, tear,
 };
 use super::{RemoteError, TestDir};
+use crate::crypto::StoreKey;
 use crate::fault::{DurabilityCheckpoint, DurabilityEvent, FaultInjectionGuard};
 use crate::store::replica::{INSTALL_CONTEXT, SYNC_INSTALLED_CONTEXT};
 
@@ -219,13 +220,13 @@ fn command(env: &Env, action: Action, base: &Path, state: &Path) -> Result<(), R
 }
 
 /// What a new replica authenticates from the remote.
-fn fresh_pull(env: &Env, key: [u8; 32]) -> (u64, Files) {
+fn fresh_pull(env: &Env, key: &StoreKey) -> (u64, Files) {
     let dir = TestDir::new("crash-fresh");
     let base = dir.path().join("store");
     std::fs::create_dir_all(&base).unwrap();
     command(env, Action::Pull, &base, &dir.path().join("state")).unwrap();
     let replica = Store::open(dir, key);
-    (replica.head.number, replica.contents())
+    (replica.head.number(), replica.contents())
 }
 
 /// An origin whose first generation is on the remote and whose second is
@@ -241,13 +242,13 @@ impl OneAhead {
         let mut origin = Store::origin(label);
         let state = origin.dir.path().join("cli-state");
         command(env, Action::Push, &origin.base, &state).unwrap();
-        let old = (origin.head.number, origin.contents());
+        let old = (origin.head.number(), origin.contents());
         origin.write("c.bin", content(3, extra));
         Self { origin, state, old }
     }
 
     fn new_generation(&self) -> (u64, Files) {
-        (self.origin.head.number, self.origin.contents())
+        (self.origin.head.number(), self.origin.contents())
     }
 }
 
@@ -268,14 +269,14 @@ fn push_killed_at(env: &Env, resumable: bool, extra: usize, hold: Hold, root_com
         ahead.old.clone()
     };
     assert_eq!(
-        fresh_pull(env, ahead.origin.key),
+        fresh_pull(env, &ahead.origin.key),
         expected,
         "after the kill"
     );
 
     command(env, Action::Push, &ahead.origin.base, &ahead.state).unwrap();
     assert_eq!(
-        fresh_pull(env, ahead.origin.key),
+        fresh_pull(env, &ahead.origin.key),
         ahead.new_generation(),
         "after the resumed push"
     );
@@ -375,14 +376,14 @@ fn a_pull_killed_mid_download_keeps_the_old_generation_and_resumes() {
         &state,
         hold(Op::Media, ".zpk", 0, false),
     );
-    let killed = Store::open(replica, ahead.origin.key);
-    assert_eq!((killed.head.number, killed.contents()), ahead.old);
+    let killed = Store::open(replica, &ahead.origin.key);
+    assert_eq!((killed.head.number(), killed.contents()), ahead.old);
 
     let Store { dir: replica, .. } = killed;
     command(&env, Action::Pull, &base, &state).unwrap();
-    let resumed = Store::open(replica, ahead.origin.key);
+    let resumed = Store::open(replica, &ahead.origin.key);
     assert_eq!(
-        (resumed.head.number, resumed.contents()),
+        (resumed.head.number(), resumed.contents()),
         ahead.new_generation()
     );
 }
@@ -411,9 +412,9 @@ fn a_first_pull_killed_mid_download_resumes_the_bootstrap() {
     );
 
     command(&env, Action::Pull, &base, &state).unwrap();
-    let resumed = Store::open(replica, ahead.origin.key);
+    let resumed = Store::open(replica, &ahead.origin.key);
     assert_eq!(
-        (resumed.head.number, resumed.contents()),
+        (resumed.head.number(), resumed.contents()),
         ahead.new_generation()
     );
 }
@@ -449,14 +450,14 @@ fn a_pull_killed_before_its_barrier_replaces_torn_objects_when_resumed() {
     assert_eq!(installed.len(), 2, "{installed:?}");
     // SIGKILL keeps the page cache; power loss before the barrier may not.
     let torn = tear(&installed[0], true);
-    let killed = Store::open(replica, ahead.origin.key);
-    assert_eq!((killed.head.number, killed.contents()), ahead.old);
+    let killed = Store::open(replica, &ahead.origin.key);
+    assert_eq!((killed.head.number(), killed.contents()), ahead.old);
 
     let Store { dir: replica, .. } = killed;
     command(&env, Action::Pull, &base, &state).unwrap();
-    let resumed = Store::open(replica, ahead.origin.key);
+    let resumed = Store::open(replica, &ahead.origin.key);
     assert_eq!(
-        (resumed.head.number, resumed.contents()),
+        (resumed.head.number(), resumed.contents()),
         ahead.new_generation()
     );
     assert_eq!(damaged_evidence(&state), vec![torn]);
@@ -476,14 +477,14 @@ fn a_pull_killed_at_its_barrier_has_published_nothing_and_resumes() {
         SYNC_INSTALLED_CONTEXT,
         1,
     );
-    let killed = Store::open(replica, ahead.origin.key);
-    assert_eq!((killed.head.number, killed.contents()), ahead.old);
+    let killed = Store::open(replica, &ahead.origin.key);
+    assert_eq!((killed.head.number(), killed.contents()), ahead.old);
 
     let Store { dir: replica, .. } = killed;
     command(&env, Action::Pull, &base, &state).unwrap();
-    let resumed = Store::open(replica, ahead.origin.key);
+    let resumed = Store::open(replica, &ahead.origin.key);
     assert_eq!(
-        (resumed.head.number, resumed.contents()),
+        (resumed.head.number(), resumed.contents()),
         ahead.new_generation()
     );
     assert!(damaged_evidence(&state).is_empty());
@@ -518,9 +519,9 @@ fn a_first_pull_killed_before_its_barrier_resumes_with_torn_objects() {
     torn.sort();
 
     command(&env, Action::Pull, &base, &state).unwrap();
-    let resumed = Store::open(replica, ahead.origin.key);
+    let resumed = Store::open(replica, &ahead.origin.key);
     assert_eq!(
-        (resumed.head.number, resumed.contents()),
+        (resumed.head.number(), resumed.contents()),
         ahead.new_generation()
     );
     assert_eq!(damaged_evidence(&state), torn);
@@ -551,9 +552,9 @@ fn a_first_pull_killed_at_its_barrier_resumes_the_bootstrap() {
     );
 
     command(&env, Action::Pull, &base, &state).unwrap();
-    let resumed = Store::open(replica, ahead.origin.key);
+    let resumed = Store::open(replica, &ahead.origin.key);
     assert_eq!(
-        (resumed.head.number, resumed.contents()),
+        (resumed.head.number(), resumed.contents()),
         ahead.new_generation()
     );
 }

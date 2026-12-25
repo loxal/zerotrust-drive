@@ -1,11 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
 
-use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
-use std::hash::{Hash, Hasher};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
@@ -17,12 +15,11 @@ use fuser::{
     ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs,
     ReplyWrite, Request,
 };
-use serde::{Deserialize, Serialize};
 
-use crate::crypto::{
-    CIPHERTEXT_OVERHEAD, RecoveryFingerprint, ciphertext_fingerprint_bounded, exact_fingerprint,
+use crate::crypto::{RecoveryFingerprint, StoreKey, UnlockError, ciphertext_fingerprint_bounded};
+use crate::store::{
+    self, CommitState as StoreCommit, FileContent, FileIndex, InodeEntry, InodeKind, Objects,
 };
-use crate::store::{self, CommitState as StoreCommit};
 
 macro_rules! trace {
     ($($arg:tt)*) => {{
@@ -36,11 +33,9 @@ const TTL: Duration = Duration::from_secs(1);
 const BLKSIZE: u32 = 4096;
 const NAME_MAX: usize = 255;
 const INDEX_FILE: &str = "_index.age";
-const MAX_INDEX_CIPHERTEXT_LEN: u64 = 64 * 1024 * 1024;
-const MAX_INDEX_PLAINTEXT_LEN: u64 = MAX_INDEX_CIPHERTEXT_LEN - CIPHERTEXT_OVERHEAD;
 const DEBOUNCE_QUIET_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_DIRTY_INTERVAL: Duration = Duration::from_secs(30);
-/// At most sixteen 4 MiB plaintext chunks are retained between durable v2
+/// At most sixteen 4 MiB plaintext chunks are retained between durable
 /// generations. Budgeting a full slot per entry keeps the limit independent
 /// of sparse/tail chunk length and allocator behavior.
 const DIRTY_CHUNK_LIMIT: usize = 16;
@@ -69,24 +64,24 @@ impl DirtyTiming {
 
 #[derive(Debug)]
 struct DirtyFile {
-    base_root: String,
+    base: FileContent,
     base_size: u64,
     logical_size: u64,
-    /// The earliest acknowledged shrink since `base_root`. Bytes at and after
+    /// The earliest acknowledged shrink since `base`. Bytes at and after
     /// this point remain logically zero even if the file is grown again before
     /// the overlay is materialized.
     discard_from: Option<u64>,
     chunks: BTreeMap<u64, Vec<u8>>,
-    /// Canonical digests of untouched base chunks from `base_root` (valid only
+    /// Canonical digests of untouched base chunks from `base` (valid only
     /// for chunks strictly before any `discard_from` shrink) so flushing an
     /// identical rewrite avoids emitting new immutable objects.
     base_chunk_digests: BTreeMap<u64, [u8; 32]>,
 }
 
 impl DirtyFile {
-    fn new(base_root: String, base_size: u64) -> Self {
+    fn new(base: FileContent, base_size: u64) -> Self {
         Self {
-            base_root,
+            base,
             base_size,
             logical_size: base_size,
             discard_from: None,
@@ -117,10 +112,8 @@ impl DirtyFile {
 
     fn load_visible_base_chunk(
         &self,
-        base_path: &Path,
-        key: &[u8; 32],
+        objects: Objects<'_>,
         chunk_index: u64,
-        namespace_pin: Option<&store::NamespacePin>,
         read_cache: Option<&store::ReadCache>,
     ) -> std::io::Result<Vec<u8>> {
         let offset = chunk_index
@@ -132,14 +125,12 @@ impl DirtyFile {
         }
         let requested = usize::try_from((visible - offset).min(store::CHUNK_SIZE as u64))
             .map_err(|_| std::io::Error::from_raw_os_error(libc::EFBIG))?;
-        store::read_file_range_with_pin_and_cache(
-            base_path,
-            key,
-            &self.base_root,
+        store::read_range(
+            objects,
+            &self.base,
             self.base_size,
             offset,
             requested,
-            namespace_pin,
             read_cache,
         )
     }
@@ -168,11 +159,9 @@ impl DirtyFile {
 
     fn write(
         &mut self,
-        base_path: &Path,
-        key: &[u8; 32],
+        objects: Objects<'_>,
         offset: u64,
         data: &[u8],
-        namespace_pin: Option<&store::NamespacePin>,
         read_cache: Option<&store::ReadCache>,
     ) -> std::io::Result<usize> {
         let end = offset
@@ -202,13 +191,7 @@ impl DirtyFile {
             if self.chunks.contains_key(&chunk_index) {
                 continue;
             }
-            let mut chunk = self.load_visible_base_chunk(
-                base_path,
-                key,
-                chunk_index,
-                namespace_pin,
-                read_cache,
-            )?;
+            let mut chunk = self.load_visible_base_chunk(objects, chunk_index, read_cache)?;
             let base_digest = self.untouched_base_chunk_digest(chunk_index, &chunk);
             if chunk.len() < required_len {
                 Self::reserve_compact_chunk(&mut chunk, required_len)?;
@@ -317,465 +300,10 @@ impl DirtyOverlay {
     }
 }
 
-// --- Persistent index ---
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum InodeKind {
-    File,
-    Directory,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct InodeEntry {
-    pub name: String,
-    pub kind: InodeKind,
-    pub disk_filename: String,
-    pub size: u64,
-    pub perm: u16,
-    pub uid: u32,
-    pub gid: u32,
-    pub atime_secs: u64,
-    pub mtime_secs: u64,
-    pub ctime_secs: u64,
-    pub nlink: u32,
-    pub parent: u64,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DirChild {
-    pub name: String,
-    pub inode: u64,
-}
-
-trait ChildNameKey {
-    fn key_parts(&self) -> (u64, &str);
-}
-
-impl PartialEq for dyn ChildNameKey + '_ {
-    fn eq(&self, other: &Self) -> bool {
-        self.key_parts() == other.key_parts()
-    }
-}
-
-impl Eq for dyn ChildNameKey + '_ {}
-
-impl Hash for dyn ChildNameKey + '_ {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.key_parts().hash(state);
-    }
-}
-
-impl ChildNameKey for (u64, String) {
-    fn key_parts(&self) -> (u64, &str) {
-        (self.0, self.1.as_str())
-    }
-}
-
-impl ChildNameKey for (u64, &str) {
-    fn key_parts(&self) -> (u64, &str) {
-        (self.0, self.1)
-    }
-}
-
-impl<'a> Borrow<dyn ChildNameKey + 'a> for (u64, String) {
-    fn borrow(&self) -> &(dyn ChildNameKey + 'a) {
-        self
-    }
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub(crate) struct DiskIndex {
-    pub next_inode: u64,
-    pub next_file_id: u64,
-    pub inodes: HashMap<u64, InodeEntry>,
-    pub children: HashMap<u64, Vec<DirChild>>,
-    /// In-memory per-directory `(parent, name) -> inode` index for O(1) child
-    /// lookups. Never serialized into the on-disk index JSON; rebuilt on load
-    /// and every wholesale state replacement, and updated alongside `children`
-    /// on directory mutations.
-    #[serde(skip)]
-    pub(crate) child_names: HashMap<(u64, String), u64>,
-}
-
-impl PartialEq for DiskIndex {
-    fn eq(&self, other: &Self) -> bool {
-        self.next_inode == other.next_inode
-            && self.next_file_id == other.next_file_id
-            && self.inodes == other.inodes
-            && self.children == other.children
-    }
-}
-
-impl Eq for DiskIndex {}
-
-impl DiskIndex {
-    pub(crate) fn rebuild_child_names(&mut self) {
-        let total: usize = self.children.values().map(Vec::len).sum();
-        self.child_names.clear();
-        self.child_names.reserve(total);
-        for (&parent, children) in &self.children {
-            for child in children {
-                self.child_names
-                    .insert((parent, child.name.clone()), child.inode);
-            }
-        }
-    }
-
-    pub(crate) fn insert_child(&mut self, parent: u64, name: String, inode: u64) {
-        self.child_names.insert((parent, name.clone()), inode);
-        self.children
-            .entry(parent)
-            .or_default()
-            .push(DirChild { name, inode });
-    }
-
-    pub(crate) fn remove_child_by_inode(&mut self, parent: u64, inode: u64) {
-        if let Some(children) = self.children.get_mut(&parent) {
-            children.retain(|child| {
-                if child.inode == inode {
-                    self.child_names
-                        .remove(&(parent, child.name.as_str()) as &dyn ChildNameKey);
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-    }
-
-    pub(crate) fn remove_directory_children(&mut self, dir_ino: u64) {
-        if let Some(children) = self.children.remove(&dir_ino) {
-            for child in children {
-                self.child_names
-                    .remove(&(dir_ino, child.name.as_str()) as &dyn ChildNameKey);
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn assert_child_names_consistent(&self) {
-        let mut expected = HashMap::new();
-        for (&parent, children) in &self.children {
-            for child in children {
-                let duplicate = expected.insert((parent, child.name.clone()), child.inode);
-                assert!(
-                    duplicate.is_none(),
-                    "duplicate child {:?} under parent {parent}",
-                    child.name
-                );
-            }
-        }
-        assert_eq!(
-            self.child_names, expected,
-            "in-memory child_names index diverged from children"
-        );
-    }
-}
-
-fn index_allocation_error(what: &str) -> String {
-    format!("cannot allocate while validating encrypted index {what}")
-}
-
-fn validate_index_name(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && !name.bytes().any(|byte| byte == b'/' || byte == 0)
-}
-
-pub(crate) fn validate_disk_index(index: &DiskIndex) -> Result<(), String> {
-    if index.inodes.contains_key(&0) {
-        return Err("encrypted index contains reserved inode 0".to_string());
-    }
-    let root = index
-        .inodes
-        .get(&1)
-        .ok_or_else(|| "encrypted index is missing root inode 1".to_string())?;
-    if root.kind != InodeKind::Directory
-        || !root.name.is_empty()
-        || root.parent != 1
-        || !root.disk_filename.is_empty()
-    {
-        return Err("encrypted index root inode is malformed".to_string());
-    }
-    let max_inode = index.inodes.keys().copied().max().unwrap_or(1);
-    if index.next_inode < 2 || index.next_inode <= max_inode || index.next_inode == u64::MAX {
-        return Err(format!(
-            "encrypted index has unsafe next_inode {} for maximum live inode {max_inode}",
-            index.next_inode
-        ));
-    }
-
-    let mut file_roots = HashSet::new();
-    file_roots
-        .try_reserve(index.inodes.len())
-        .map_err(|_| index_allocation_error("file-root set"))?;
-    for (&inode, entry) in &index.inodes {
-        if inode != 1 && !validate_index_name(&entry.name) {
-            return Err(format!(
-                "encrypted index inode {inode} has an invalid name component"
-            ));
-        }
-        match entry.kind {
-            InodeKind::Directory => {
-                if !entry.disk_filename.is_empty() || entry.size != 0 {
-                    return Err(format!(
-                        "encrypted index directory inode {inode} has invalid file storage metadata"
-                    ));
-                }
-            }
-            InodeKind::File => {
-                if entry.disk_filename.is_empty() {
-                    if entry.size != 0 {
-                        return Err(format!(
-                            "encrypted index file inode {inode} has data but no file root"
-                        ));
-                    }
-                } else {
-                    store::decode_file_root(&entry.disk_filename).ok_or_else(|| {
-                        format!(
-                            "encrypted index file inode {inode} has invalid file-root reference"
-                        )
-                    })?;
-                    if !file_roots.insert(entry.disk_filename.as_str()) {
-                        return Err(format!(
-                            "encrypted index aliases file root {} between inodes",
-                            entry.disk_filename
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    if index.next_file_id < 1 || index.next_file_id == u64::MAX {
-        return Err(format!(
-            "encrypted index has unsafe next_file_id {}",
-            index.next_file_id
-        ));
-    }
-
-    let mut referenced = HashSet::new();
-    referenced
-        .try_reserve(index.inodes.len())
-        .map_err(|_| index_allocation_error("reference set"))?;
-    for (&parent, children) in &index.children {
-        let parent_entry = index
-            .inodes
-            .get(&parent)
-            .ok_or_else(|| format!("encrypted index has children for missing inode {parent}"))?;
-        if parent_entry.kind != InodeKind::Directory {
-            return Err(format!(
-                "encrypted index file inode {parent} owns a child list"
-            ));
-        }
-        let mut names = HashSet::new();
-        names
-            .try_reserve(children.len())
-            .map_err(|_| index_allocation_error("directory-name set"))?;
-        for child in children {
-            if !validate_index_name(&child.name) {
-                return Err(format!(
-                    "encrypted index directory inode {parent} has an invalid child name"
-                ));
-            }
-            if !names.insert(child.name.as_str()) {
-                return Err(format!(
-                    "encrypted index directory inode {parent} has duplicate child name {:?}",
-                    child.name
-                ));
-            }
-            if child.inode == 1 || !referenced.insert(child.inode) {
-                return Err(format!(
-                    "encrypted index inode {} has multiple directory links or aliases the root",
-                    child.inode
-                ));
-            }
-            let target = index.inodes.get(&child.inode).ok_or_else(|| {
-                format!(
-                    "encrypted index child {:?} points to missing inode {}",
-                    child.name, child.inode
-                )
-            })?;
-            if target.parent != parent || target.name != child.name {
-                return Err(format!(
-                    "encrypted index child {:?} disagrees with inode {} parent/name metadata",
-                    child.name, child.inode
-                ));
-            }
-        }
-    }
-    if referenced.len() + 1 != index.inodes.len() {
-        return Err("encrypted index contains an unlinked inode".to_string());
-    }
-
-    let mut visited = HashSet::new();
-    visited
-        .try_reserve(index.inodes.len())
-        .map_err(|_| index_allocation_error("reachability set"))?;
-    let mut pending = Vec::new();
-    pending
-        .try_reserve(index.inodes.len())
-        .map_err(|_| index_allocation_error("reachability stack"))?;
-    pending.push(1u64);
-    while let Some(inode) = pending.pop() {
-        if !visited.insert(inode) {
-            return Err(format!(
-                "encrypted index directory graph contains a cycle at inode {inode}"
-            ));
-        }
-        if let Some(children) = index.children.get(&inode) {
-            pending.extend(children.iter().map(|child| child.inode));
-        }
-    }
-    if visited.len() != index.inodes.len() {
-        return Err("encrypted index contains an unreachable inode or directory cycle".to_string());
-    }
-    Ok(())
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn validate_reachable_files(
-    base_path: &Path,
-    key: &[u8; 32],
-    index: &DiskIndex,
-) -> Result<(), String> {
-    let mut validated_objects = store::ValidatedObjectCache::new();
-    validate_reachable_files_with_cache(base_path, key, index, &mut validated_objects)
-}
-
-pub(crate) fn validate_reachable_files_with_cache(
-    base_path: &Path,
-    key: &[u8; 32],
-    index: &DiskIndex,
-    validated_objects: &mut store::ValidatedObjectCache,
-) -> Result<(), String> {
-    for (&inode, entry) in index
-        .inodes
-        .iter()
-        .filter(|(_, entry)| entry.kind == InodeKind::File)
-    {
-        if entry.disk_filename.is_empty() {
-            continue;
-        }
-        store::validate_reachable_file_with_cache(
-            base_path,
-            key,
-            &entry.disk_filename,
-            entry.size,
-            validated_objects,
-        )
-        .map_err(|error| {
-            format!(
-                "encrypted file inode {inode} is not completely materialized and authenticated: {error}"
-            )
-        })?;
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_reachable_files_with_pin(
-    base_path: &Path,
-    key: &[u8; 32],
-    index: &DiskIndex,
-    namespace_pin: &store::NamespacePin,
-    validated_objects: &mut store::ValidatedObjectCache,
-) -> Result<(), String> {
-    for (&inode, entry) in index
-        .inodes
-        .iter()
-        .filter(|(_, entry)| entry.kind == InodeKind::File)
-    {
-        if entry.disk_filename.is_empty() {
-            continue;
-        }
-        store::validate_reachable_file_with_pin_cached(
-            base_path,
-            key,
-            &entry.disk_filename,
-            entry.size,
-            namespace_pin,
-            validated_objects,
-        )
-        .map_err(|error| {
-            format!(
-                "encrypted file inode {inode} is not completely materialized and authenticated: {error}"
-            )
-        })?;
-    }
-    Ok(())
-}
-
-struct BoundedIndexWriter {
-    bytes: Vec<u8>,
-    max_len: usize,
-    limit_exceeded: bool,
-}
-
-impl Write for BoundedIndexWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let new_len = self
-            .bytes
-            .len()
-            .checked_add(buf.len())
-            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EFBIG))?;
-        if new_len > self.max_len {
-            self.limit_exceeded = true;
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "serialized index exceeds the {}-byte plaintext limit",
-                    self.max_len
-                ),
-            ));
-        }
-        self.bytes
-            .try_reserve(buf.len())
-            .map_err(|_| std::io::Error::from_raw_os_error(libc::ENOMEM))?;
-        self.bytes.extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-pub(crate) fn serialize_index_bounded(index: &DiskIndex) -> std::io::Result<Vec<u8>> {
-    validate_disk_index(index).map_err(|error| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("refuse to serialize invalid encrypted index: {error}"),
-        )
-    })?;
-    let max_len = usize::try_from(MAX_INDEX_PLAINTEXT_LEN)
-        .map_err(|_| std::io::Error::from_raw_os_error(libc::EFBIG))?;
-    let mut writer = BoundedIndexWriter {
-        bytes: Vec::new(),
-        max_len,
-        limit_exceeded: false,
-    };
-    if let Err(error) = serde_json::to_writer(&mut writer, index) {
-        let kind = if writer.limit_exceeded {
-            std::io::ErrorKind::InvalidData
-        } else {
-            std::io::ErrorKind::Other
-        };
-        return Err(std::io::Error::new(
-            kind,
-            format!("serialize encrypted index: {error}"),
-        ));
-    }
-    Ok(writer.bytes)
-}
-
 /// Read one already-opened file with allocation and race bounds. Using the
 /// descriptor's metadata avoids allocating from an untrusted path size and
 /// keeps a provider-side replacement from switching the inode mid-read.
-fn read_bounded_file(
-    path: &Path,
-    expected_len: Option<u64>,
-    max_len: u64,
-) -> std::io::Result<Vec<u8>> {
+fn read_bounded_file(path: &Path, max_len: u64) -> std::io::Result<Vec<u8>> {
     let file = {
         let mut options = fs::OpenOptions::new();
         options.read(true);
@@ -803,22 +331,9 @@ fn read_bounded_file(
             ),
         ));
     }
-    if let Some(expected_len) = expected_len
-        && observed_len != expected_len
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "{} has {observed_len} ciphertext bytes; expected {expected_len}",
-                path.display()
-            ),
-        ));
-    }
-
-    let read_len = expected_len.unwrap_or(observed_len);
-    let capacity =
-        usize::try_from(read_len).map_err(|_| std::io::Error::from_raw_os_error(libc::EFBIG))?;
-    let limit = read_len
+    let capacity = usize::try_from(observed_len)
+        .map_err(|_| std::io::Error::from_raw_os_error(libc::EFBIG))?;
+    let limit = observed_len
         .checked_add(1)
         .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EFBIG))?;
     let mut bytes = Vec::new();
@@ -826,11 +341,11 @@ fn read_bounded_file(
         .try_reserve_exact(capacity)
         .map_err(|_| std::io::Error::from_raw_os_error(libc::ENOMEM))?;
     file.take(limit).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 != read_len {
+    if bytes.len() as u64 != observed_len {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
-                "{} changed size while being read (expected {read_len}, read {})",
+                "{} changed size while being read (expected {observed_len}, read {})",
                 path.display(),
                 bytes.len()
             ),
@@ -840,7 +355,7 @@ fn read_bounded_file(
 }
 
 pub(crate) fn read_bounded_backing_file(path: &Path, max_len: u64) -> std::io::Result<Vec<u8>> {
-    read_bounded_file(path, None, max_len)
+    read_bounded_file(path, max_len)
 }
 
 fn ensure_new_store_directory_empty(base_path: &std::path::Path) -> Result<(), String> {
@@ -906,7 +421,7 @@ fn is_possible_transaction_sibling_name(name: &str) -> bool {
         return false;
     }
     let lower = name.to_ascii_lowercase();
-    ["_write", "_z2-"]
+    ["_write", "_z3-"]
         .iter()
         .any(|marker| lower.contains(marker))
 }
@@ -998,13 +513,24 @@ impl WritableOpens {
     }
 }
 
+/// What a rename must restore when the commit that should make it durable
+/// fails.
+struct ReplacedTarget {
+    ino: u64,
+    entry: InodeEntry,
+    /// An open reader keeps the replaced file as an orphan.
+    orphan: bool,
+    source: u64,
+    source_ctime_ns: i64,
+}
+
 pub(crate) struct FsInner {
     pub(crate) base_path: PathBuf,
-    pub(crate) key: RwLock<[u8; 32]>,
-    pub(crate) state: RwLock<DiskIndex>,
+    pub(crate) key: StoreKey,
+    pub(crate) state: RwLock<FileIndex>,
     /// In-memory metadata snapshots for clean, read-only open files that
     /// were unlinked or overwritten by rename while still referenced by an open
-    /// handle. Never serialized into `DiskIndex` or persisted; dropped on last
+    /// handle. Never part of `FileIndex` or persisted; dropped on last
     /// `release`. Lock order: always acquired after `state` if both are held.
     pub(crate) orphan_inodes: RwLock<HashMap<u64, InodeEntry>>,
     store_commit: Mutex<Option<StoreCommit>>,
@@ -1013,7 +539,7 @@ pub(crate) struct FsInner {
     /// publication revalidates the canonical namespace identities.
     namespace_pin: store::NamespacePin,
     /// Bounded mount-wide LRU cache of already-authenticated immutable
-    /// data chunks, tree nodes, and file roots keyed by `ObjectRef`.
+    /// data chunks and tree nodes keyed by `ObjectRef`.
     read_cache: store::ReadCache,
     /// Bounded plaintext write-back cache. Content becomes immutable
     /// objects only when the generation is flushed, avoiding one COW path per
@@ -1030,7 +556,8 @@ pub(crate) struct FsInner {
     next_fh: AtomicU64,
     pub(crate) index_mtime: Mutex<Option<SystemTime>>,
     pub(crate) index_fingerprint: Mutex<Option<RecoveryFingerprint>>,
-    kdf_fingerprint: RecoveryFingerprint,
+    /// The exact `_kdf.json` this mount was unlocked with.
+    key_file: Vec<u8>,
     format_controls: FormatControlSnapshot,
     pub(crate) read_only: AtomicBool,
     /// Fatal cloud-generation conflict detected after mount. Once latched,
@@ -1048,12 +575,6 @@ pub(crate) struct FsInner {
     /// authenticated manifest before returning an error. Synchronous namespace
     /// handlers use it to decide whether rollback would contradict recovery.
     prospective_intent_may_be_durable: AtomicBool,
-    /// Inodes whose metadata or directory membership changed since the last
-    /// committed generation. Used by `flush` and `release` so closing a clean
-    /// read-only descriptor does not materialize or commit unrelated pending
-    /// state, while closing a newly created or metadata-modified inode still
-    /// commits its changes.
-    pending_metadata_inodes: Mutex<HashSet<u64>>,
     /// Serializes a complete local commit from the first object write through
     /// the root publication.
     pub(crate) persistence_mutex: Mutex<()>,
@@ -1299,9 +820,17 @@ impl FsInner {
         self.commit_observer.set(observer).is_ok()
     }
 
-    /// The exact `_kdf.json` this mount authenticated at startup.
-    pub(crate) fn kdf_fingerprint(&self) -> &RecoveryFingerprint {
-        &self.kdf_fingerprint
+    /// The exact `_kdf.json` this mount was unlocked with.
+    pub(crate) fn key_file(&self) -> &[u8] {
+        &self.key_file
+    }
+
+    pub(crate) fn objects(&self) -> Objects<'_> {
+        Objects {
+            base_path: &self.base_path,
+            key: &self.key,
+            pin: &self.namespace_pin,
+        }
     }
 
     /// The immutable namespace this mount holds open.
@@ -1339,13 +868,19 @@ impl FsInner {
             return Err(error);
         }
         let kdf_path = self.base_path.join("_kdf.json");
-        let actual_kdf = exact_fingerprint(&kdf_path).map_err(|e| {
+        let key_file = crate::crypto::read_key_file(&self.base_path).map_err(|e| {
             std::io::Error::other(format!(
                 "cannot verify KDF metadata {} before commit: {e}",
                 kdf_path.display()
             ))
         })?;
-        if actual_kdf != self.kdf_fingerprint {
+        // A passphrase change keeps the store id and the data key.
+        let same_store = key_file.is_some_and(|bytes| {
+            bytes == self.key_file
+                || crate::crypto::KeyFile::parse(&bytes)
+                    .is_ok_and(|file| file.store_id == self.key.store_id)
+        });
+        if !same_store {
             return Err(self.inner_latch_error(format!(
                 "KDF metadata {} changed externally; refusing to write ciphertext under a key that may no longer match the store",
                 kdf_path.display()
@@ -1413,21 +948,6 @@ pub struct ZeroTrustFs {
     transfer_limit: Option<u32>,
 }
 
-/// A refusal when `key` does not open the root of `base_path`. An absent
-/// or unreadable root is left to the checks that follow, which report it.
-fn wrong_passphrase(base_path: &Path, key: &[u8; 32]) -> Option<crate::refusal::Failure> {
-    let root = store::replica::read_root_bytes(base_path).ok()??;
-    (!store::replica::root_opens(key, &root)).then(|| {
-        crate::refusal::Failure::refused(
-            crate::refusal::Class::Passphrase,
-            format!(
-                "wrong passphrase: it does not open the root of {}",
-                shown_path(base_path).display()
-            ),
-        )
-    })
-}
-
 /// `path` as an operator can find it: the drive runs relative to its store,
 /// so a refusal would otherwise name `.`.
 fn shown_path(path: &Path) -> PathBuf {
@@ -1461,7 +981,7 @@ impl ZeroTrustFs {
             })
         };
         let had_root = root_exists();
-        let stored_kdf = crate::crypto::load_kdf_with_fingerprint(&base_path)
+        let stored_key_file = crate::crypto::load_key_file(&base_path)
             .unwrap_or_else(|error| startup_failure(format!("invalid KDF metadata: {error}")));
         let write_recovery_exists = backing_entry_exists(&base_path.join(store::WRITE_MANIFEST))
             .unwrap_or_else(|error| {
@@ -1474,25 +994,36 @@ impl ZeroTrustFs {
         {
             startup_failure(error);
         }
-        // Argon2id key derived from the drive's per-drive salt
-        // (`_kdf.json`), created on first use for a brand-new drive.
-        let (kdf, kdf_fingerprint) = match stored_kdf {
-            Some(loaded) => loaded,
-            None => crate::crypto::load_or_create_kdf_with_fingerprint_guarded(&base_path, |_| {
+        let (key_file, key) = match stored_key_file {
+            Some(stored) => {
+                let key = stored
+                    .file
+                    .unlock(passphrase)
+                    .unwrap_or_else(|error| match error {
+                        // A wrong passphrase stays wrong: a service refuses
+                        // instead of restarting.
+                        UnlockError::WrongPassphrase => {
+                            crate::refusal::exit(crate::refusal::Failure::refused(
+                                crate::refusal::Class::Passphrase,
+                                format!(
+                                    "wrong passphrase: it does not open {}",
+                                    shown_path(&base_path).display()
+                                ),
+                            ))
+                        }
+                        UnlockError::Failed(error) => {
+                            startup_failure(format!("cannot derive encryption key: {error}"))
+                        }
+                    });
+                (stored, key)
+            }
+            None => crate::crypto::create_key_file(&base_path, passphrase, |_| {
                 ensure_new_kdf_publication_safe(&base_path)
             })
             .unwrap_or_else(|error| {
                 startup_failure(format!("cannot create KDF metadata: {error}"))
             }),
         };
-        let key = crate::crypto::try_derive_key(passphrase, &kdf).unwrap_or_else(|error| {
-            startup_failure(format!("cannot derive encryption key: {error}"))
-        });
-        // A wrong passphrase stays wrong: a service refuses instead of
-        // restarting.
-        if had_root && let Some(failure) = wrong_passphrase(&base_path, &key) {
-            crate::refusal::exit(failure);
-        }
 
         let probe_failure = |error: std::io::Error| -> ! {
             startup_failure(format!(
@@ -1502,44 +1033,33 @@ impl ZeroTrustFs {
         };
         let mut exchange_probed = false;
         let mut existing_pin = None;
-        let mut validated_objects = store::ValidatedObjectCache::new();
+        let mut validation = store::Validation::default();
         if write_recovery_exists || had_root {
-            let namespace_pin = store::NamespacePin::capture(&base_path).unwrap_or_else(|error| {
+            let pin = store::NamespacePin::capture(&base_path).unwrap_or_else(|error| {
                 startup_failure(format!(
                     "cannot pin the complete existing immutable namespace before audit/recovery: {error}"
                 ))
             });
+            let objects = Objects {
+                base_path: &base_path,
+                key: &key,
+                pin: &pin,
+            };
             if write_recovery_exists {
-                store::authenticate_recovery_intent_before_probe(
-                    &base_path,
-                    &key,
-                    &kdf_fingerprint,
-                    &namespace_pin,
-                    &mut validated_objects,
-                )
-                .unwrap_or_else(|error| {
-                    startup_failure(format!(
-                        "cannot authenticate the recovery intent before backing-store preflight: {error}"
-                    ))
-                });
-                store::probe_atomic_exchange_with_pin(&base_path, &namespace_pin)
+                store::authenticate_recovery_intent_before_probe(objects, &mut validation)
+                    .unwrap_or_else(|error| {
+                        startup_failure(format!(
+                            "cannot authenticate the recovery intent before backing-store preflight: {error}"
+                        ))
+                    });
+                store::probe_atomic_exchange_with_pin(&base_path, &pin)
                     .unwrap_or_else(|error| probe_failure(error));
                 exchange_probed = true;
             }
-            existing_pin = Some(namespace_pin);
+            store::recover(objects, &mut validation)
+                .unwrap_or_else(|error| startup_failure(format!("write recovery failed: {error}")));
+            existing_pin = Some(pin);
         }
-
-        match existing_pin.as_ref() {
-            Some(namespace_pin) => store::recover_with_namespace_pin(
-                &base_path,
-                &key,
-                &kdf_fingerprint,
-                namespace_pin,
-                &mut validated_objects,
-            ),
-            None => store::recover(&base_path, &key, &kdf_fingerprint),
-        }
-        .unwrap_or_else(|error| startup_failure(format!("write recovery failed: {error}")));
         let has_root = root_exists();
 
         // A brand-new store needs its layout before it can be pinned. For an
@@ -1550,80 +1070,41 @@ impl ZeroTrustFs {
             exchange_probed = true;
         }
         let namespace_pin = existing_pin.unwrap_or_else(|| {
-            store::NamespacePin::capture(&base_path).unwrap_or_else(|error| {
-                startup_failure(format!(
-                    "cannot pin the exact immutable namespace before loading it: {error}"
-                ))
-            })
-        });
-
-        let mut initial_index_fingerprint = None;
-        let mut initial_commit = None;
-        let mut state = if has_root {
-            let (index, commit) = store::load_with_pin(&base_path, &key, &namespace_pin)
+            store::ensure_layout(&base_path)
+                .and_then(|()| store::NamespacePin::capture(&base_path))
                 .unwrap_or_else(|error| {
                     startup_failure(format!(
-                        "cannot load authenticated generation {}: {error}",
-                        root_path.display()
+                        "cannot pin the exact immutable namespace before loading it: {error}"
                     ))
-                });
-            initial_index_fingerprint = Some(commit.root_fingerprint.clone());
-            initial_commit = Some(commit);
-            index
-        } else {
-            let uid = unsafe { libc::getuid() };
-            let gid = unsafe { libc::getgid() };
-            let now = now_secs();
-
-            let mut inodes = HashMap::new();
-            inodes.insert(
-                1,
-                InodeEntry {
-                    name: String::new(),
-                    kind: InodeKind::Directory,
-                    disk_filename: String::new(),
-                    size: 0,
-                    perm: 0o755,
-                    uid,
-                    gid,
-                    atime_secs: now,
-                    mtime_secs: now,
-                    ctime_secs: now,
-                    nlink: 2,
-                    parent: 1,
-                },
-            );
-            let mut children = HashMap::new();
-            children.insert(1u64, Vec::new());
-            DiskIndex {
-                next_inode: 2,
-                next_file_id: 1,
-                inodes,
-                children,
-                child_names: HashMap::new(),
-            }
+                })
+        });
+        let objects = Objects {
+            base_path: &base_path,
+            key: &key,
+            pin: &namespace_pin,
         };
 
-        validate_disk_index(&state).unwrap_or_else(|error| {
-            startup_failure(format!(
-                "encrypted metadata is structurally invalid: {error}"
-            ))
-        });
-        state.rebuild_child_names();
-        validate_reachable_files_with_pin(
-            &base_path,
-            &key,
-            &state,
-            &namespace_pin,
-            &mut validated_objects,
-        )
-        .unwrap_or_else(|error| {
-            eprintln!("zerotrust-drive: error: {error}");
-            eprintln!(
-                "zerotrust-drive: wait for the cloud provider to finish downloading every referenced object, then remount before making changes"
-            );
-            std::process::exit(1);
-        });
+        let (state, initial_commit) = if has_root {
+            let (index, commit) = store::load(objects).unwrap_or_else(|error| {
+                startup_failure(format!(
+                    "cannot load authenticated generation {}: {error}",
+                    root_path.display()
+                ))
+            });
+            if !validation.covers(&commit.generation)
+                && let Err(error) = store::validate_files(objects, &index, &mut validation)
+            {
+                eprintln!("zerotrust-drive: error: {error}");
+                eprintln!(
+                    "zerotrust-drive: wait for the cloud provider to finish downloading every referenced object, then remount before making changes"
+                );
+                std::process::exit(1);
+            }
+            (index, Some(commit))
+        } else {
+            let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+            (FileIndex::empty(uid, gid, now_ns()), None)
+        };
         if !exchange_probed {
             store::probe_atomic_exchange(&base_path).unwrap_or_else(|error| probe_failure(error));
         }
@@ -1642,26 +1123,29 @@ impl ZeroTrustFs {
             .ok();
         let inner = Arc::new(FsInner {
             base_path,
-            key: RwLock::new(key),
+            key,
             state: RwLock::new(state),
             orphan_inodes: RwLock::new(HashMap::new()),
+            index_fingerprint: Mutex::new(
+                initial_commit
+                    .as_ref()
+                    .map(|commit| commit.root_fingerprint.clone()),
+            ),
             store_commit: Mutex::new(initial_commit),
             namespace_pin,
-            read_cache: store::ReadCache::new(),
+            read_cache: store::ReadCache::default(),
             dirty_overlay: Mutex::new(DirtyOverlay::default()),
             open_counts: Mutex::new(HashMap::new()),
             writable_opens: Mutex::new(WritableOpens::default()),
             next_fh: AtomicU64::new(1),
             index_mtime: Mutex::new(initial_index_mtime),
-            index_fingerprint: Mutex::new(initial_index_fingerprint),
-            kdf_fingerprint,
+            key_file: key_file.bytes,
             format_controls,
             read_only: AtomicBool::new(false),
             persistence_failure: Mutex::new(None),
             remote_write_block: Mutex::new(None),
             commit_observer: OnceLock::new(),
             prospective_intent_may_be_durable: AtomicBool::new(false),
-            pending_metadata_inodes: Mutex::new(HashSet::new()),
             persistence_mutex: Mutex::new(()),
             index_dirty: AtomicBool::new(false),
             dirty_timing: Mutex::new(None),
@@ -1730,10 +1214,8 @@ impl ZeroTrustFs {
             debounce_thread: Some(debounce_thread),
             transfer_limit: None,
         };
-        if zfs.inner.index_fingerprint.lock().unwrap().is_none() {
-            let json = serialize_index_bounded(&zfs.inner.state.read().unwrap())
-                .expect("failed to serialize index");
-            zfs.persist_index(json)
+        if zfs.inner.store_commit.lock().unwrap().is_none() {
+            zfs.commit_state(&BTreeMap::new())
                 .expect("failed to write initial index");
         }
         zfs
@@ -1746,27 +1228,32 @@ impl ZeroTrustFs {
         self.transfer_limit = Some(limit);
     }
 
-    /// Commit a serialized index as the next generation. No state lock held.
-    pub(crate) fn persist_index(&self, json: Vec<u8>) -> Result<(), std::io::Error> {
+    /// Commit the current index, with `contents` as the new content of those
+    /// files, as the next generation. The caller holds the persistence lock
+    /// and no state lock.
+    fn commit_state(&self, contents: &BTreeMap<u64, FileContent>) -> std::io::Result<()> {
         self.inner.ensure_index_unchanged()?;
         self.inner
             .prospective_intent_may_be_durable
             .store(false, Ordering::Release);
         let previous = self.inner.store_commit.lock().unwrap().clone();
-        let committed = store::commit_with_phase_pinned(
-            &self.inner.base_path,
-            &self.inner.key.read().unwrap(),
-            &json,
+        let committed = store::commit(
+            self.inner.objects(),
+            &self.inner.state.read().unwrap(),
+            contents,
             previous.as_ref(),
-            &self.inner.kdf_fingerprint,
-            &self.inner.namespace_pin,
         )
         .map_err(|failure| {
             self.inner
                 .prospective_intent_may_be_durable
                 .store(failure.own_intent_may_be_durable, Ordering::Release);
+            // Neither a collision nor an index that fails its own checks gets
+            // better by retrying, so stop accepting writes at once.
             if failure.recovery_required
-                || failure.error.kind() == std::io::ErrorKind::AlreadyExists
+                || matches!(
+                    failure.error.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::InvalidData
+                )
             {
                 self.inner.latch_persistence_failure(failure.error)
             } else {
@@ -1787,26 +1274,16 @@ impl ZeroTrustFs {
         Ok(())
     }
 
-    pub(crate) fn allocate_inode(state: &mut DiskIndex) -> u64 {
-        let ino = state.next_inode;
-        state.next_inode += 1;
-        ino
-    }
-
     fn inode_to_attr(ino: u64, entry: &InodeEntry) -> FileAttr {
-        let time = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
         FileAttr {
             ino: INodeNo(ino),
             size: entry.size,
             blocks: entry.size.div_ceil(512),
-            atime: time(entry.atime_secs),
-            mtime: time(entry.mtime_secs),
-            ctime: time(entry.ctime_secs),
-            crtime: time(entry.ctime_secs),
-            kind: match entry.kind {
-                InodeKind::File => FileType::RegularFile,
-                InodeKind::Directory => FileType::Directory,
-            },
+            atime: system_time(entry.atime_ns),
+            mtime: system_time(entry.mtime_ns),
+            ctime: system_time(entry.ctime_ns),
+            crtime: system_time(entry.ctime_ns),
+            kind: file_type(entry.kind),
             perm: entry.perm,
             nlink: entry.nlink,
             uid: entry.uid,
@@ -1817,31 +1294,23 @@ impl ZeroTrustFs {
         }
     }
 
-    pub(crate) fn find_child(state: &DiskIndex, parent: u64, name: &str) -> Option<u64> {
-        state
-            .child_names
-            .get(&(parent, name) as &dyn ChildNameKey)
-            .copied()
-    }
-
     /// List directory `ino` from the FUSE readdir cookie `offset`, as
     /// `(inode, next offset, kind, name)` tuples in reply order.
     ///
     /// '.' and '..' keep the cookies 1 and 2. A child's cookie is its inode
-    /// plus two rather than its position in `children`, because unlink,
+    /// plus two rather than its position in the directory, because unlink,
     /// rmdir and rename shift later positions between two FUSE_READDIR
     /// calls: a positional cookie then resumes past live entries (so
     /// `remove_dir_all` hits ENOTEMPTY) or lists a renamed entry twice.
     /// Child inodes are at least 2, so child cookies never collide with the
     /// fixed ones, and children are emitted in ascending inode order so the
-    /// cookie alone says where to resume. `children` itself is never
-    /// reordered.
+    /// cookie alone says where to resume.
     pub(crate) fn readdir_entries(
-        state: &DiskIndex,
+        state: &FileIndex,
         ino: u64,
         offset: u64,
     ) -> Result<Vec<(u64, u64, FileType, &str)>, fuser::Errno> {
-        let parent_ino = match state.inodes.get(&ino) {
+        let parent_ino = match state.get(ino) {
             Some(entry) if entry.kind == InodeKind::Directory => entry.parent,
             _ => return Err(fuser::Errno::ENOTDIR),
         };
@@ -1852,42 +1321,15 @@ impl ZeroTrustFs {
         if offset <= 1 {
             entries.push((parent_ino, 2, FileType::Directory, ".."));
         }
-        let Some(children) = state.children.get(&ino) else {
-            return Ok(entries);
-        };
-        let child_cookie = |child: &DirChild| child.inode.checked_add(2);
-        let remaining: Vec<&DirChild> = if children.is_sorted_by_key(|child| child.inode) {
-            let start = children.partition_point(|child| {
-                child_cookie(child).is_some_and(|cookie| cookie <= offset)
-            });
-            children[start..].iter().collect()
-        } else {
-            let mut sorted: Vec<&DirChild> = children.iter().collect();
-            sorted.sort_unstable_by_key(|child| child.inode);
-            sorted
-                .into_iter()
-                .filter(|child| child_cookie(child).is_some_and(|cookie| cookie > offset))
-                .collect()
-        };
-        entries.reserve(remaining.len());
-        for child in remaining {
-            let Some(cookie) = child_cookie(child) else {
-                continue;
-            };
-            let kind = state
-                .inodes
-                .get(&child.inode)
-                .map(|entry| match entry.kind {
-                    InodeKind::File => FileType::RegularFile,
-                    InodeKind::Directory => FileType::Directory,
-                })
-                .unwrap_or(FileType::RegularFile);
-            entries.push((child.inode, cookie, kind, child.name.as_str()));
-        }
+        let first = offset.saturating_sub(1).max(2);
+        entries.extend(state.children(ino, first).filter_map(|(inode, entry)| {
+            let cookie = inode.checked_add(2)?;
+            Some((inode, cookie, file_type(entry.kind), entry.name.as_str()))
+        }));
         Ok(entries)
     }
 
-    fn would_create_directory_cycle(state: &DiskIndex, source: u64, new_parent: u64) -> bool {
+    fn would_create_directory_cycle(state: &FileIndex, source: u64, new_parent: u64) -> bool {
         let mut current = new_parent;
         let mut visited = HashSet::new();
         loop {
@@ -1898,7 +1340,7 @@ impl ZeroTrustFs {
                 // A pre-existing corrupt parent cycle must not be extended.
                 return true;
             }
-            let Some(entry) = state.inodes.get(&current) else {
+            let Some(entry) = state.get(current) else {
                 return false;
             };
             if entry.parent == current {
@@ -1934,7 +1376,7 @@ impl ZeroTrustFs {
     /// overwrite an inode while any writable handle remains open.
     pub(crate) fn open_inode_with_mode(&self, ino: u64, writable: bool) -> std::io::Result<u64> {
         let _persistence = self.inner.persistence_mutex.lock().unwrap();
-        match self.inner.state.read().unwrap().inodes.get(&ino) {
+        match self.inner.state.read().unwrap().get(ino) {
             Some(entry) if entry.kind == InodeKind::File => {}
             Some(_) => return Err(std::io::Error::from_raw_os_error(libc::EISDIR)),
             None => return Err(std::io::Error::from_raw_os_error(libc::ENOENT)),
@@ -2032,9 +1474,7 @@ impl ZeroTrustFs {
             .contains_key(&ino)
     }
 
-    fn materialize_dirty_file(&self, dirty: &DirtyFile) -> std::io::Result<(String, u64)> {
-        let key = *self.inner.key.read().unwrap();
-        let namespace_pin = &self.inner.namespace_pin;
+    fn materialize_dirty_file(&self, dirty: &DirtyFile) -> std::io::Result<FileContent> {
         let mut updates = Vec::with_capacity(dirty.chunks.len());
         for (&chunk_index, chunk) in &dirty.chunks {
             let offset = chunk_index
@@ -2055,20 +1495,18 @@ impl ZeroTrustFs {
                 base_canonical_digest: dirty.base_chunk_digests.get(&chunk_index).copied(),
             });
         }
-        store::write_file_chunks_with_pin(
-            &self.inner.base_path,
-            &key,
-            &dirty.base_root,
+        store::write_chunks(
+            self.inner.objects(),
+            &dirty.base,
             dirty.base_size,
             dirty.logical_size,
             dirty.discard_from,
             updates,
             store::ObjectDurability::Deferred,
-            Some(namespace_pin),
         )
     }
 
-    /// Read a v2 range through the pending overlay. One bounded response and
+    /// Read a range through the pending overlay. One bounded response and
     /// the globally bounded dirty slots are the only plaintext allocations;
     /// complete file size never controls memory use.
     pub(crate) fn read_inode_range(
@@ -2081,13 +1519,13 @@ impl ZeroTrustFs {
             return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
         }
         let _persistence = self.inner.persistence_mutex.lock().unwrap();
-        let (encoded_root, logical_size, is_orphan) = {
+        let (content, logical_size, is_orphan) = {
             let state = self.inner.state.read().unwrap();
-            if let Some(entry) = state.inodes.get(&ino) {
+            if let Some(entry) = state.get(ino) {
                 if entry.kind != InodeKind::File {
                     return Err(std::io::Error::from_raw_os_error(libc::EISDIR));
                 }
-                (entry.disk_filename.clone(), entry.size, false)
+                (entry.content.clone(), entry.size, false)
             } else {
                 let orphans = self.inner.orphan_inodes.read().unwrap();
                 let entry = orphans
@@ -2096,7 +1534,7 @@ impl ZeroTrustFs {
                 if entry.kind != InodeKind::File {
                     return Err(std::io::Error::from_raw_os_error(libc::EISDIR));
                 }
-                (entry.disk_filename.clone(), entry.size, true)
+                (entry.content.clone(), entry.size, true)
             }
         };
         let response_len =
@@ -2105,38 +1543,28 @@ impl ZeroTrustFs {
         if response_len == 0 {
             return Ok(Vec::new());
         }
-        let key = *self.inner.key.read().unwrap();
-        let namespace_pin = &self.inner.namespace_pin;
-        if is_orphan {
-            return store::read_file_range_with_pin_and_cache(
-                &self.inner.base_path,
-                &key,
-                &encoded_root,
+        let read_indexed = || {
+            store::read_range(
+                self.inner.objects(),
+                &content,
                 logical_size,
                 offset,
                 response_len,
-                Some(namespace_pin),
                 Some(&self.inner.read_cache),
-            );
+            )
+        };
+        if is_orphan {
+            return read_indexed();
         }
 
         let overlay = self.inner.dirty_overlay.lock().unwrap();
         let Some(dirty) = overlay.files.get(&ino) else {
-            return store::read_file_range_with_pin_and_cache(
-                &self.inner.base_path,
-                &key,
-                &encoded_root,
-                logical_size,
-                offset,
-                response_len,
-                Some(namespace_pin),
-                Some(&self.inner.read_cache),
-            );
+            return read_indexed();
         };
-        if dirty.base_root != encoded_root || dirty.logical_size != logical_size {
+        if dirty.base != content || dirty.logical_size != logical_size {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                format!("v2 dirty overlay for inode {ino} does not match indexed state"),
+                format!("dirty overlay for inode {ino} does not match indexed state"),
             ));
         }
 
@@ -2147,14 +1575,12 @@ impl ZeroTrustFs {
         let mut result = if base_len == 0 {
             Vec::new()
         } else {
-            store::read_file_range_with_pin_and_cache(
-                &self.inner.base_path,
-                &key,
-                &dirty.base_root,
+            store::read_range(
+                self.inner.objects(),
+                &dirty.base,
                 dirty.base_size,
                 offset,
                 base_len,
-                Some(namespace_pin),
                 Some(&self.inner.read_cache),
             )?
         };
@@ -2215,7 +1641,7 @@ impl ZeroTrustFs {
         self.inner.ensure_writable()?;
         let old_size = {
             let state = self.inner.state.read().unwrap();
-            match state.inodes.get(&ino) {
+            match state.get(ino) {
                 Some(e) if e.kind == InodeKind::File => e.size,
                 Some(_) => return Err(std::io::Error::from_raw_os_error(libc::EISDIR)),
                 None => {
@@ -2227,10 +1653,10 @@ impl ZeroTrustFs {
             }
         };
         if old_size == new_size {
-            if let Some(entry) = self.inner.state.write().unwrap().inodes.get_mut(&ino) {
-                entry.mtime_secs = now_secs();
+            if let Some(entry) = self.inner.state.write().unwrap().get_mut(ino) {
+                entry.mtime_ns = now_ns();
             }
-            self.mark_inode_dirty(ino);
+            self.mark_dirty();
             return Ok(());
         }
         let needs_flush = {
@@ -2240,24 +1666,23 @@ impl ZeroTrustFs {
         if needs_flush {
             self.flush_pending_state_locked(false)?;
         }
-        let (disk_filename, old_size) = {
+        let (content, old_size) = {
             let state = self.inner.state.read().unwrap();
             let entry = state
-                .inodes
-                .get(&ino)
+                .get(ino)
                 .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT))?;
-            (entry.disk_filename.clone(), entry.size)
+            (entry.content.clone(), entry.size)
         };
         let new_logical_size = {
             let mut overlay = self.inner.dirty_overlay.lock().unwrap();
             let dirty = overlay
                 .files
                 .entry(ino)
-                .or_insert_with(|| DirtyFile::new(disk_filename.clone(), old_size));
-            if dirty.base_root != disk_filename || dirty.logical_size != old_size {
+                .or_insert_with(|| DirtyFile::new(content.clone(), old_size));
+            if dirty.base != content || dirty.logical_size != old_size {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
-                    format!("v2 dirty overlay for inode {ino} does not match indexed state"),
+                    format!("dirty overlay for inode {ino} does not match indexed state"),
                 ));
             }
             let removed = dirty.truncate(new_size);
@@ -2267,13 +1692,12 @@ impl ZeroTrustFs {
         };
         let mut state = self.inner.state.write().unwrap();
         let entry = state
-            .inodes
-            .get_mut(&ino)
+            .get_mut(ino)
             .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT))?;
         entry.size = new_logical_size;
-        entry.mtime_secs = now_secs();
+        entry.mtime_ns = now_ns();
         drop(state);
-        self.mark_inode_dirty(ino);
+        self.mark_dirty();
         Ok(())
     }
 
@@ -2299,7 +1723,7 @@ impl ZeroTrustFs {
         }
         {
             let state = self.inner.state.read().unwrap();
-            let entry = match state.inodes.get(&ino) {
+            let entry = match state.get(ino) {
                 Some(entry) => entry,
                 None => {
                     if self.inner.orphan_inodes.read().unwrap().contains_key(&ino) {
@@ -2327,11 +1751,10 @@ impl ZeroTrustFs {
         if self.overlay_needs_flush_for_range(ino, offset, data.len())? {
             self.flush_pending_state_locked(false)?;
         }
-        let (encoded_root, old_size) = {
+        let (content, old_size) = {
             let state = self.inner.state.read().unwrap();
             let entry = state
-                .inodes
-                .get(&ino)
+                .get(ino)
                 .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT))?;
             if entry.kind != InodeKind::File {
                 return Err(std::io::Error::from_raw_os_error(libc::EISDIR));
@@ -2348,27 +1771,24 @@ impl ZeroTrustFs {
             {
                 return Err(std::io::Error::from_raw_os_error(libc::EBADF));
             }
-            (entry.disk_filename.clone(), entry.size)
+            (entry.content.clone(), entry.size)
         };
-        let key = *self.inner.key.read().unwrap();
         let new_size = {
             let mut overlay = self.inner.dirty_overlay.lock().unwrap();
             let dirty = overlay
                 .files
                 .entry(ino)
-                .or_insert_with(|| DirtyFile::new(encoded_root.clone(), old_size));
-            if dirty.base_root != encoded_root || dirty.logical_size != old_size {
+                .or_insert_with(|| DirtyFile::new(content.clone(), old_size));
+            if dirty.base != content || dirty.logical_size != old_size {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
-                    format!("v2 dirty overlay for inode {ino} does not match indexed state"),
+                    format!("dirty overlay for inode {ino} does not match indexed state"),
                 ));
             }
             let inserted = dirty.write(
-                &self.inner.base_path,
-                &key,
+                self.inner.objects(),
                 offset,
                 data,
-                Some(&self.inner.namespace_pin),
                 Some(&self.inner.read_cache),
             )?;
             let logical_size = dirty.logical_size;
@@ -2380,13 +1800,12 @@ impl ZeroTrustFs {
         };
         let mut state = self.inner.state.write().unwrap();
         let entry = state
-            .inodes
-            .get_mut(&ino)
+            .get_mut(ino)
             .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT))?;
         entry.size = new_size;
-        entry.mtime_secs = now_secs();
+        entry.mtime_ns = now_ns();
         drop(state);
-        self.mark_inode_dirty(ino);
+        self.mark_dirty();
         Ok(written)
     }
 
@@ -2398,8 +1817,7 @@ impl ZeroTrustFs {
     ) -> Result<(), fuser::Errno> {
         let exists = {
             let state = self.inner.state.read().unwrap();
-            state.inodes.contains_key(&ino)
-                || self.inner.orphan_inodes.read().unwrap().contains_key(&ino)
+            state.contains(ino) || self.inner.orphan_inodes.read().unwrap().contains_key(&ino)
         };
         let read_only =
             self.inner.read_only.load(Ordering::SeqCst) || self.inner.persistence_error().is_some();
@@ -2432,13 +1850,7 @@ impl ZeroTrustFs {
     /// Report whether `ino` itself has uncommitted content or metadata changes.
     /// Caller must hold `persistence_mutex`.
     fn inode_has_pending_changes_locked(&self, ino: u64) -> bool {
-        self.has_dirty_inode(ino)
-            || self
-                .inner
-                .pending_metadata_inodes
-                .lock()
-                .unwrap()
-                .contains(&ino)
+        self.has_dirty_inode(ino) || self.inner.state.read().unwrap().has_changed(ino)
     }
 
     /// Durably persist an inode's dirty open content and pending metadata.
@@ -2453,7 +1865,7 @@ impl ZeroTrustFs {
             .map_err(|_| std::io::Error::other("persistence gate is poisoned"))?;
         let is_orphan = {
             let state = self.inner.state.read().unwrap();
-            if state.inodes.contains_key(&ino) {
+            if state.contains(ino) {
                 false
             } else if self.inner.orphan_inodes.read().unwrap().contains_key(&ino) {
                 true
@@ -2484,77 +1896,42 @@ impl ZeroTrustFs {
         self.inner.debounce_notify.notify_one();
     }
 
-    fn mark_inode_dirty(&self, ino: u64) {
-        self.inner
-            .pending_metadata_inodes
-            .lock()
-            .unwrap()
-            .insert(ino);
-        self.mark_dirty();
-    }
-
-    fn mark_inodes_dirty(&self, inos: &[u64]) {
-        {
-            let mut pending = self.inner.pending_metadata_inodes.lock().unwrap();
-            for &ino in inos {
-                pending.insert(ino);
-            }
-        }
-        self.mark_dirty();
-    }
-
     /// Write every dirty file's objects before committing the index that
     /// describes them. Caller must hold `persistence_mutex`.
     fn flush_state_locked(&self) -> Result<(), std::io::Error> {
         // Refuse a conflicting cloud generation before writing any object.
         // Publication repeats this immediately before exchanging the root.
         self.inner.ensure_index_unchanged()?;
-        let mut prospective = self.inner.state.read().unwrap().clone();
         let mut overlay = self.inner.dirty_overlay.lock().unwrap();
-        for (&ino, dirty) in &overlay.files {
-            let entry = prospective.inodes.get(&ino).ok_or_else(|| {
-                self.inner.latch_persistence_failure(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("v2 dirty inode {ino} is missing from the prospective index"),
-                ))
-            })?;
-            if entry.kind != InodeKind::File
-                || entry.disk_filename != dirty.base_root
-                || entry.size != dirty.logical_size
-            {
-                return Err(self.inner.latch_persistence_failure(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("v2 dirty overlay for inode {ino} does not match indexed state"),
-                )));
+        {
+            let state = self.inner.state.read().unwrap();
+            for (&ino, dirty) in &overlay.files {
+                let matches_index = state.get(ino).is_some_and(|entry| {
+                    entry.kind == InodeKind::File
+                        && entry.content == dirty.base
+                        && entry.size == dirty.logical_size
+                });
+                if !matches_index {
+                    return Err(self.inner.latch_persistence_failure(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("dirty overlay for inode {ino} does not match indexed state"),
+                    )));
+                }
             }
         }
+        let mut contents = BTreeMap::new();
         for (&ino, dirty) in &overlay.files {
-            let (root, size) = self.materialize_dirty_file(dirty).map_err(|error| {
+            let content = self.materialize_dirty_file(dirty).map_err(|error| {
                 if error.kind() == std::io::ErrorKind::AlreadyExists {
                     self.inner.latch_persistence_failure(error)
                 } else {
                     error
                 }
             })?;
-            let entry = prospective.inodes.get_mut(&ino).ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("v2 dirty inode {ino} disappeared while materializing"),
-                )
-            })?;
-            entry.disk_filename = root;
-            entry.size = size;
+            contents.insert(ino, content);
         }
-        let index_json = serialize_index_bounded(&prospective).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::InvalidData {
-                self.inner.latch_persistence_failure(error)
-            } else {
-                error
-            }
-        })?;
-        self.persist_index(index_json)?;
-        prospective.rebuild_child_names();
-        *self.inner.state.write().unwrap() = prospective;
+        self.commit_state(&contents)?;
+        self.inner.state.write().unwrap().committed(contents);
         overlay.clear();
         Ok(())
     }
@@ -2571,7 +1948,6 @@ impl ZeroTrustFs {
         let had_index_dirty = self.inner.index_dirty.swap(false, Ordering::AcqRel);
         let has_dirty_content = !self.inner.dirty_overlay.lock().unwrap().files.is_empty();
         if !force && !had_index_dirty && !has_dirty_content {
-            self.inner.pending_metadata_inodes.lock().unwrap().clear();
             *self.inner.dirty_timing.lock().unwrap() = None;
             return Ok(());
         }
@@ -2583,7 +1959,6 @@ impl ZeroTrustFs {
             }
             return Err(e);
         }
-        self.inner.pending_metadata_inodes.lock().unwrap().clear();
         *self.inner.dirty_timing.lock().unwrap() = None;
         Ok(())
     }
@@ -2604,46 +1979,53 @@ impl ZeroTrustFs {
         if file_type != regular && file_type != 0 {
             return Err(std::io::Error::from_raw_os_error(libc::ENOSYS));
         }
-        if name_str.len() > NAME_MAX {
+        let _persistence = self.inner.persistence_mutex.lock().unwrap();
+        self.add_entry_locked(parent, name_str, InodeKind::File, mode, owner)
+    }
+
+    /// Add an empty file or directory. Caller must hold `persistence_mutex`.
+    fn add_entry_locked(
+        &self,
+        parent: u64,
+        name: &str,
+        kind: InodeKind,
+        mode: u32,
+        owner: fuser::Owner,
+    ) -> std::io::Result<(u64, FileAttr)> {
+        if name.len() > NAME_MAX {
             return Err(std::io::Error::from_raw_os_error(libc::ENAMETOOLONG));
         }
-        let persistence = self.inner.persistence_mutex.lock().unwrap();
         self.inner.ensure_writable()?;
-        let (ino, attr) = {
+        let added = {
             let mut state = self.inner.state.write().unwrap();
-            match state.inodes.get(&parent) {
-                Some(e) if e.kind == InodeKind::Directory => {}
-                _ => return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR)),
-            }
-            if Self::find_child(&state, parent, name_str).is_some() {
+            ensure_directory(&state, parent)?;
+            if state.child(parent, name).is_some() {
                 return Err(std::io::Error::from_raw_os_error(libc::EEXIST));
             }
-            let ino = Self::allocate_inode(&mut state);
-            let now = now_secs();
-            let entry = InodeEntry {
-                name: name_str.to_string(),
-                kind: InodeKind::File,
-                disk_filename: String::new(),
+            let now = now_ns();
+            let ino = state.create(InodeEntry {
+                name: name.to_string(),
+                kind,
+                content: FileContent::default(),
                 size: 0,
                 perm: (mode & 0o7777) as u16,
                 // fuser 0.19 passes the kernel-chosen Owner directly for inode
                 // creation (matching the caller on non-idmapped single-user mounts).
                 uid: owner.uid,
                 gid: owner.gid,
-                atime_secs: now,
-                mtime_secs: now,
-                ctime_secs: now,
-                nlink: 1,
+                atime_ns: now,
+                mtime_ns: now,
+                ctime_ns: now,
+                nlink: 0,
                 parent,
-            };
-            let attr = Self::inode_to_attr(ino, &entry);
-            state.inodes.insert(ino, entry);
-            state.insert_child(parent, name_str.to_string(), ino);
-            (ino, attr)
+            });
+            let entry = state
+                .get(ino)
+                .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EIO))?;
+            (ino, Self::inode_to_attr(ino, entry))
         };
-        self.mark_inodes_dirty(&[ino, parent]);
-        drop(persistence);
-        Ok((ino, attr))
+        self.mark_dirty();
+        Ok(added)
     }
 
     /// Create and open a regular file entry (backs FUSE `create`).
@@ -2655,44 +2037,8 @@ impl ZeroTrustFs {
         flags: i32,
         owner: fuser::Owner,
     ) -> std::io::Result<(u64, FileAttr, u64)> {
-        if name_str.len() > NAME_MAX {
-            return Err(std::io::Error::from_raw_os_error(libc::ENAMETOOLONG));
-        }
-        let persistence = self.inner.persistence_mutex.lock().unwrap();
-        self.inner.ensure_writable()?;
-
-        let (ino, attr) = {
-            let mut state = self.inner.state.write().unwrap();
-            match state.inodes.get(&parent) {
-                Some(e) if e.kind == InodeKind::Directory => {}
-                _ => return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR)),
-            }
-            if Self::find_child(&state, parent, name_str).is_some() {
-                return Err(std::io::Error::from_raw_os_error(libc::EEXIST));
-            }
-            let ino = Self::allocate_inode(&mut state);
-            let now = now_secs();
-            let entry = InodeEntry {
-                name: name_str.to_string(),
-                kind: InodeKind::File,
-                disk_filename: String::new(),
-                size: 0,
-                perm: (mode & 0o7777) as u16,
-                // fuser 0.19 passes the kernel-chosen Owner directly for inode
-                // creation (matching the caller on non-idmapped single-user mounts).
-                uid: owner.uid,
-                gid: owner.gid,
-                atime_secs: now,
-                mtime_secs: now,
-                ctime_secs: now,
-                nlink: 1,
-                parent,
-            };
-            let attr = Self::inode_to_attr(ino, &entry);
-            state.inodes.insert(ino, entry);
-            state.insert_child(parent, name_str.to_string(), ino);
-            (ino, attr)
-        };
+        let _persistence = self.inner.persistence_mutex.lock().unwrap();
+        let (ino, attr) = self.add_entry_locked(parent, name_str, InodeKind::File, mode, owner)?;
         let fh = self.allocate_fh();
         let writable = fuser::OpenFlags(flags).acc_mode() != fuser::OpenAccMode::O_RDONLY;
         // create returns an open file handle — count it so the matching
@@ -2707,8 +2053,6 @@ impl ZeroTrustFs {
         if writable {
             self.inner.writable_opens.lock().unwrap().record(fh, ino);
         }
-        self.mark_inodes_dirty(&[ino, parent]);
-        drop(persistence);
         Ok((ino, attr, fh))
     }
 
@@ -2720,83 +2064,26 @@ impl ZeroTrustFs {
         mode: u32,
         owner: fuser::Owner,
     ) -> std::io::Result<(u64, FileAttr)> {
-        if name_str.len() > NAME_MAX {
-            return Err(std::io::Error::from_raw_os_error(libc::ENAMETOOLONG));
-        }
-        let persistence = self.inner.persistence_mutex.lock().unwrap();
-        self.inner.ensure_writable()?;
-
-        let (ino, attr) = {
-            let mut state = self.inner.state.write().unwrap();
-            match state.inodes.get(&parent) {
-                Some(e) if e.kind == InodeKind::Directory => {}
-                _ => return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR)),
-            }
-            if Self::find_child(&state, parent, name_str).is_some() {
-                return Err(std::io::Error::from_raw_os_error(libc::EEXIST));
-            }
-            let ino = Self::allocate_inode(&mut state);
-            let now = now_secs();
-            let entry = InodeEntry {
-                name: name_str.to_string(),
-                kind: InodeKind::Directory,
-                disk_filename: String::new(),
-                size: 0,
-                perm: (mode & 0o7777) as u16,
-                // fuser 0.19 passes the kernel-chosen Owner directly for inode
-                // creation (matching the caller on non-idmapped single-user mounts).
-                uid: owner.uid,
-                gid: owner.gid,
-                atime_secs: now,
-                mtime_secs: now,
-                ctime_secs: now,
-                nlink: 2,
-                parent,
-            };
-            let attr = Self::inode_to_attr(ino, &entry);
-            state.inodes.insert(ino, entry);
-            state.children.insert(ino, Vec::new());
-            state.insert_child(parent, name_str.to_string(), ino);
-            if let Some(p) = state.inodes.get_mut(&parent) {
-                p.nlink += 1;
-            }
-            (ino, attr)
-        };
-        self.mark_inodes_dirty(&[ino, parent]);
-        drop(persistence);
-        Ok((ino, attr))
+        let _persistence = self.inner.persistence_mutex.lock().unwrap();
+        self.add_entry_locked(parent, name_str, InodeKind::Directory, mode, owner)
     }
 
     /// Remove an empty directory entry (backs FUSE `rmdir`).
     fn rmdir_name(&self, parent: u64, name_str: &str) -> std::io::Result<()> {
-        let persistence = self.inner.persistence_mutex.lock().unwrap();
+        let _persistence = self.inner.persistence_mutex.lock().unwrap();
         self.inner.ensure_writable()?;
-        let ino = {
+        {
             let mut state = self.inner.state.write().unwrap();
-            let ino = Self::find_child(&state, parent, name_str)
+            let ino = state
+                .child(parent, name_str)
                 .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT))?;
-            match state.inodes.get(&ino) {
-                Some(e) if e.kind == InodeKind::Directory => {}
-                _ => return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR)),
-            }
-            if state.children.get(&ino).is_some_and(|ch| !ch.is_empty()) {
+            ensure_directory(&state, ino)?;
+            if state.has_children(ino) {
                 return Err(std::io::Error::from_raw_os_error(libc::ENOTEMPTY));
             }
-            state.inodes.remove(&ino);
-            state.remove_directory_children(ino);
-            state.remove_child_by_inode(parent, ino);
-            if let Some(p) = state.inodes.get_mut(&parent) {
-                p.nlink = p.nlink.saturating_sub(1);
-            }
-            ino
-        };
-        self.inner
-            .pending_metadata_inodes
-            .lock()
-            .unwrap()
-            .remove(&ino);
-        self.mark_inode_dirty(parent);
-        drop(persistence);
+            state.remove(ino);
+        }
+        self.mark_dirty();
         Ok(())
     }
 
@@ -2811,13 +2098,11 @@ impl ZeroTrustFs {
         self.inner.ensure_writable()?;
         let (ino, orphan) = {
             let mut state = self.inner.state.write().unwrap();
-            match state.inodes.get(&parent) {
-                Some(entry) if entry.kind == InodeKind::Directory => {}
-                _ => return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR)),
-            }
-            let ino = Self::find_child(&state, parent, name)
+            ensure_directory(&state, parent)?;
+            let ino = state
+                .child(parent, name)
                 .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT))?;
-            match state.inodes.get(&ino) {
+            match state.get(ino) {
                 Some(entry) if entry.kind == InodeKind::File => {}
                 Some(_) => return Err(std::io::Error::from_raw_os_error(libc::EISDIR)),
                 None => return Err(std::io::Error::from_raw_os_error(libc::EIO)),
@@ -2843,25 +2128,25 @@ impl ZeroTrustFs {
             } else {
                 false
             };
-            let removed_entry = state.inodes.remove(&ino);
-            state.remove_child_by_inode(parent, ino);
-            if orphan && let Some(mut entry) = removed_entry {
-                entry.nlink = 0;
-                entry.ctime_secs = now_secs();
-                self.inner.orphan_inodes.write().unwrap().insert(ino, entry);
+            if let Some(entry) = state.remove(ino)
+                && orphan
+            {
+                self.keep_orphan(ino, entry);
             }
             (ino, orphan)
         };
-        self.inner
-            .pending_metadata_inodes
-            .lock()
-            .unwrap()
-            .remove(&ino);
-        self.mark_inode_dirty(parent);
+        self.mark_dirty();
         if !orphan {
             self.forget_removed_inode(ino);
         }
         Ok(())
+    }
+
+    /// Keep an inode without a name readable for its open handles.
+    fn keep_orphan(&self, ino: u64, mut entry: InodeEntry) {
+        entry.nlink = 0;
+        entry.ctime_ns = now_ns();
+        self.inner.orphan_inodes.write().unwrap().insert(ino, entry);
     }
 
     /// Drop every in-memory trace of an inode that left the namespace without
@@ -2893,7 +2178,7 @@ impl ZeroTrustFs {
     /// Perform the rename core without a FUSE reply dependency, supporting
     /// `RENAME_NOREPLACE` (Linux) / `RENAME_EXCL` (macOS) and rejecting any
     /// other non-empty flag with `EINVAL`. A replacement is committed
-    /// immediately even when its old file root is empty, so no acknowledged
+    /// immediately even when the old file is empty, so no acknowledged
     /// overwrite depends only on debounce timing. Overwriting a clean read-only
     /// open file moves the replaced inode into `orphan_inodes` so open
     /// readers keep seeing its immutable snapshot until their last `release`.
@@ -2911,22 +2196,16 @@ impl ZeroTrustFs {
         let no_replace = (flags.bits() & RENAME_NO_REPLACE_FLAG.bits()) != 0;
         let _persistence = self.inner.persistence_mutex.lock().unwrap();
         self.inner.ensure_writable()?;
-        let (ino, overwritten_ino, previous_state, orphan_overwritten) = {
+        let replaced = {
             let mut state = self.inner.state.write().unwrap();
-            match state.inodes.get(&parent) {
-                Some(entry) if entry.kind == InodeKind::Directory => {}
-                _ => return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR)),
-            }
-            match state.inodes.get(&newparent) {
-                Some(entry) if entry.kind == InodeKind::Directory => {}
-                _ => return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR)),
-            }
-            let ino = Self::find_child(&state, parent, name)
+            ensure_directory(&state, parent)?;
+            ensure_directory(&state, newparent)?;
+            let ino = state
+                .child(parent, name)
                 .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT))?;
-            let source_kind = state
-                .inodes
-                .get(&ino)
-                .map(|entry| entry.kind.clone())
+            let (source_kind, source_ctime_ns) = state
+                .get(ino)
+                .map(|entry| (entry.kind, entry.ctime_ns))
                 .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EIO))?;
             if source_kind == InodeKind::Directory
                 && Self::would_create_directory_cycle(&state, ino, newparent)
@@ -2934,8 +2213,7 @@ impl ZeroTrustFs {
                 return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
             }
             let mut overwritten = None;
-            let mut orphan_existing = false;
-            if let Some(existing) = Self::find_child(&state, newparent, newname) {
+            if let Some(existing) = state.child(newparent, newname) {
                 if no_replace {
                     return Err(std::io::Error::from_raw_os_error(libc::EEXIST));
                 }
@@ -2943,10 +2221,9 @@ impl ZeroTrustFs {
                     return Ok(());
                 }
                 let target = state
-                    .inodes
-                    .get(&existing)
+                    .get(existing)
                     .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EIO))?;
-                match (&source_kind, &target.kind) {
+                match (source_kind, target.kind) {
                     (InodeKind::File, InodeKind::Directory) => {
                         return Err(std::io::Error::from_raw_os_error(libc::EISDIR));
                     }
@@ -2955,12 +2232,7 @@ impl ZeroTrustFs {
                     }
                     _ => {}
                 }
-                if target.kind == InodeKind::Directory
-                    && state
-                        .children
-                        .get(&existing)
-                        .is_some_and(|children| !children.is_empty())
-                {
+                if state.has_children(existing) {
                     return Err(std::io::Error::from_raw_os_error(libc::ENOTEMPTY));
                 }
                 let existing_open_count = self
@@ -2978,7 +2250,7 @@ impl ZeroTrustFs {
                     .lock()
                     .unwrap()
                     .has_writable(existing);
-                orphan_existing = if existing_open_count > 0 {
+                let orphan = if existing_open_count > 0 {
                     if target.kind == InodeKind::File && !existing_dirty && !existing_writable_open
                     {
                         true
@@ -2990,97 +2262,71 @@ impl ZeroTrustFs {
                 } else {
                     false
                 };
-                overwritten = Some(existing);
+                overwritten = Some((existing, orphan));
             }
-            let previous_state = overwritten.map(|_| state.clone());
-            if let Some(existing) = overwritten {
-                let target_was_directory = state
-                    .inodes
-                    .get(&existing)
-                    .is_some_and(|entry| entry.kind == InodeKind::Directory);
-                let removed_entry = state.inodes.remove(&existing);
-                if target_was_directory {
-                    state.remove_directory_children(existing);
-                    if let Some(parent_entry) = state.inodes.get_mut(&newparent) {
-                        parent_entry.nlink = parent_entry.nlink.saturating_sub(1);
-                    }
+            let replaced = overwritten.and_then(|(existing, orphan)| {
+                let entry = state.remove(existing)?;
+                if orphan {
+                    self.keep_orphan(existing, entry.clone());
                 }
-                state.remove_child_by_inode(newparent, existing);
-                if orphan_existing && let Some(mut entry) = removed_entry {
-                    entry.nlink = 0;
-                    entry.ctime_secs = now_secs();
-                    self.inner
-                        .orphan_inodes
-                        .write()
-                        .unwrap()
-                        .insert(existing, entry);
-                }
+                Some(ReplacedTarget {
+                    ino: existing,
+                    entry,
+                    orphan,
+                    source: ino,
+                    source_ctime_ns,
+                })
+            });
+            state.rename(ino, newparent, newname);
+            if let Some(entry) = state.get_mut(ino) {
+                entry.ctime_ns = now_ns();
             }
-            state.remove_child_by_inode(parent, ino);
-            state.insert_child(newparent, newname.to_string(), ino);
-            if source_kind == InodeKind::Directory && parent != newparent {
-                if let Some(old_parent) = state.inodes.get_mut(&parent) {
-                    old_parent.nlink = old_parent.nlink.saturating_sub(1);
-                }
-                if let Some(new_parent) = state.inodes.get_mut(&newparent) {
-                    new_parent.nlink = new_parent.nlink.saturating_add(1);
-                }
-            }
-            if let Some(entry) = state.inodes.get_mut(&ino) {
-                entry.name = newname.to_string();
-                entry.parent = newparent;
-                entry.ctime_secs = now_secs();
-            }
-            (ino, overwritten, previous_state, orphan_existing)
+            replaced
         };
-        if overwritten_ino.is_some() {
-            if let Err(error) = self.flush_pending_state_locked(true) {
-                if !self
-                    .inner
-                    .prospective_intent_may_be_durable
-                    .swap(false, Ordering::AcqRel)
-                {
-                    let mut previous =
-                        previous_state.expect("overwrite rename retains rollback state");
-                    previous.rebuild_child_names();
-                    let mut state = self.inner.state.write().unwrap();
-                    *state = previous;
-                    if orphan_overwritten && let Some(existing) = overwritten_ino {
-                        self.inner.orphan_inodes.write().unwrap().remove(&existing);
-                    }
-                } else if let Some(existing) = overwritten_ino {
-                    if !orphan_overwritten {
-                        self.forget_removed_inode(existing);
-                    }
-                    self.inner
-                        .pending_metadata_inodes
-                        .lock()
-                        .unwrap()
-                        .remove(&existing);
-                }
-                return Err(error);
+        let Some(replaced) = replaced else {
+            self.mark_dirty();
+            return Ok(());
+        };
+        if let Err(error) = self.flush_pending_state_locked(true) {
+            if !self
+                .inner
+                .prospective_intent_may_be_durable
+                .swap(false, Ordering::AcqRel)
+            {
+                self.undo_replacement(replaced, parent, name);
+            } else if !replaced.orphan {
+                self.forget_removed_inode(replaced.ino);
             }
-        } else {
-            self.mark_inodes_dirty(&[ino, parent, newparent]);
+            return Err(error);
         }
-        if let Some(existing) = overwritten_ino {
-            if !orphan_overwritten {
-                self.forget_removed_inode(existing);
-            }
-            self.inner
-                .pending_metadata_inodes
-                .lock()
-                .unwrap()
-                .remove(&existing);
+        if !replaced.orphan {
+            self.forget_removed_inode(replaced.ino);
         }
         Ok(())
+    }
+
+    /// Restore the names that a rename changed before its commit failed.
+    fn undo_replacement(&self, replaced: ReplacedTarget, parent: u64, name: &str) {
+        let mut state = self.inner.state.write().unwrap();
+        state.rename(replaced.source, parent, name);
+        if let Some(entry) = state.get_mut(replaced.source) {
+            entry.ctime_ns = replaced.source_ctime_ns;
+        }
+        state.insert(replaced.ino, replaced.entry);
+        if replaced.orphan {
+            self.inner
+                .orphan_inodes
+                .write()
+                .unwrap()
+                .remove(&replaced.ino);
+        }
     }
 
     /// Read attributes for `ino`, falling back to `orphan_inodes` for clean
     /// open files that were unlinked or overwritten by rename.
     pub(crate) fn getattr_inode(&self, ino: u64) -> std::io::Result<FileAttr> {
         let state = self.inner.state.read().unwrap();
-        if let Some(entry) = state.inodes.get(&ino) {
+        if let Some(entry) = state.get(ino) {
             return Ok(Self::inode_to_attr(ino, entry));
         }
         self.inner
@@ -3124,19 +2370,19 @@ impl ZeroTrustFs {
             if let Some(g) = gid {
                 entry.gid = g;
             }
-            let now = now_secs();
+            let now = now_ns();
             if let Some(atime) = atime {
-                entry.atime_secs = resolve_time_or_now(atime, now);
+                entry.atime_ns = resolve_time_or_now(atime, now);
             }
             if let Some(mtime) = mtime {
-                entry.mtime_secs = resolve_time_or_now(mtime, now);
+                entry.mtime_ns = resolve_time_or_now(mtime, now);
             }
-            entry.ctime_secs = now;
+            entry.ctime_ns = now;
             Self::inode_to_attr(ino, entry)
         };
         let (attr, persisted) = {
             let mut state = self.inner.state.write().unwrap();
-            if let Some(entry) = state.inodes.get_mut(&ino) {
+            if let Some(entry) = state.get_mut(ino) {
                 (apply_metadata(entry), true)
             } else if let Some(entry) = self.inner.orphan_inodes.write().unwrap().get_mut(&ino) {
                 (apply_metadata(entry), false)
@@ -3145,7 +2391,7 @@ impl ZeroTrustFs {
             }
         };
         if persisted {
-            self.mark_inode_dirty(ino);
+            self.mark_dirty();
         }
         Ok(attr)
     }
@@ -3199,20 +2445,46 @@ impl Drop for ZeroTrustFs {
     }
 }
 
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+fn ensure_directory(state: &FileIndex, ino: u64) -> std::io::Result<()> {
+    match state.get(ino) {
+        Some(entry) if entry.kind == InodeKind::Directory => Ok(()),
+        _ => Err(std::io::Error::from_raw_os_error(libc::ENOTDIR)),
+    }
 }
 
-fn resolve_time_or_now(time: fuser::TimeOrNow, now: u64) -> u64 {
+fn file_type(kind: InodeKind) -> FileType {
+    match kind {
+        InodeKind::File => FileType::RegularFile,
+        InodeKind::Directory => FileType::Directory,
+    }
+}
+
+fn now_ns() -> i64 {
+    unix_ns(SystemTime::now())
+}
+
+/// `time` in nanoseconds since 1970, limited to the years 1677 to 2262 that
+/// the store can represent.
+fn unix_ns(time: SystemTime) -> i64 {
+    match time.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(after) => i64::try_from(after.as_nanos()).unwrap_or(i64::MAX),
+        Err(before) => i64::try_from(before.duration().as_nanos()).map_or(i64::MIN, |nanos| -nanos),
+    }
+}
+
+fn system_time(unix_ns: i64) -> SystemTime {
+    let distance = Duration::from_nanos(unix_ns.unsigned_abs());
+    if unix_ns < 0 {
+        SystemTime::UNIX_EPOCH - distance
+    } else {
+        SystemTime::UNIX_EPOCH + distance
+    }
+}
+
+fn resolve_time_or_now(time: fuser::TimeOrNow, now: i64) -> i64 {
     match time {
         fuser::TimeOrNow::Now => now,
-        fuser::TimeOrNow::SpecificTime(t) => t
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0),
+        fuser::TimeOrNow::SpecificTime(time) => unix_ns(time),
     }
 }
 
@@ -3358,8 +2630,8 @@ impl Filesystem for ZeroTrustFs {
             }
         };
         let state = self.inner.state.read().unwrap();
-        if let Some(ino) = Self::find_child(&state, parent.0, name_str)
-            && let Some(entry) = state.inodes.get(&ino)
+        if let Some(ino) = state.child(parent.0, name_str)
+            && let Some(entry) = state.get(ino)
         {
             reply.entry(&TTL, &Self::inode_to_attr(ino, entry), Generation(0));
             return;
@@ -3862,6 +3134,7 @@ mod tests {
         FORMAT_VERSION, KdfParams, KdfPublicationPhase, SALT_LEN, decrypt_bytes, derive_key,
         encrypt_bytes,
     };
+    use crate::store::testing::{file_entry, load, with_objects};
 
     #[test]
     fn transfer_bounds_follow_the_transport_limit_and_the_kernel_minimums() {
@@ -3892,169 +3165,6 @@ mod tests {
         )
     }
 
-    fn structurally_valid_index() -> DiskIndex {
-        let root = InodeEntry {
-            name: String::new(),
-            kind: InodeKind::Directory,
-            disk_filename: String::new(),
-            size: 0,
-            perm: 0o755,
-            uid: 501,
-            gid: 20,
-            atime_secs: 1,
-            mtime_secs: 1,
-            ctime_secs: 1,
-            nlink: 2,
-            parent: 1,
-        };
-        let directory = InodeEntry {
-            name: "docs".to_string(),
-            kind: InodeKind::Directory,
-            disk_filename: String::new(),
-            parent: 1,
-            ..root.clone()
-        };
-        let file = InodeEntry {
-            name: "note.txt".to_string(),
-            kind: InodeKind::File,
-            disk_filename: format!("z2:{}:{}", "0a".repeat(16), "0b".repeat(32)),
-            size: 4,
-            nlink: 1,
-            parent: 2,
-            ..root.clone()
-        };
-        let mut index = DiskIndex {
-            next_inode: 4,
-            next_file_id: 2,
-            inodes: HashMap::from([(1, root), (2, directory), (3, file)]),
-            children: HashMap::from([
-                (
-                    1,
-                    vec![DirChild {
-                        name: "docs".to_string(),
-                        inode: 2,
-                    }],
-                ),
-                (
-                    2,
-                    vec![DirChild {
-                        name: "note.txt".to_string(),
-                        inode: 3,
-                    }],
-                ),
-            ]),
-            child_names: HashMap::new(),
-        };
-        index.rebuild_child_names();
-        index
-    }
-
-    #[test]
-    fn validates_index_graph_blob_identity_and_allocation_counters() {
-        let valid = structurally_valid_index();
-        validate_disk_index(&valid).unwrap();
-
-        let assert_invalid = |index: DiskIndex| assert!(validate_disk_index(&index).is_err());
-
-        let mut index = valid.clone();
-        index.inodes.remove(&1);
-        assert_invalid(index);
-
-        let mut index = valid.clone();
-        index.inodes.get_mut(&1).unwrap().parent = 2;
-        assert_invalid(index);
-
-        let mut index = valid.clone();
-        index.children.get_mut(&1).unwrap().push(DirChild {
-            name: "missing".to_string(),
-            inode: 99,
-        });
-        assert_invalid(index);
-
-        let mut index = valid.clone();
-        index.children.get_mut(&1).unwrap().push(DirChild {
-            name: "docs".to_string(),
-            inode: 3,
-        });
-        assert_invalid(index);
-
-        let mut index = valid.clone();
-        index.children.get_mut(&1).unwrap().push(DirChild {
-            name: "alias".to_string(),
-            inode: 3,
-        });
-        assert_invalid(index);
-
-        let mut index = valid.clone();
-        index.inodes.get_mut(&3).unwrap().parent = 1;
-        assert_invalid(index);
-
-        let mut index = valid.clone();
-        index.children.insert(3, Vec::new());
-        assert_invalid(index);
-
-        let mut index = valid.clone();
-        let template = index.inodes.get(&2).unwrap().clone();
-        index.inodes.insert(
-            4,
-            InodeEntry {
-                name: "cycle-a".to_string(),
-                parent: 5,
-                ..template.clone()
-            },
-        );
-        index.inodes.insert(
-            5,
-            InodeEntry {
-                name: "cycle-b".to_string(),
-                parent: 4,
-                ..template
-            },
-        );
-        index.children.insert(
-            4,
-            vec![DirChild {
-                name: "cycle-b".to_string(),
-                inode: 5,
-            }],
-        );
-        index.children.insert(
-            5,
-            vec![DirChild {
-                name: "cycle-a".to_string(),
-                inode: 4,
-            }],
-        );
-        index.next_inode = 6;
-        assert_invalid(index);
-
-        let mut index = valid.clone();
-        let duplicate_blob = InodeEntry {
-            name: "copy.txt".to_string(),
-            parent: 1,
-            ..index.inodes.get(&3).unwrap().clone()
-        };
-        index.inodes.insert(4, duplicate_blob);
-        index.children.get_mut(&1).unwrap().push(DirChild {
-            name: "copy.txt".to_string(),
-            inode: 4,
-        });
-        index.next_inode = 5;
-        assert_invalid(index);
-
-        let mut index = valid.clone();
-        index.inodes.get_mut(&3).unwrap().disk_filename = "z2:1".to_string();
-        assert_invalid(index);
-
-        let mut index = valid.clone();
-        index.next_inode = 3;
-        assert_invalid(index);
-
-        let mut index = valid;
-        index.next_file_id = 0;
-        assert_invalid(index);
-    }
-
     #[test]
     fn encrypt_decrypt_round_trip() {
         let key = tkey("pw");
@@ -4073,89 +3183,18 @@ mod tests {
     }
 
     #[test]
-    fn index_serialization_round_trip() {
-        let mut inodes = HashMap::new();
-        inodes.insert(
-            1,
-            InodeEntry {
-                name: String::new(),
-                kind: InodeKind::Directory,
-                disk_filename: String::new(),
-                size: 0,
-                perm: 0o755,
-                uid: 501,
-                gid: 20,
-                atime_secs: 1000,
-                mtime_secs: 1000,
-                ctime_secs: 1000,
-                nlink: 2,
-                parent: 1,
-            },
-        );
-        inodes.insert(
-            2,
-            InodeEntry {
-                name: "test.txt".to_string(),
-                kind: InodeKind::File,
-                disk_filename: "000001.age".to_string(),
-                size: 42,
-                perm: 0o644,
-                uid: 501,
-                gid: 20,
-                atime_secs: 2000,
-                mtime_secs: 2000,
-                ctime_secs: 2000,
-                nlink: 1,
-                parent: 1,
-            },
-        );
-        let mut children = HashMap::new();
-        children.insert(
-            1,
-            vec![DirChild {
-                name: "test.txt".to_string(),
-                inode: 2,
-            }],
-        );
-        let mut index = DiskIndex {
-            next_inode: 3,
-            next_file_id: 2,
-            inodes,
-            children,
-            child_names: HashMap::new(),
-        };
-        index.rebuild_child_names();
-
-        let json = serde_json::to_vec(&index).unwrap();
-        assert!(
-            !std::str::from_utf8(&json).unwrap().contains("child_names"),
-            "in-memory child_names index must never appear in on-disk JSON"
-        );
-        let key = tkey("test-pw");
-        let encrypted = encrypt_bytes(&key, &json, b"aad").unwrap();
-        let decrypted = decrypt_bytes(&key, &encrypted, b"aad").unwrap();
-        let restored: DiskIndex = serde_json::from_slice(&decrypted).unwrap();
-
-        assert_eq!(restored.next_inode, 3);
-        assert_eq!(restored.next_file_id, 2);
-        assert_eq!(restored.inodes.len(), 2);
-        assert_eq!(restored.inodes[&2].name, "test.txt");
-        assert_eq!(restored.children[&1][0].name, "test.txt");
-    }
-
-    #[test]
     fn inode_to_attr_file() {
         let entry = InodeEntry {
             name: "hello.txt".to_string(),
             kind: InodeKind::File,
-            disk_filename: "000001.age".to_string(),
+            content: FileContent::Zeros,
             size: 1024,
             perm: 0o644,
             uid: 501,
             gid: 20,
-            atime_secs: 1000,
-            mtime_secs: 2000,
-            ctime_secs: 3000,
+            atime_ns: 1_000_000_000_000,
+            mtime_ns: 2_000_000_000_000,
+            ctime_ns: 3_000_000_000_000,
             nlink: 1,
             parent: 1,
         };
@@ -4171,14 +3210,14 @@ mod tests {
         let entry = InodeEntry {
             name: "docs".to_string(),
             kind: InodeKind::Directory,
-            disk_filename: String::new(),
+            content: FileContent::Zeros,
             size: 0,
             perm: 0o755,
             uid: 501,
             gid: 20,
-            atime_secs: 1000,
-            mtime_secs: 1000,
-            ctime_secs: 1000,
+            atime_ns: 1_000_000_000_000,
+            mtime_ns: 1_000_000_000_000,
+            ctime_ns: 1_000_000_000_000,
             nlink: 2,
             parent: 1,
         };
@@ -4186,36 +3225,6 @@ mod tests {
         assert_eq!(attr.kind, FileType::Directory);
         assert_eq!(attr.perm, 0o755);
         assert_eq!(attr.nlink, 2);
-    }
-
-    #[test]
-    fn find_child_exists() {
-        let mut children = HashMap::new();
-        children.insert(
-            1,
-            vec![
-                DirChild {
-                    name: "a.txt".to_string(),
-                    inode: 2,
-                },
-                DirChild {
-                    name: "b.txt".to_string(),
-                    inode: 3,
-                },
-            ],
-        );
-        let mut index = DiskIndex {
-            next_inode: 4,
-            next_file_id: 3,
-            inodes: HashMap::new(),
-            children,
-            child_names: HashMap::new(),
-        };
-        index.rebuild_child_names();
-        index.assert_child_names_consistent();
-        assert_eq!(ZeroTrustFs::find_child(&index, 1, "a.txt"), Some(2));
-        assert_eq!(ZeroTrustFs::find_child(&index, 1, "b.txt"), Some(3));
-        assert_eq!(ZeroTrustFs::find_child(&index, 1, "c.txt"), None);
     }
 
     #[test]
@@ -4262,11 +3271,8 @@ mod tests {
         let reopened = ZeroTrustFs::new("crud-pw", dir.clone());
         {
             let state = reopened.inner.state.read().unwrap();
-            assert!(ZeroTrustFs::find_child(&state, 1, "alpha.txt").is_none());
-            assert_eq!(
-                ZeroTrustFs::find_child(&state, 1, "beta.txt"),
-                Some(inodes[1])
-            );
+            assert!(state.child(1, "alpha.txt").is_none());
+            assert_eq!(state.child(1, "beta.txt"), Some(inodes[1]));
         }
         assert_eq!(whole_file(&reopened, inodes[1]), b"beta has been updated");
         assert_eq!(whole_file(&reopened, inodes[2]), b"content gamma");
@@ -4274,7 +3280,7 @@ mod tests {
     }
 
     fn whole_file(ztfs: &ZeroTrustFs, ino: u64) -> Vec<u8> {
-        let size = ztfs.inner.state.read().unwrap().inodes[&ino].size;
+        let size = ztfs.inner.state.read().unwrap().get(ino).unwrap().size;
         ztfs.read_inode_range(ino, 0, usize::try_from(size).unwrap())
             .unwrap()
     }
@@ -4401,13 +3407,13 @@ mod tests {
         let dir = PathBuf::from("target/test-gated-conflict-race");
         let _ = fs::remove_dir_all(&dir);
         let ztfs = ZeroTrustFs::new("conflict-pw", dir.clone());
-        let next_inode = ztfs.inner.state.read().unwrap().next_inode;
+        let before = ztfs.inner.state.read().unwrap().clone();
         let held_gate = ztfs.inner.persistence_mutex.lock().unwrap();
         let inner = Arc::clone(&ztfs.inner);
         let mutation = thread::spawn(move || -> std::io::Result<()> {
             let _gate = inner.persistence_mutex.lock().unwrap();
             inner.ensure_writable()?;
-            inner.state.write().unwrap().next_inode += 1;
+            inner.state.write().unwrap().get_mut(1).unwrap().perm = 0;
             Ok(())
         });
 
@@ -4415,7 +3421,7 @@ mod tests {
             .latch_persistence_failure(std::io::Error::other("simulated cloud conflict"));
         drop(held_gate);
         assert!(mutation.join().unwrap().is_err());
-        assert_eq!(ztfs.inner.state.read().unwrap().next_inode, next_inode);
+        assert_eq!(*ztfs.inner.state.read().unwrap(), before);
 
         drop(ztfs);
         let _ = fs::remove_dir_all(dir);
@@ -4473,12 +3479,12 @@ mod tests {
             "_root (conflicted copy).age",
             "._root.age.icloud",
             "_write 2.manifest",
-            "_z2-head-0123456789abcdef0123456789abcdeg.ready",
-            "._z2-head-0123456789abcdef0123456789abcdef.ready",
+            "_z3-head-0123456789abcdef0123456789abcdeg.ready",
+            "._z3-head-0123456789abcdef0123456789abcdef.ready",
             "_index.age",
-            ".zdrive-v2",
-            "_zdrive-v2 2",
-            ".zdrive-v2 (conflicted copy)",
+            "_zdrive-v2",
+            "_zdrive-v3 2",
+            "_zdrive-v3 (conflicted copy)",
         ] {
             fs::write(dir.join(sibling), b"alternate generation").unwrap();
             let error = ensure_no_head_siblings(&dir).unwrap_err();
@@ -4535,7 +3541,7 @@ mod tests {
             .set_len(1024 * 1024 * 1024)
             .unwrap();
 
-        let error = read_bounded_file(&path, None, 1024).unwrap_err();
+        let error = read_bounded_file(&path, 1024).unwrap_err();
         assert!(
             error.to_string().contains("unexpectedly large"),
             "unexpected error: {error}"
@@ -4556,7 +3562,7 @@ mod tests {
         let link = dir.join("linked.age");
         symlink("real.age", &link).unwrap();
 
-        assert!(read_bounded_file(&link, None, 1024).is_err());
+        assert!(read_bounded_file(&link, 1024).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -4577,15 +3583,10 @@ mod tests {
 
     #[test]
     fn root_without_kdf_refuses_replacement_key_metadata() {
-        let directory = PathBuf::from("target/test-v2-root-without-kdf");
+        let directory = PathBuf::from("target/test-root-without-kdf");
         let _ = fs::remove_dir_all(&directory);
         fs::create_dir_all(&directory).unwrap();
         fs::write(directory.join(store::ROOT_FILE), b"provider root").unwrap();
-        fs::write(
-            directory.join("_rekey.manifest"),
-            b"unresolved recovery evidence",
-        )
-        .unwrap();
 
         let error = ensure_controls_have_kdf(&directory).unwrap_err();
         assert!(error.contains("store root or recovery intent"), "{error}");
@@ -4594,17 +3595,11 @@ mod tests {
             fs::read(directory.join(store::ROOT_FILE)).unwrap(),
             b"provider root"
         );
-        assert_eq!(
-            fs::read(directory.join("_rekey.manifest")).unwrap(),
-            b"unresolved recovery evidence",
-            "KDF preflight must fail before startup cleanup can alter recovery evidence"
-        );
 
         fs::write(directory.join("_kdf.json"), b"provider KDF").unwrap();
         ensure_controls_have_kdf(&directory).unwrap();
         fs::remove_file(directory.join(store::ROOT_FILE)).unwrap();
         fs::remove_file(directory.join("_kdf.json")).unwrap();
-        fs::remove_file(directory.join("_rekey.manifest")).unwrap();
         ensure_controls_have_kdf(&directory).unwrap();
 
         let _ = fs::remove_dir_all(directory);
@@ -4628,15 +3623,14 @@ mod tests {
             fs::create_dir_all(&directory).unwrap();
             let injected = std::cell::Cell::new(false);
 
-            let error =
-                crate::crypto::load_or_create_kdf_with_fingerprint_guarded(&directory, |phase| {
-                    if phase == arrival_phase && !injected.replace(true) {
-                        fs::write(directory.join(control), b"provider control evidence")
-                            .map_err(|error| error.to_string())?;
-                    }
-                    ensure_new_kdf_publication_safe(&directory)
-                })
-                .unwrap_err();
+            let error = crate::crypto::create_key_file(&directory, "publication-pw", |phase| {
+                if phase == arrival_phase && !injected.replace(true) {
+                    fs::write(directory.join(control), b"provider control evidence")
+                        .map_err(|error| error.to_string())?;
+                }
+                ensure_new_kdf_publication_safe(&directory)
+            })
+            .unwrap_err();
 
             assert!(injected.get());
             assert!(error.contains("appeared"), "{error}");
@@ -4664,11 +3658,7 @@ mod tests {
                 "a durable KDF staging file must remain as initialization evidence"
             );
             if arrival_phase == KdfPublicationPhase::After {
-                assert!(
-                    crate::crypto::load_kdf_with_fingerprint(&directory)
-                        .unwrap()
-                        .is_some()
-                );
+                assert!(crate::crypto::load_key_file(&directory).unwrap().is_some());
             }
 
             let _ = fs::remove_dir_all(directory);
@@ -4677,7 +3667,7 @@ mod tests {
 
     #[test]
     fn recovery_intent_without_kdf_refuses_replacement_key_metadata() {
-        let directory = PathBuf::from("target/test-v2-intent-without-kdf");
+        let directory = PathBuf::from("target/test-intent-without-kdf");
         let _ = fs::remove_dir_all(&directory);
         fs::create_dir_all(&directory).unwrap();
         fs::write(directory.join(store::WRITE_MANIFEST), b"provider intent").unwrap();
@@ -4695,7 +3685,7 @@ mod tests {
         for child in [None, Some(store::OBJECTS_DIRECTORY)] {
             let label = child.unwrap_or("namespace");
             let directory = PathBuf::from(format!(
-                "target/test-v2-replaced-directory-{}",
+                "target/test-replaced-directory-{}",
                 label.replace('/', "-")
             ));
             let _ = fs::remove_dir_all(&directory);
@@ -4724,27 +3714,11 @@ mod tests {
     // --- Regression tests for the open/release/truncate/fsync fixes -------
 
     fn add_file(ztfs: &ZeroTrustFs, name: &str) -> u64 {
-        let mut state = ztfs.inner.state.write().unwrap();
-        let ino = ZeroTrustFs::allocate_inode(&mut state);
-        state.inodes.insert(
-            ino,
-            InodeEntry {
-                name: name.to_string(),
-                kind: InodeKind::File,
-                disk_filename: String::new(),
-                size: 0,
-                perm: 0o600,
-                uid: 501,
-                gid: 20,
-                atime_secs: 1,
-                mtime_secs: 1,
-                ctime_secs: 1,
-                nlink: 1,
-                parent: 1,
-            },
-        );
-        state.insert_child(1, name.to_string(), ino);
-        ino
+        ztfs.inner
+            .state
+            .write()
+            .unwrap()
+            .create(file_entry(name, &FileContent::Zeros, 0))
     }
 
     fn object_count(directory: &Path) -> usize {
@@ -4820,7 +3794,7 @@ mod tests {
 
         require_small_file_measurement_opt_in();
         let process = std::process::id();
-        let directory = PathBuf::from(format!("target/measure-v2-small-files-{process}-empty"));
+        let directory = PathBuf::from(format!("target/measure-small-files-{process}-empty"));
         let _ = fs::remove_dir_all(&directory);
         let mut ztfs = ZeroTrustFs::new("pw", directory.clone());
         ztfs.stop_debounce_thread_for_test();
@@ -4855,7 +3829,7 @@ mod tests {
 
         require_small_file_measurement_opt_in();
         let process = std::process::id();
-        let directory = PathBuf::from(format!("target/measure-v2-small-files-{process}-one-byte"));
+        let directory = PathBuf::from(format!("target/measure-small-files-{process}-one-byte"));
         let _ = fs::remove_dir_all(&directory);
         let mut ztfs = ZeroTrustFs::new("pw", directory.clone());
         ztfs.stop_debounce_thread_for_test();
@@ -4897,9 +3871,7 @@ mod tests {
 
         require_small_file_measurement_opt_in();
         let process = std::process::id();
-        let directory = PathBuf::from(format!(
-            "target/measure-v2-small-files-{process}-last-close"
-        ));
+        let directory = PathBuf::from(format!("target/measure-small-files-{process}-last-close"));
         let _ = fs::remove_dir_all(&directory);
         let mut ztfs = ZeroTrustFs::new("pw", directory.clone());
         ztfs.stop_debounce_thread_for_test();
@@ -4936,7 +3908,7 @@ mod tests {
 
         require_small_file_measurement_opt_in();
         let process = std::process::id();
-        let directory = PathBuf::from(format!("target/measure-v2-small-files-{process}-fsync"));
+        let directory = PathBuf::from(format!("target/measure-small-files-{process}-fsync"));
         let _ = fs::remove_dir_all(&directory);
         let mut ztfs = ZeroTrustFs::new("pw", directory.clone());
         ztfs.stop_debounce_thread_for_test();
@@ -4973,7 +3945,7 @@ mod tests {
 
         require_small_file_measurement_opt_in();
         let process = std::process::id();
-        let directory = PathBuf::from(format!("target/measure-v2-small-files-{process}-unlink"));
+        let directory = PathBuf::from(format!("target/measure-small-files-{process}-unlink"));
         let _ = fs::remove_dir_all(&directory);
         let mut ztfs = ZeroTrustFs::new("pw", directory.clone());
         ztfs.stop_debounce_thread_for_test();
@@ -5000,6 +3972,99 @@ mod tests {
             files_before,
             &checkpoints,
             elapsed,
+        );
+        drop(ztfs);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// Costs of a store with `ZDRIVE_MEASURE_FILES` files of
+    /// `ZDRIVE_MEASURE_BYTES` bytes. Run it in a release build.
+    #[test]
+    #[ignore = "manual structural scale measurement"]
+    fn measure_store_at_scale() {
+        require_small_file_measurement_opt_in();
+        let setting = |name: &str| -> usize { std::env::var(name).expect(name).parse().unwrap() };
+        let files = setting("ZDRIVE_MEASURE_FILES");
+        let payload = vec![7u8; setting("ZDRIVE_MEASURE_BYTES")];
+        let directory = PathBuf::from(format!(
+            "target/measure-scale-{}-{files}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&directory);
+        let mut ztfs = ZeroTrustFs::new("pw", directory.clone());
+        ztfs.stop_debounce_thread_for_test();
+        let measure = |label: &str, step: &mut dyn FnMut()| {
+            let before = regular_file_summary(&directory);
+            let started = Instant::now();
+            step();
+            let elapsed = started.elapsed();
+            let after = regular_file_summary(&directory);
+            eprintln!(
+                "ZDRIVE_SCALE files={files} bytes={} step={label} added_files={} added_bytes={} elapsed_ms={}",
+                payload.len(),
+                after.0 as i64 - before.0 as i64,
+                after.1 as i64 - before.1 as i64,
+                elapsed.as_millis()
+            );
+        };
+
+        let mut inodes = Vec::with_capacity(files);
+        measure("populate", &mut || {
+            while inodes.len() < files {
+                let first = inodes.len();
+                for index in first..files.min(first + 1_000) {
+                    let ino = add_file(&ztfs, &format!("document-{index:08}.txt"));
+                    ztfs.open_inode(ino).unwrap();
+                    if !payload.is_empty() {
+                        ztfs.write_inode_content(ino, 0, &payload).unwrap();
+                    }
+                    inodes.push(ino);
+                }
+                ztfs.mark_dirty();
+                ztfs.flush_state().unwrap();
+                for &ino in &inodes[first..] {
+                    ztfs.release_inode(ino).unwrap();
+                }
+            }
+        });
+        measure("save-existing-x10", &mut || {
+            for round in 0..10usize {
+                let ino = inodes[(round * 7919) % files];
+                ztfs.open_inode(ino).unwrap();
+                ztfs.write_inode_content(ino, 0, b"x").unwrap();
+                ztfs.fsync_inode(ino).unwrap();
+                ztfs.release_inode(ino).unwrap();
+            }
+        });
+        measure("save-new-x10", &mut || {
+            for round in 0..10usize {
+                let ino = add_file(&ztfs, &format!("new-{round}"));
+                ztfs.open_inode(ino).unwrap();
+                ztfs.write_inode_content(ino, 0, b"n").unwrap();
+                ztfs.release_inode(ino).unwrap();
+            }
+        });
+        let remount = |ztfs: ZeroTrustFs, label: &str| {
+            drop(ztfs);
+            let mut mounted = None;
+            measure(label, &mut || {
+                mounted = Some(ZeroTrustFs::new("pw", directory.clone()));
+            });
+            mounted.unwrap()
+        };
+        ztfs = remount(ztfs, "mount");
+        // Keep every 50th file, so nearly every index page stays, almost empty.
+        measure("delete-all-but-every-50th", &mut || {
+            for index in (0..files).filter(|index| index % 50 != 0) {
+                ztfs.unlink_name(1, &format!("document-{index:08}.txt"))
+                    .unwrap();
+            }
+            ztfs.fsync_inode(1).unwrap();
+        });
+        let ztfs = remount(ztfs, "mount-after-delete");
+        assert_eq!(
+            ztfs.inner.state.read().unwrap().len(),
+            files.div_ceil(50) + 11
         );
         drop(ztfs);
         fs::remove_dir_all(directory).unwrap();
@@ -5146,29 +4211,14 @@ mod tests {
             let ztfs = ZeroTrustFs::new("pw", dir.clone());
             ino = add_file(&ztfs, "metadata.txt");
             ztfs.flush_state().unwrap();
-            ztfs.inner
-                .state
-                .write()
-                .unwrap()
-                .inodes
-                .get_mut(&ino)
-                .unwrap()
-                .perm = 0o600;
+            ztfs.inner.state.write().unwrap().get_mut(ino).unwrap().perm = 0o600;
             ztfs.mark_dirty();
             ztfs.fsync_inode(ino).unwrap();
         }
 
         let reopened = ZeroTrustFs::new("pw", dir.clone());
         assert_eq!(
-            reopened
-                .inner
-                .state
-                .read()
-                .unwrap()
-                .inodes
-                .get(&ino)
-                .unwrap()
-                .perm,
+            reopened.inner.state.read().unwrap().get(ino).unwrap().perm,
             0o600
         );
         let _ = fs::remove_dir_all(&dir);
@@ -5260,33 +4310,11 @@ mod tests {
 
     #[test]
     fn mount_uses_bounded_chunk_io_and_never_overwrites_old_objects() {
-        let dir = PathBuf::from("target/test-v2-bounded-io");
+        let dir = PathBuf::from("target/test-bounded-io");
         let _ = fs::remove_dir_all(&dir);
         let ztfs = ZeroTrustFs::new("pw", dir.clone());
 
-        let ino = {
-            let mut state = ztfs.inner.state.write().unwrap();
-            let ino = ZeroTrustFs::allocate_inode(&mut state);
-            state.inodes.insert(
-                ino,
-                InodeEntry {
-                    name: "large-sparse.bin".to_string(),
-                    kind: InodeKind::File,
-                    disk_filename: String::new(),
-                    size: 0,
-                    perm: 0o600,
-                    uid: 501,
-                    gid: 20,
-                    atime_secs: 1,
-                    mtime_secs: 1,
-                    ctime_secs: 1,
-                    nlink: 1,
-                    parent: 1,
-                },
-            );
-            state.insert_child(1, "large-sparse.bin".to_string(), ino);
-            ino
-        };
+        let ino = add_file(&ztfs, "large-sparse.bin");
         ztfs.open_inode(ino).unwrap();
         let offset = store::CHUNK_SIZE as u64 * 4 + 23;
         ztfs.write_inode_content(ino, offset, b"first-generation")
@@ -5308,39 +4336,40 @@ mod tests {
             assert_eq!(
                 fs::read(objects.join(name)).unwrap(),
                 bytes,
-                "a referenced immutable v2 object was overwritten"
+                "a referenced immutable object was overwritten"
             );
         }
         ztfs.release_inode(ino).unwrap();
         drop(ztfs);
 
         let reopened = ZeroTrustFs::new("pw", dir.clone());
-        let entry = reopened.inner.state.read().unwrap().inodes[&ino].clone();
-        let content = store::read_file_range(
-            &dir,
-            &reopened.inner.key.read().unwrap(),
-            &entry.disk_filename,
-            entry.size,
-            offset,
-            "second-generation".len(),
-        )
-        .unwrap();
-        assert_eq!(content, b"second-generation");
+        assert_eq!(
+            reopened
+                .read_inode_range(ino, offset, "second-generation".len())
+                .unwrap(),
+            b"second-generation"
+        );
 
         let state = reopened.inner.state.read().unwrap().clone();
-        let key = *reopened.inner.key.read().unwrap();
+        let key = reopened.inner.key.clone();
         drop(reopened);
         for object in fs::read_dir(&objects).unwrap() {
             fs::remove_file(object.unwrap().path()).unwrap();
         }
-        let error = validate_reachable_files(&dir, &key, &state).unwrap_err();
-        assert!(error.contains("not completely materialized"), "{error}");
+        let error = with_objects(&dir, &key, |objects| {
+            store::validate_files(objects, &state, &mut store::Validation::default())
+        })
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("not completely materialized"),
+            "{error}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn small_writes_coalesce_in_bounded_overlay_until_fsync() {
-        let dir = PathBuf::from("target/test-v2-dirty-overlay-coalesce");
+        let dir = PathBuf::from("target/test-dirty-overlay-coalesce");
         let _ = fs::remove_dir_all(&dir);
         let ztfs = ZeroTrustFs::new("pw", dir.clone());
         let ino = add_file(&ztfs, "coalesced.bin");
@@ -5389,7 +4418,7 @@ mod tests {
 
     #[test]
     fn overlay_grows_only_to_the_highest_written_byte_within_a_chunk() {
-        let dir = PathBuf::from("target/test-v2-dirty-overlay-compact-growth");
+        let dir = PathBuf::from("target/test-dirty-overlay-compact-growth");
         let _ = fs::remove_dir_all(&dir);
         let ztfs = ZeroTrustFs::new("pw", dir.clone());
         let ino = add_file(&ztfs, "compact-growth.bin");
@@ -5427,7 +4456,7 @@ mod tests {
 
     #[test]
     fn compact_overlay_uses_capped_geometric_growth_for_byte_appends() {
-        let dir = PathBuf::from("target/test-v2-dirty-overlay-geometric-growth");
+        let dir = PathBuf::from("target/test-dirty-overlay-geometric-growth");
         let _ = fs::remove_dir_all(&dir);
         let mut ztfs = ZeroTrustFs::new("pw", dir.clone());
         ztfs.stop_debounce_thread_for_test();
@@ -5464,7 +4493,7 @@ mod tests {
 
     #[test]
     fn overlay_handles_cross_chunk_write_and_read() {
-        let dir = PathBuf::from("target/test-v2-dirty-overlay-cross-chunk");
+        let dir = PathBuf::from("target/test-dirty-overlay-cross-chunk");
         let _ = fs::remove_dir_all(&dir);
         let ztfs = ZeroTrustFs::new("pw", dir.clone());
         let ino = add_file(&ztfs, "boundary.bin");
@@ -5495,7 +4524,7 @@ mod tests {
 
     #[test]
     fn overlay_reads_last_representable_sparse_byte_before_and_after_flush() {
-        let dir = PathBuf::from("target/test-v2-dirty-overlay-u64-boundary");
+        let dir = PathBuf::from("target/test-dirty-overlay-u64-boundary");
         let _ = fs::remove_dir_all(&dir);
         let ztfs = ZeroTrustFs::new("pw", dir.clone());
         let ino = add_file(&ztfs, "boundary.bin");
@@ -5525,7 +4554,7 @@ mod tests {
     #[test]
     fn overlay_pressure_flushes_before_accepting_another_chunk() {
         let dir = PathBuf::from(format!(
-            "target/test-v2-dirty-overlay-pressure-{}",
+            "target/test-dirty-overlay-pressure-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -5594,7 +4623,7 @@ mod tests {
         use crate::fault::FaultInjectionGuard;
 
         let dir = PathBuf::from(format!(
-            "target/test-v2-dirty-overlay-pressure-failure-{}",
+            "target/test-dirty-overlay-pressure-failure-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -5606,7 +4635,7 @@ mod tests {
             ztfs.write_inode_content(ino, chunk as u64 * store::CHUNK_SIZE as u64, &[chunk as u8])
                 .unwrap();
         }
-        let size_before = ztfs.inner.state.read().unwrap().inodes[&ino].size;
+        let size_before = ztfs.inner.state.read().unwrap().get(ino).unwrap().size;
 
         let injector = FaultInjectionGuard::fail_at(1);
         let incoming_offset = DIRTY_CHUNK_LIMIT as u64 * store::CHUNK_SIZE as u64;
@@ -5615,7 +4644,7 @@ mod tests {
 
         assert!(result.is_err());
         assert_eq!(
-            ztfs.inner.state.read().unwrap().inodes[&ino].size,
+            ztfs.inner.state.read().unwrap().get(ino).unwrap().size,
             size_before
         );
         assert_eq!(ztfs.inner.dirty_overlay.lock().unwrap().chunk_count, 16);
@@ -5660,7 +4689,7 @@ mod tests {
 
     #[test]
     fn overlay_shrink_then_grow_never_resurrects_discarded_bytes() {
-        let dir = PathBuf::from("target/test-v2-dirty-overlay-truncate");
+        let dir = PathBuf::from("target/test-dirty-overlay-truncate");
         let _ = fs::remove_dir_all(&dir);
         let ztfs = ZeroTrustFs::new("pw", dir.clone());
         let ino = add_file(&ztfs, "truncate.bin");
@@ -5685,7 +4714,7 @@ mod tests {
 
     #[test]
     fn compact_overlay_grow_shrink_never_panics_or_reveals_discarded_bytes() {
-        let dir = PathBuf::from("target/test-v2-compact-overlay-truncate");
+        let dir = PathBuf::from("target/test-compact-overlay-truncate");
         let _ = fs::remove_dir_all(&dir);
         let ztfs = ZeroTrustFs::new("pw", dir.clone());
         let ino = add_file(&ztfs, "compact-truncate.bin");
@@ -5727,7 +4756,7 @@ mod tests {
 
     #[test]
     fn dirty_unlink_fails_closed_without_discarding_overlay() {
-        let dir = PathBuf::from("target/test-v2-dirty-unlink-core");
+        let dir = PathBuf::from("target/test-dirty-unlink-core");
         let _ = fs::remove_dir_all(&dir);
         let ztfs = ZeroTrustFs::new("pw", dir.clone());
         let ino = add_file(&ztfs, "dirty.txt");
@@ -5740,7 +4769,7 @@ mod tests {
         let error = ztfs.unlink_name(1, "dirty.txt").unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EBUSY));
         assert_eq!(
-            ZeroTrustFs::find_child(&ztfs.inner.state.read().unwrap(), 1, "dirty.txt"),
+            ztfs.inner.state.read().unwrap().child(1, "dirty.txt"),
             Some(ino)
         );
         assert_eq!(
@@ -5753,7 +4782,12 @@ mod tests {
         ztfs.fsync_inode(ino).unwrap();
         ztfs.unlink_name(1, "dirty.txt").unwrap();
         assert!(
-            ZeroTrustFs::find_child(&ztfs.inner.state.read().unwrap(), 1, "dirty.txt").is_none()
+            ztfs.inner
+                .state
+                .read()
+                .unwrap()
+                .child(1, "dirty.txt")
+                .is_none()
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -5761,7 +4795,7 @@ mod tests {
     #[test]
     fn unlink_core_rejects_a_non_directory_parent() {
         let dir = PathBuf::from(format!(
-            "target/test-v2-unlink-nondirectory-parent-{}",
+            "target/test-unlink-nondirectory-parent-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -5771,7 +4805,7 @@ mod tests {
         let error = ztfs.unlink_name(file, "child").unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::ENOTDIR));
         assert_eq!(
-            ZeroTrustFs::find_child(&ztfs.inner.state.read().unwrap(), 1, "not-a-directory"),
+            ztfs.inner.state.read().unwrap().child(1, "not-a-directory"),
             Some(file)
         );
         let _ = fs::remove_dir_all(&dir);
@@ -5783,7 +4817,7 @@ mod tests {
 
         use crate::fault::FaultInjectionGuard;
 
-        let dir = crate::remote::TestDir::new("v2-unlink-1000-batch");
+        let dir = crate::remote::TestDir::new("unlink-1000-batch");
         let mut ztfs = ZeroTrustFs::new("pw", dir.path().to_path_buf());
         ztfs.stop_debounce_thread_for_test();
         for index in 0..1_000 {
@@ -5803,8 +4837,8 @@ mod tests {
             .lock()
             .unwrap()
             .as_ref()
-            .expect("initial v2 flush records commit state")
-            .number;
+            .expect("initial flush records commit state")
+            .number();
         let root_before = fs::read(dir.path().join(store::ROOT_FILE)).unwrap();
 
         let recorder = FaultInjectionGuard::record();
@@ -5816,7 +4850,7 @@ mod tests {
 
         assert!(
             unlink_events.is_empty(),
-            "v2 unlink_name must defer persistence instead of committing per file: {unlink_events:?}"
+            "unlink_name must defer persistence instead of committing per file: {unlink_events:?}"
         );
         assert_eq!(observed_commits.load(Ordering::SeqCst), 0);
         assert_eq!(
@@ -5826,7 +4860,7 @@ mod tests {
                 .unwrap()
                 .as_ref()
                 .unwrap()
-                .number,
+                .number(),
             commit_before
         );
         assert_eq!(
@@ -5844,7 +4878,7 @@ mod tests {
                 .unwrap()
                 .as_ref()
                 .unwrap()
-                .number,
+                .number(),
             commit_before + 1
         );
         assert_ne!(
@@ -5856,17 +4890,14 @@ mod tests {
         let reopened = ZeroTrustFs::new("pw", dir.path().to_path_buf());
         let state = reopened.inner.state.read().unwrap();
         assert!(
-            state
-                .children
-                .get(&1)
-                .is_none_or(|children| children.is_empty()),
+            !state.has_children(1),
             "reopened store must have persisted all 1,000 unlinks"
         );
     }
 
     #[test]
     fn unlink_drop_persists_pending_removal() {
-        let dir = crate::remote::TestDir::new("v2-unlink-drop-persists");
+        let dir = crate::remote::TestDir::new("unlink-drop-persists");
         {
             let ztfs = ZeroTrustFs::new("pw", dir.path().to_path_buf());
             let ino = add_file(&ztfs, "gone-on-drop.txt");
@@ -5877,7 +4908,12 @@ mod tests {
 
         let reopened = ZeroTrustFs::new("pw", dir.path().to_path_buf());
         assert!(
-            ZeroTrustFs::find_child(&reopened.inner.state.read().unwrap(), 1, "gone-on-drop.txt")
+            reopened
+                .inner
+                .state
+                .read()
+                .unwrap()
+                .child(1, "gone-on-drop.txt")
                 .is_none()
         );
     }
@@ -5886,7 +4922,7 @@ mod tests {
     fn unlink_crash_recovery_reverts_uncommitted_and_persists_committed() {
         use crate::fault::{DurabilityEvent, FaultInjectionGuard};
 
-        let root_dir = crate::remote::TestDir::new("v2-unlink-crash-recovery");
+        let root_dir = crate::remote::TestDir::new("unlink-crash-recovery");
         let baseline = root_dir.path().join("baseline");
         let kept;
         let target;
@@ -5906,7 +4942,7 @@ mod tests {
         }
         let old_root = fs::read(baseline.join(store::ROOT_FILE)).unwrap();
 
-        // Crash before commit: an uncommitted v2 unlink rolls back cleanly on remount.
+        // Crash before commit: an uncommitted unlink rolls back cleanly on remount.
         let uncommitted = root_dir.path().join("uncommitted");
         copy_test_directory(&baseline, &uncommitted);
         {
@@ -5914,7 +4950,11 @@ mod tests {
             ztfs.stop_debounce_thread_for_test();
             ztfs.unlink_name(1, "target.txt").unwrap();
             assert!(
-                ZeroTrustFs::find_child(&ztfs.inner.state.read().unwrap(), 1, "target.txt")
+                ztfs.inner
+                    .state
+                    .read()
+                    .unwrap()
+                    .child(1, "target.txt")
                     .is_none()
             );
             assert_eq!(
@@ -5926,11 +4966,8 @@ mod tests {
         {
             let reopened = ZeroTrustFs::new("pw", uncommitted.clone());
             let state = reopened.inner.state.read().unwrap();
-            assert_eq!(
-                ZeroTrustFs::find_child(&state, 1, "target.txt"),
-                Some(target)
-            );
-            assert_eq!(ZeroTrustFs::find_child(&state, 1, "kept.txt"), Some(kept));
+            assert_eq!(state.child(1, "target.txt"), Some(target));
+            assert_eq!(state.child(1, "kept.txt"), Some(kept));
             drop(state);
             assert_eq!(
                 reopened.read_inode_range(target, 0, 32).unwrap(),
@@ -5968,7 +5005,7 @@ mod tests {
         ] {
             assert!(
                 events.contains(&required),
-                "v2 unlink commit trace omitted {required:?}"
+                "unlink commit trace omitted {required:?}"
             );
         }
         assert_ne!(
@@ -5978,8 +5015,8 @@ mod tests {
         {
             let reopened = ZeroTrustFs::new("pw", successful.clone());
             let state = reopened.inner.state.read().unwrap();
-            assert!(ZeroTrustFs::find_child(&state, 1, "target.txt").is_none());
-            assert_eq!(ZeroTrustFs::find_child(&state, 1, "kept.txt"), Some(kept));
+            assert!(state.child(1, "target.txt").is_none());
+            assert_eq!(state.child(1, "kept.txt"), Some(kept));
             drop(state);
             assert_eq!(
                 reopened.read_inode_range(kept, 0, 32).unwrap(),
@@ -6003,8 +5040,8 @@ mod tests {
 
             let reopened = ZeroTrustFs::new("pw", crashed.clone());
             let state = reopened.inner.state.read().unwrap();
-            assert_eq!(ZeroTrustFs::find_child(&state, 1, "kept.txt"), Some(kept));
-            let target_visible = ZeroTrustFs::find_child(&state, 1, "target.txt");
+            assert_eq!(state.child(1, "kept.txt"), Some(kept));
+            let target_visible = state.child(1, "target.txt");
             drop(state);
             assert_eq!(
                 reopened.read_inode_range(kept, 0, 32).unwrap(),
@@ -6073,22 +5110,14 @@ mod tests {
 
     #[test]
     fn readdir_fixed_entries_keep_offsets_one_and_two() {
-        let dir = PathBuf::from(format!(
-            "target/test-v2-readdir-fixed-{}",
-            std::process::id()
-        ));
+        let dir = PathBuf::from(format!("target/test-readdir-fixed-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let ztfs = ZeroTrustFs::new("pw", dir.clone());
         let sub = {
             let mut state = ztfs.inner.state.write().unwrap();
-            let sub = ZeroTrustFs::allocate_inode(&mut state);
-            let mut entry = state.inodes[&1].clone();
+            let mut entry = state.get(1).unwrap().clone();
             entry.name = "sub".to_string();
-            entry.parent = 1;
-            state.inodes.insert(sub, entry);
-            state.children.insert(sub, Vec::new());
-            state.insert_child(1, "sub".to_string(), sub);
-            sub
+            state.create(entry)
         };
         let file = add_file(&ztfs, "file.txt");
 
@@ -6124,7 +5153,7 @@ mod tests {
             Err(fuser::Errno::ENOTDIR)
         );
         assert_eq!(
-            ZeroTrustFs::readdir_entries(&state, state.next_inode, 0),
+            ZeroTrustFs::readdir_entries(&state, file + 1, 0),
             Err(fuser::Errno::ENOTDIR)
         );
         drop(state);
@@ -6133,10 +5162,7 @@ mod tests {
 
     #[test]
     fn readdir_offsets_survive_unlink_between_batches() {
-        let dir = PathBuf::from(format!(
-            "target/test-v2-readdir-unlink-{}",
-            std::process::id()
-        ));
+        let dir = PathBuf::from(format!("target/test-readdir-unlink-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let ztfs = ZeroTrustFs::new("pw", dir.clone());
         let names: Vec<String> = (0..300).map(|i| format!("file-{i:03}")).collect();
@@ -6166,10 +5192,7 @@ mod tests {
 
     #[test]
     fn readdir_offsets_survive_rename_between_batches() {
-        let dir = PathBuf::from(format!(
-            "target/test-v2-readdir-rename-{}",
-            std::process::id()
-        ));
+        let dir = PathBuf::from(format!("target/test-readdir-rename-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let ztfs = ZeroTrustFs::new("pw", dir.clone());
         let mut inodes = Vec::new();
@@ -6180,8 +5203,7 @@ mod tests {
         let first = readdir_batch(&ztfs, 1, 0, 102);
         let first_children = &first[2..];
         assert_eq!(first_children.len(), 100);
-        // A listed entry moves to the end of the child list under a new name,
-        // and so does one that has not been listed yet.
+        // One renamed entry has been listed already, the other has not.
         ztfs.rename_name(1, &first_children[0].2, 1, "renamed-listed")
             .unwrap();
         ztfs.rename_name(1, "file-250", 1, "renamed-unlisted")
@@ -6205,7 +5227,7 @@ mod tests {
 
     #[test]
     fn dirty_rename_preserves_overlay_and_commits_new_namespace() {
-        let dir = PathBuf::from("target/test-v2-dirty-rename-core");
+        let dir = PathBuf::from("target/test-dirty-rename-core");
         let _ = fs::remove_dir_all(&dir);
         let ztfs = ZeroTrustFs::new("pw", dir.clone());
         let ino = add_file(&ztfs, "before.txt");
@@ -6216,9 +5238,9 @@ mod tests {
 
         ztfs.rename_name(1, "before.txt", 1, "after.txt").unwrap();
         let state = ztfs.inner.state.read().unwrap();
-        assert!(ZeroTrustFs::find_child(&state, 1, "before.txt").is_none());
-        assert_eq!(ZeroTrustFs::find_child(&state, 1, "after.txt"), Some(ino));
-        assert_eq!(state.inodes[&ino].name, "after.txt");
+        assert!(state.child(1, "before.txt").is_none());
+        assert_eq!(state.child(1, "after.txt"), Some(ino));
+        assert_eq!(state.get(ino).unwrap().name, "after.txt");
         drop(state);
         assert_eq!(
             ztfs.read_inode_range(ino, 0, 64).unwrap(),
@@ -6229,8 +5251,8 @@ mod tests {
         drop(ztfs);
         let reopened = ZeroTrustFs::new("pw", dir.clone());
         let state = reopened.inner.state.read().unwrap();
-        assert!(ZeroTrustFs::find_child(&state, 1, "before.txt").is_none());
-        assert_eq!(ZeroTrustFs::find_child(&state, 1, "after.txt"), Some(ino));
+        assert!(state.child(1, "before.txt").is_none());
+        assert_eq!(state.child(1, "after.txt"), Some(ino));
         drop(state);
         assert_eq!(
             reopened.read_inode_range(ino, 0, 64).unwrap(),
@@ -6241,7 +5263,7 @@ mod tests {
 
     #[test]
     fn rename_over_dirty_target_is_busy_and_preserves_both_names() {
-        let dir = PathBuf::from("target/test-v2-dirty-rename-target-core");
+        let dir = PathBuf::from("target/test-dirty-rename-target-core");
         let _ = fs::remove_dir_all(&dir);
         let ztfs = ZeroTrustFs::new("pw", dir.clone());
         let source = add_file(&ztfs, "source.txt");
@@ -6257,14 +5279,8 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EBUSY));
         let state = ztfs.inner.state.read().unwrap();
-        assert_eq!(
-            ZeroTrustFs::find_child(&state, 1, "source.txt"),
-            Some(source)
-        );
-        assert_eq!(
-            ZeroTrustFs::find_child(&state, 1, "target.txt"),
-            Some(target)
-        );
+        assert_eq!(state.child(1, "source.txt"), Some(source));
+        assert_eq!(state.child(1, "target.txt"), Some(target));
         drop(state);
         assert_eq!(
             ztfs.read_inode_range(target, 0, 64).unwrap(),
@@ -6278,7 +5294,7 @@ mod tests {
 
     #[test]
     fn rename_over_clean_empty_target_commits_before_return() {
-        let dir = PathBuf::from("target/test-v2-rename-clean-empty-target");
+        let dir = PathBuf::from("target/test-rename-clean-empty-target");
         let _ = fs::remove_dir_all(&dir);
         let ztfs = ZeroTrustFs::new("pw", dir.clone());
         let source = add_file(&ztfs, "source.txt");
@@ -6289,10 +5305,15 @@ mod tests {
         ztfs.fsync_inode(source).unwrap();
         ztfs.release_inode(source).unwrap();
         assert!(
-            ztfs.inner.state.read().unwrap().inodes[&target]
-                .disk_filename
-                .is_empty(),
-            "the overwrite target must exercise the clean empty-root path"
+            ztfs.inner
+                .state
+                .read()
+                .unwrap()
+                .get(target)
+                .unwrap()
+                .content
+                == FileContent::Zeros,
+            "the overwrite target must exercise the path without any content"
         );
         let root_before = fs::read(dir.join(store::ROOT_FILE)).unwrap();
 
@@ -6306,12 +5327,9 @@ mod tests {
 
         let reopened = ZeroTrustFs::new("pw", dir.clone());
         let state = reopened.inner.state.read().unwrap();
-        assert!(ZeroTrustFs::find_child(&state, 1, "source.txt").is_none());
-        assert_eq!(
-            ZeroTrustFs::find_child(&state, 1, "target.txt"),
-            Some(source)
-        );
-        assert!(!state.inodes.contains_key(&target));
+        assert!(state.child(1, "source.txt").is_none());
+        assert_eq!(state.child(1, "target.txt"), Some(source));
+        assert!(!state.contains(target));
         drop(state);
         assert_eq!(
             reopened.read_inode_range(source, 0, 64).unwrap(),
@@ -6326,8 +5344,8 @@ mod tests {
         use crate::fault::{DurabilityEvent, FaultInjectionGuard};
 
         let process = std::process::id();
-        let baseline = PathBuf::from(format!("target/test-v2-empty-overwrite-baseline-{process}"));
-        let successful = PathBuf::from(format!("target/test-v2-empty-overwrite-success-{process}"));
+        let baseline = PathBuf::from(format!("target/test-empty-overwrite-baseline-{process}"));
+        let successful = PathBuf::from(format!("target/test-empty-overwrite-success-{process}"));
         let _ = fs::remove_dir_all(&baseline);
         let _ = fs::remove_dir_all(&successful);
         let (source, target);
@@ -6368,7 +5386,7 @@ mod tests {
 
         for checkpoint in 1..=events.len() {
             let crashed = PathBuf::from(format!(
-                "target/test-v2-empty-overwrite-{process}-checkpoint-{checkpoint}"
+                "target/test-empty-overwrite-{process}-checkpoint-{checkpoint}"
             ));
             copy_test_directory(&baseline, &crashed);
             fs::write(crashed.join("rename-evidence.keep"), b"preserve me").unwrap();
@@ -6383,8 +5401,8 @@ mod tests {
 
             let reopened = ZeroTrustFs::new("pw", crashed.clone());
             let state = reopened.inner.state.read().unwrap();
-            let source_name = ZeroTrustFs::find_child(&state, 1, "source.txt");
-            let target_name = ZeroTrustFs::find_child(&state, 1, "target.txt");
+            let source_name = state.child(1, "source.txt");
+            let target_name = state.child(1, "target.txt");
             let old_visible = source_name == Some(source) && target_name == Some(target);
             let new_visible = source_name.is_none() && target_name == Some(source);
             assert!(
@@ -6421,7 +5439,7 @@ mod tests {
 
     #[test]
     fn flush_conflict_keeps_dirty_overlay_readable() {
-        let dir = PathBuf::from("target/test-v2-dirty-overlay-conflict");
+        let dir = PathBuf::from("target/test-dirty-overlay-conflict");
         let _ = fs::remove_dir_all(&dir);
         let ztfs = ZeroTrustFs::new("pw", dir.clone());
         let ino = add_file(&ztfs, "retained.bin");
@@ -6457,8 +5475,8 @@ mod tests {
         // fixed backing paths would still let two processes replace each
         // other's crash-visible roots.
         let process = std::process::id();
-        let baseline = PathBuf::from(format!("target/test-v2-overlay-crash-{process}-baseline"));
-        let successful = PathBuf::from(format!("target/test-v2-overlay-crash-{process}-success"));
+        let baseline = PathBuf::from(format!("target/test-overlay-crash-{process}-baseline"));
+        let successful = PathBuf::from(format!("target/test-overlay-crash-{process}-success"));
         let _ = fs::remove_dir_all(&baseline);
         let _ = fs::remove_dir_all(&successful);
         let ino;
@@ -6491,7 +5509,7 @@ mod tests {
 
         for checkpoint in 1..=events.len() {
             let crashed = PathBuf::from(format!(
-                "target/test-v2-overlay-crash-{process}-checkpoint-{checkpoint}"
+                "target/test-overlay-crash-{process}-checkpoint-{checkpoint}"
             ));
             copy_test_directory(&baseline, &crashed);
             fs::write(crashed.join("conflict-evidence.keep"), b"preserve me").unwrap();
@@ -6543,7 +5561,7 @@ mod tests {
 
     #[test]
     fn provider_generated_root_sibling_is_conflict_evidence() {
-        let dir = PathBuf::from("target/test-v2-root-sibling");
+        let dir = PathBuf::from("target/test-root-sibling");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("_root (conflicted copy).age"), b"evidence").unwrap();
@@ -6558,31 +5576,51 @@ mod tests {
 
     #[test]
     fn a_delayed_old_head_latches_a_live_mount_read_only() {
-        let dir = PathBuf::from("target/test-delayed-v1-head-on-v2");
+        let dir = PathBuf::from("target/test-delayed-old-head");
         let _ = fs::remove_dir_all(&dir);
         let ztfs = ZeroTrustFs::new("pw", dir.clone());
         let committed = fs::read(dir.join(store::ROOT_FILE)).unwrap();
 
-        fs::write(dir.join(INDEX_FILE), b"delayed provider v1 head").unwrap();
+        fs::write(dir.join(INDEX_FILE), b"delayed provider head").unwrap();
         let error = ztfs.inner.ensure_index_unchanged().unwrap_err();
         assert!(error.to_string().contains(INDEX_FILE), "{error}");
         assert!(ztfs.inner.read_only.load(Ordering::SeqCst));
         assert_eq!(fs::read(dir.join(store::ROOT_FILE)).unwrap(), committed);
         assert_eq!(
             fs::read(dir.join(INDEX_FILE)).unwrap(),
-            b"delayed provider v1 head"
+            b"delayed provider head"
         );
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     // Committed format fixtures pin the on-disk layout across dependency
-    // upgrades: they were generated by the 0.15.1 dependency set and every
-    // later build must still open and read them byte-exactly. Regenerate only
-    // for a deliberate, versioned format change that ships a migration.
+    // upgrades: every later build must still open and read them byte-exactly.
+    // Regenerate only for a deliberate, versioned format change that ships an
+    // upgrade script.
     const FORMAT_FIXTURE_PASSPHRASE: &str = "format-fixture-passphrase";
-    const FORMAT_FIXTURE_NAME: &str = "hello.txt";
-    const FORMAT_FIXTURE_CONTENT: &[u8] = b"zerotrust-drive format fixture\n";
+
+    /// A file name and the bytes written at each offset.
+    type FixtureFile = (&'static str, Vec<(u64, Vec<u8>)>);
+
+    /// One file per way to store content: in the index record, as one data
+    /// object, and as data objects below a tree node.
+    fn format_fixture_files() -> [FixtureFile; 3] {
+        [
+            (
+                "hello.txt",
+                vec![(0, b"zerotrust-drive format fixture\n".to_vec())],
+            ),
+            ("one-object.bin", vec![(0, vec![0x5a; 1_000])]),
+            (
+                "two-objects.bin",
+                vec![
+                    (0, vec![0xa5; 1_000]),
+                    (store::CHUNK_SIZE as u64, b"second chunk".to_vec()),
+                ],
+            ),
+        ]
+    }
 
     fn committed_format_fixture(format: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -6622,68 +5660,48 @@ mod tests {
             "regenerating format fixtures requires ZDRIVE_REGENERATE_FORMAT_FIXTURES=1"
         );
 
-        let v2 = committed_format_fixture("v2");
-        let _ = fs::remove_dir_all(&v2);
-        let mut ztfs = ZeroTrustFs::new(FORMAT_FIXTURE_PASSPHRASE, v2.clone());
+        let directory = committed_format_fixture("v3");
+        let _ = fs::remove_dir_all(&directory);
+        let mut ztfs = ZeroTrustFs::new(FORMAT_FIXTURE_PASSPHRASE, directory);
         ztfs.stop_debounce_thread_for_test();
-        let ino = add_file(&ztfs, FORMAT_FIXTURE_NAME);
-        ztfs.open_inode(ino).unwrap();
-        ztfs.write_inode_content(ino, 0, FORMAT_FIXTURE_CONTENT)
-            .unwrap();
-        ztfs.flush_state().unwrap();
-        ztfs.release_inode(ino).unwrap();
+        for (name, content) in format_fixture_files() {
+            let ino = add_file(&ztfs, name);
+            ztfs.open_inode(ino).unwrap();
+            for (offset, bytes) in content {
+                ztfs.write_inode_content(ino, offset, &bytes).unwrap();
+            }
+            ztfs.flush_state().unwrap();
+            ztfs.release_inode(ino).unwrap();
+        }
         drop(ztfs);
     }
 
     #[test]
-    fn a_wrong_passphrase_is_refused_before_the_root_is_used() {
-        let v2 = committed_format_fixture("v2");
-        let kdf = crate::crypto::load_kdf_with_fingerprint(&v2)
-            .unwrap()
-            .unwrap()
-            .0;
-        let right = crate::crypto::try_derive_key(FORMAT_FIXTURE_PASSPHRASE, &kdf).unwrap();
-        // The valid control: the right key opens the committed root.
-        assert_eq!(wrong_passphrase(&v2, &right), None);
-        let wrong = crate::crypto::try_derive_key("not-the-passphrase", &kdf).unwrap();
-        let failure = wrong_passphrase(&v2, &wrong).unwrap();
-        assert_eq!(failure.class, Some(crate::refusal::Class::Passphrase));
-        assert_eq!(
-            failure.message,
-            format!(
-                "wrong passphrase: it does not open the root of {}",
-                std::fs::canonicalize(&v2).unwrap().display()
-            )
-        );
-        // A new store has no root to check.
-        let empty = crate::remote::TestDir::new("wrong-passphrase-no-root");
-        assert_eq!(wrong_passphrase(empty.path(), &wrong), None);
-    }
-
-    #[test]
-    fn committed_v2_format_fixture_still_decrypts() {
-        let directory = working_copy_of_format_fixture("v2");
-        assert!(directory.join(store::ROOT_FILE).exists());
+    fn committed_format_fixture_still_decrypts() {
+        let directory = working_copy_of_format_fixture("v3");
         let ztfs = ZeroTrustFs::new(FORMAT_FIXTURE_PASSPHRASE, directory.clone());
-        let ino = {
-            let state = ztfs.inner.state.read().unwrap();
-            let ino = ZeroTrustFs::find_child(&state, 1, FORMAT_FIXTURE_NAME)
-                .expect("fixture file must be listed");
-            assert_eq!(state.inodes[&ino].size, FORMAT_FIXTURE_CONTENT.len() as u64);
-            ino
-        };
-        assert_eq!(
-            ztfs.read_inode_range(ino, 0, FORMAT_FIXTURE_CONTENT.len())
-                .unwrap(),
-            FORMAT_FIXTURE_CONTENT
-        );
+        for (name, content) in format_fixture_files() {
+            let ino = ztfs
+                .inner
+                .state
+                .read()
+                .unwrap()
+                .child(1, name)
+                .unwrap_or_else(|| panic!("{name} must be listed"));
+            let mut expected = Vec::new();
+            for (offset, bytes) in content {
+                expected.resize(usize::try_from(offset).unwrap(), 0);
+                expected.extend_from_slice(&bytes);
+            }
+            assert_eq!(whole_file(&ztfs, ino), expected, "{name}");
+        }
         drop(ztfs);
         fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
     fn setattr_applies_specific_mtime_and_atime_and_persists() {
-        let dir = crate::remote::TestDir::new("setattr-specific-v2");
+        let dir = crate::remote::TestDir::new("setattr-specific");
         let expected_atime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_500_000_000);
         let expected_mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_577_836_800);
 
@@ -6715,9 +5733,10 @@ mod tests {
 
         let reopened = ZeroTrustFs::new("pw", dir.path().to_path_buf());
         let state = reopened.inner.state.read().unwrap();
-        let ino = ZeroTrustFs::find_child(&state, 1, "dated.txt")
+        let ino = state
+            .child(1, "dated.txt")
             .expect("dated.txt must persist across reopen");
-        let attr = ZeroTrustFs::inode_to_attr(ino, &state.inodes[&ino]);
+        let attr = ZeroTrustFs::inode_to_attr(ino, state.get(ino).unwrap());
         assert_eq!(attr.atime, expected_atime);
         assert_eq!(attr.mtime, expected_mtime);
         assert_eq!(attr.size, 7);
@@ -6743,7 +5762,7 @@ mod tests {
         )
         .unwrap();
 
-        let before = now_secs();
+        let before = now_ns();
         let attr = ztfs
             .setattr_inode(
                 ino,
@@ -6756,13 +5775,13 @@ mod tests {
             )
             .unwrap();
         let state = ztfs.inner.state.read().unwrap();
-        let entry = &state.inodes[&ino];
+        let entry = &state.get(ino).unwrap();
         assert!(
-            entry.mtime_secs >= before,
-            "expected mtime_secs {} >= {before}",
-            entry.mtime_secs
+            entry.mtime_ns >= before,
+            "expected mtime_ns {} >= {before}",
+            entry.mtime_ns
         );
-        assert!(attr.mtime >= SystemTime::UNIX_EPOCH + Duration::from_secs(before));
+        assert!(attr.mtime >= system_time(before));
         assert_eq!(attr.atime, past_atime);
     }
 
@@ -6799,20 +5818,20 @@ mod tests {
 
         let reopened = ZeroTrustFs::new("pw", dir.path().to_path_buf());
         let state = reopened.inner.state.read().unwrap();
-        let ino = ZeroTrustFs::find_child(&state, 1, "truncated.txt").unwrap();
-        let attr = ZeroTrustFs::inode_to_attr(ino, &state.inodes[&ino]);
+        let ino = state.child(1, "truncated.txt").unwrap();
+        let attr = ZeroTrustFs::inode_to_attr(ino, state.get(ino).unwrap());
         assert_eq!(attr.size, 4);
         assert_eq!(attr.mtime, expected_mtime);
     }
 
     #[test]
-    fn setattr_pre_epoch_time_saturates_to_zero_and_missing_inode_returns_enoent() {
+    fn setattr_keeps_a_time_before_1970_and_a_missing_inode_returns_enoent() {
         let dir = crate::remote::TestDir::new("setattr-pre-epoch");
         let mut ztfs = ZeroTrustFs::new("pw", dir.path().to_path_buf());
         ztfs.stop_debounce_thread_for_test();
         let ino = add_file(&ztfs, "ancient.txt");
 
-        let pre_epoch = SystemTime::UNIX_EPOCH - Duration::from_secs(86_400);
+        let pre_epoch = SystemTime::UNIX_EPOCH - Duration::from_millis(86_400_500);
         let attr = ztfs
             .setattr_inode(
                 ino,
@@ -6824,13 +5843,13 @@ mod tests {
                 Some(fuser::TimeOrNow::SpecificTime(pre_epoch)),
             )
             .unwrap();
-        assert_eq!(attr.atime, SystemTime::UNIX_EPOCH);
-        assert_eq!(attr.mtime, SystemTime::UNIX_EPOCH);
+        assert_eq!(attr.atime, pre_epoch);
+        assert_eq!(attr.mtime, pre_epoch);
         {
             let state = ztfs.inner.state.read().unwrap();
-            let entry = &state.inodes[&ino];
-            assert_eq!(entry.atime_secs, 0);
-            assert_eq!(entry.mtime_secs, 0);
+            let entry = &state.get(ino).unwrap();
+            assert_eq!(entry.atime_ns, -86_400_500_000_000);
+            assert_eq!(entry.mtime_ns, -86_400_500_000_000);
         }
 
         let err = ztfs
@@ -6946,7 +5965,7 @@ mod tests {
 
     #[test]
     fn clean_inode_flush_and_release_skip_commit_while_dirty_inode_commits() {
-        let dir = crate::remote::TestDir::new("v2-clean-flush-skip");
+        let dir = crate::remote::TestDir::new("clean-flush-skip");
         let (writer, reader) = {
             let mut ztfs = ZeroTrustFs::new("pw", dir.path().to_path_buf());
             ztfs.stop_debounce_thread_for_test();
@@ -6957,8 +5976,8 @@ mod tests {
             ztfs.flush_state().unwrap();
             ztfs.release_inode(reader).unwrap();
 
-            let key = *ztfs.inner.key.read().unwrap();
-            let gen_before = store::load(dir.path(), &key).unwrap().1.number;
+            let key = ztfs.inner.key.clone();
+            let gen_before = load(dir.path(), &key).unwrap().1.number();
             let objects_before = object_count(dir.path());
 
             // Leave `writer` with uncommitted dirty content.
@@ -6974,9 +5993,9 @@ mod tests {
             ztfs.release_inode(reader).unwrap();
 
             assert_eq!(
-                store::load(dir.path(), &key).unwrap().1.number,
+                load(dir.path(), &key).unwrap().1.number(),
                 gen_before,
-                "closing a clean read-only inode must not advance the v2 generation"
+                "closing a clean read-only inode must not advance the generation"
             );
             assert_eq!(
                 object_count(dir.path()),
@@ -6990,14 +6009,11 @@ mod tests {
 
             // Flushing the dirty inode itself commits the new generation.
             ztfs.flush_inode(writer).unwrap();
-            assert_eq!(
-                store::load(dir.path(), &key).unwrap().1.number,
-                gen_before + 1
-            );
+            assert_eq!(load(dir.path(), &key).unwrap().1.number(), gen_before + 1);
             assert!(!ztfs.has_dirty_inode(writer));
             ztfs.release_inode(writer).unwrap();
             assert_eq!(
-                store::load(dir.path(), &key).unwrap().1.number,
+                load(dir.path(), &key).unwrap().1.number(),
                 gen_before + 1,
                 "release after flush on a now-clean inode must not advance generation again"
             );
@@ -7014,7 +6030,7 @@ mod tests {
 
     #[test]
     fn metadata_dirty_inode_flush_commits_while_clean_inode_skips() {
-        let dir = crate::remote::TestDir::new("v2-metadata-flush-skip");
+        let dir = crate::remote::TestDir::new("metadata-flush-skip");
         let meta = {
             let mut ztfs = ZeroTrustFs::new("pw", dir.path().to_path_buf());
             ztfs.stop_debounce_thread_for_test();
@@ -7022,8 +6038,8 @@ mod tests {
             let clean = add_file(&ztfs, "clean.txt");
             ztfs.flush_state().unwrap();
 
-            let key = *ztfs.inner.key.read().unwrap();
-            let gen_before = store::load(dir.path(), &key).unwrap().1.number;
+            let key = ztfs.inner.key.clone();
+            let gen_before = load(dir.path(), &key).unwrap().1.number();
 
             // Change metadata only on `meta` (no content write).
             ztfs.setattr_inode(meta, Some(0o640), None, None, None, None, None)
@@ -7034,36 +6050,33 @@ mod tests {
             ztfs.flush_inode(clean).unwrap();
             ztfs.release_inode(clean).unwrap();
             assert_eq!(
-                store::load(dir.path(), &key).unwrap().1.number,
+                load(dir.path(), &key).unwrap().1.number(),
                 gen_before,
                 "clean inode flush must not commit unrelated pending metadata"
             );
 
             // Flushing `meta` commits its pending metadata change.
             ztfs.flush_inode(meta).unwrap();
-            assert_eq!(
-                store::load(dir.path(), &key).unwrap().1.number,
-                gen_before + 1
-            );
+            assert_eq!(load(dir.path(), &key).unwrap().1.number(), gen_before + 1);
             meta
         };
 
         let reopened = ZeroTrustFs::new("pw", dir.path().to_path_buf());
         assert_eq!(
-            reopened.inner.state.read().unwrap().inodes[&meta].perm,
+            reopened.inner.state.read().unwrap().get(meta).unwrap().perm,
             0o640
         );
     }
 
     #[test]
     fn unlink_clean_open_file_serves_orphan_reads_and_getattr_until_last_release() {
-        let dir = crate::remote::TestDir::new("v2-unlink-clean-open-orphan");
+        let dir = crate::remote::TestDir::new("unlink-clean-open-orphan");
         let (old_ino, new_ino) = {
             let mut ztfs = ZeroTrustFs::new("pw", dir.path().to_path_buf());
             ztfs.stop_debounce_thread_for_test();
             let ino = add_file(&ztfs, "doc.txt");
             ztfs.open_inode(ino).unwrap();
-            ztfs.write_inode_content(ino, 0, b"immutable-v2-bytes")
+            ztfs.write_inode_content(ino, 0, b"immutable-old-bytes")
                 .unwrap();
             ztfs.flush_state().unwrap();
             ztfs.release_inode(ino).unwrap();
@@ -7078,18 +6091,18 @@ mod tests {
             ztfs.unlink_name(1, "doc.txt").unwrap();
             {
                 let state = ztfs.inner.state.read().unwrap();
-                assert!(ZeroTrustFs::find_child(&state, 1, "doc.txt").is_none());
-                assert!(!state.inodes.contains_key(&ino));
+                assert!(state.child(1, "doc.txt").is_none());
+                assert!(!state.contains(ino));
             }
             assert!(ztfs.inner.orphan_inodes.read().unwrap().contains_key(&ino));
 
             assert_eq!(
                 ztfs.read_inode_range(ino, 0, 64).unwrap(),
-                b"immutable-v2-bytes"
+                b"immutable-old-bytes"
             );
-            assert_eq!(ztfs.read_inode_range(ino, 10, 8).unwrap(), b"v2-bytes");
+            assert_eq!(ztfs.read_inode_range(ino, 10, 8).unwrap(), b"old-byte");
             let attr = ztfs.getattr_inode(ino).unwrap();
-            assert_eq!(attr.size, 18);
+            assert_eq!(attr.size, 19);
             assert_eq!(attr.nlink, 0);
             assert_eq!(attr.ino, INodeNo(ino));
 
@@ -7110,7 +6123,7 @@ mod tests {
 
             assert_eq!(
                 ztfs.read_inode_range(ino, 0, 64).unwrap(),
-                b"immutable-v2-bytes"
+                b"immutable-old-bytes"
             );
             assert_eq!(
                 ztfs.read_inode_range(replacement, 0, 64).unwrap(),
@@ -7126,7 +6139,7 @@ mod tests {
             assert!(ztfs.inner.orphan_inodes.read().unwrap().contains_key(&ino));
             assert_eq!(
                 ztfs.read_inode_range(ino, 0, 64).unwrap(),
-                b"immutable-v2-bytes"
+                b"immutable-old-bytes"
             );
             assert_eq!(ztfs.getattr_inode(ino).unwrap().nlink, 0);
 
@@ -7149,8 +6162,8 @@ mod tests {
 
         let reopened = ZeroTrustFs::new("pw", dir.path().to_path_buf());
         let state = reopened.inner.state.read().unwrap();
-        assert_eq!(ZeroTrustFs::find_child(&state, 1, "doc.txt"), Some(new_ino));
-        assert!(!state.inodes.contains_key(&old_ino));
+        assert_eq!(state.child(1, "doc.txt"), Some(new_ino));
+        assert!(!state.contains(old_ino));
         drop(state);
         assert_eq!(
             reopened.read_inode_range(new_ino, 0, 64).unwrap(),
@@ -7160,7 +6173,7 @@ mod tests {
 
     #[test]
     fn rename_over_clean_open_target_keeps_old_immutable_contents_until_release() {
-        let dir = crate::remote::TestDir::new("v2-rename-over-clean-open-target");
+        let dir = crate::remote::TestDir::new("rename-over-clean-open-target");
         let (source, target) = {
             let mut ztfs = ZeroTrustFs::new("pw", dir.path().to_path_buf());
             ztfs.stop_debounce_thread_for_test();
@@ -7192,12 +6205,9 @@ mod tests {
 
             {
                 let state = ztfs.inner.state.read().unwrap();
-                assert!(ZeroTrustFs::find_child(&state, 1, "target.tmp").is_none());
-                assert_eq!(
-                    ZeroTrustFs::find_child(&state, 1, "target.txt"),
-                    Some(source)
-                );
-                assert!(!state.inodes.contains_key(&target));
+                assert!(state.child(1, "target.tmp").is_none());
+                assert_eq!(state.child(1, "target.txt"), Some(source));
+                assert!(!state.contains(target));
             }
             assert!(
                 ztfs.inner
@@ -7248,12 +6258,9 @@ mod tests {
 
         let reopened = ZeroTrustFs::new("pw", dir.path().to_path_buf());
         let state = reopened.inner.state.read().unwrap();
-        assert!(ZeroTrustFs::find_child(&state, 1, "target.tmp").is_none());
-        assert_eq!(
-            ZeroTrustFs::find_child(&state, 1, "target.txt"),
-            Some(source)
-        );
-        assert!(!state.inodes.contains_key(&target));
+        assert!(state.child(1, "target.tmp").is_none());
+        assert_eq!(state.child(1, "target.txt"), Some(source));
+        assert!(!state.contains(target));
         drop(state);
         assert_eq!(
             reopened.read_inode_range(source, 0, 64).unwrap(),
@@ -7263,7 +6270,7 @@ mod tests {
 
     #[test]
     fn open_unlink_and_rename_refuse_dirty_and_writable_handles_and_reject_orphan_writes() {
-        let dir = crate::remote::TestDir::new("v2-orphan-guards");
+        let dir = crate::remote::TestDir::new("orphan-guards");
         let mut ztfs = ZeroTrustFs::new("pw", dir.path().to_path_buf());
         ztfs.stop_debounce_thread_for_test();
 
@@ -7274,7 +6281,7 @@ mod tests {
         ztfs.flush_state().unwrap();
         ztfs.release_inode(target).unwrap();
 
-        // 1. Dirty open v2 file returns EBUSY on both unlink and overwrite rename.
+        // 1. Dirty open file returns EBUSY on both unlink and overwrite rename.
         ztfs.open_inode(target).unwrap();
         ztfs.write_inode_content(target, 0, b"dirty-unflushed")
             .unwrap();
@@ -7309,7 +6316,7 @@ mod tests {
             Some(libc::EBUSY)
         );
         assert_eq!(
-            ZeroTrustFs::find_child(&ztfs.inner.state.read().unwrap(), 1, "source.txt"),
+            ztfs.inner.state.read().unwrap().child(1, "source.txt"),
             Some(source)
         );
         assert!(ztfs.inner.orphan_inodes.read().unwrap().is_empty());
@@ -7354,14 +6361,7 @@ mod tests {
             .unwrap();
         assert_eq!(updated.perm, 0o600);
         assert_eq!(updated.nlink, 0);
-        assert!(
-            !ztfs
-                .inner
-                .pending_metadata_inodes
-                .lock()
-                .unwrap()
-                .contains(&target)
-        );
+        assert!(!ztfs.inner.state.read().unwrap().has_changed(target));
         assert_eq!(
             ztfs.open_inode(target).unwrap_err().raw_os_error(),
             Some(libc::ENOENT)
@@ -7379,7 +6379,7 @@ mod tests {
     fn rename_over_open_target_rollback_unmount_and_latched_release() {
         use crate::fault::FaultInjectionGuard;
 
-        let dir = crate::remote::TestDir::new("v2-orphan-rollback-unmount");
+        let dir = crate::remote::TestDir::new("orphan-rollback-unmount");
         let (source, target) = {
             let mut ztfs = ZeroTrustFs::new("pw", dir.path().to_path_buf());
             ztfs.stop_debounce_thread_for_test();
@@ -7409,15 +6409,9 @@ mod tests {
             // Rollback must restore target in state and remove any orphan entry.
             {
                 let state = ztfs.inner.state.read().unwrap();
-                assert_eq!(
-                    ZeroTrustFs::find_child(&state, 1, "source.txt"),
-                    Some(source)
-                );
-                assert_eq!(
-                    ZeroTrustFs::find_child(&state, 1, "target.txt"),
-                    Some(target)
-                );
-                assert!(state.inodes.contains_key(&target));
+                assert_eq!(state.child(1, "source.txt"), Some(source));
+                assert_eq!(state.child(1, "target.txt"), Some(target));
+                assert!(state.contains(target));
             }
             assert!(ztfs.inner.orphan_inodes.read().unwrap().is_empty());
             assert_eq!(ztfs.getattr_inode(target).unwrap().nlink, 1);
@@ -7441,12 +6435,9 @@ mod tests {
         reopened.stop_debounce_thread_for_test();
         {
             let state = reopened.inner.state.read().unwrap();
-            assert!(ZeroTrustFs::find_child(&state, 1, "target.txt").is_none());
-            assert!(!state.inodes.contains_key(&target));
-            assert_eq!(
-                ZeroTrustFs::find_child(&state, 1, "source.txt"),
-                Some(source)
-            );
+            assert!(state.child(1, "target.txt").is_none());
+            assert!(!state.contains(target));
+            assert_eq!(state.child(1, "source.txt"), Some(source));
         }
 
         // Release on a persistence-latched mount must still drop the orphan tombstone.
@@ -7543,15 +6534,9 @@ mod tests {
                 .unwrap();
             {
                 let state = ztfs.inner.state.read().unwrap();
-                assert!(ZeroTrustFs::find_child(&state, 1, "source.txt").is_none());
-                assert_eq!(
-                    ZeroTrustFs::find_child(&state, 1, "fresh.txt"),
-                    Some(source)
-                );
-                assert_eq!(
-                    ZeroTrustFs::find_child(&state, 1, "target.txt"),
-                    Some(target)
-                );
+                assert!(state.child(1, "source.txt").is_none());
+                assert_eq!(state.child(1, "fresh.txt"), Some(source));
+                assert_eq!(state.child(1, "target.txt"), Some(target));
             }
             assert_eq!(
                 ztfs.read_inode_range(source, 0, 64).unwrap(),
@@ -7562,7 +6547,9 @@ mod tests {
 
     #[test]
     fn mount_reuses_recovery_validated_object_cache() {
-        let dir = crate::remote::TestDir::new("v2-mount-memoize");
+        let dir = crate::remote::TestDir::new("mount-memoize");
+        // Too long to be stored inside the index record.
+        let payload = |generation: u8| vec![generation; 300];
         {
             let mut ztfs = ZeroTrustFs::new("pw", dir.path().to_path_buf());
             ztfs.stop_debounce_thread_for_test();
@@ -7577,13 +6564,12 @@ mod tests {
                     .unwrap();
             }
             ztfs.open_inode(small).unwrap();
-            ztfs.write_inode_content(small, 0, b"gen-1").unwrap();
+            ztfs.write_inode_content(small, 0, &payload(1)).unwrap();
             ztfs.flush_state().unwrap();
             ztfs.release_inode(big).unwrap();
 
             for gen_num in 2..=6u8 {
-                let payload = format!("gen-{gen_num}");
-                ztfs.write_inode_content(small, 0, payload.as_bytes())
+                ztfs.write_inode_content(small, 0, &payload(gen_num))
                     .unwrap();
                 ztfs.flush_state().unwrap();
             }
@@ -7591,24 +6577,22 @@ mod tests {
         }
 
         // Mounting the 6-generation store runs recovery audit AND startup
-        // snapshot validation. Every unique chunk, tree node, and file root
-        // should be read and decrypted once:
+        // snapshot validation. Every unique object must be read and decrypted
+        // once:
         // - Data: 3 (big.bin) + 6 (small.txt x 6) = 9
-        // - Tree: 1 (big.bin) + 6 (small.txt x 6) = 7
-        // - FileRoot: 1 (big.bin) + 6 (small.txt x 6) = 7
+        // - Tree: 1 (big.bin); the one chunk of small.txt needs no tree node
         let counter = store::ObjectReadCounterGuard::start();
         let mut reopened = ZeroTrustFs::new("pw", dir.path().to_path_buf());
         reopened.stop_debounce_thread_for_test();
         let counts = counter.snapshot();
         assert_eq!(counts.data, 9);
-        assert_eq!(counts.tree, 7);
-        assert_eq!(counts.file_root, 7);
+        assert_eq!(counts.tree, 1);
 
         let small = {
             let state = reopened.inner.state.read().unwrap();
-            ZeroTrustFs::find_child(&state, 1, "small.txt").unwrap()
+            state.child(1, "small.txt").unwrap()
         };
-        assert_eq!(reopened.read_inode_range(small, 0, 16).unwrap(), b"gen-6");
+        assert_eq!(whole_file(&reopened, small), payload(6));
     }
 
     #[cfg(unix)]
@@ -7616,7 +6600,7 @@ mod tests {
     fn overlay_flush_of_16_dirty_chunks_batches_objects_and_sync_barrier() {
         use crate::fault::{DurabilityEvent, FaultInjectionGuard};
 
-        let dir = crate::remote::TestDir::new("v2-batched-16-chunk-flush");
+        let dir = crate::remote::TestDir::new("batched-16-chunk-flush");
         let mut ztfs = ZeroTrustFs::new("pw", dir.path().to_path_buf());
         ztfs.stop_debounce_thread_for_test();
         let ino = add_file(&ztfs, "sixteen.bin");
@@ -7640,14 +6624,12 @@ mod tests {
         let read_counts = reads.snapshot();
         drop(recorder);
 
-        // 16 data + 1 tree + 1 file root = 18 file objects (+ 1 index + 1 generation = 20 total).
         assert_eq!(write_counts.data, 16);
         assert_eq!(write_counts.tree, 1);
-        assert_eq!(write_counts.file_root, 1);
         assert_eq!(write_counts.index, 1);
         assert_eq!(write_counts.generation, 1);
-        assert_eq!(write_counts.total(), 20);
-        assert_eq!(object_count(dir.path()) - objects_before, 20);
+        assert_eq!(write_counts.total(), 19);
+        assert_eq!(object_count(dir.path()) - objects_before, 19);
         assert_eq!(read_counts.data, 0);
 
         let barrier_positions: Vec<usize> = checkpoints
@@ -7655,7 +6637,7 @@ mod tests {
             .enumerate()
             .filter_map(|(idx, cp)| {
                 (cp.event == DurabilityEvent::DirectorySync
-                    && cp.context == "sync deferred v2 objects before generation commit")
+                    && cp.context == "sync deferred objects before commit")
                     .then_some(idx)
             })
             .collect();
@@ -7671,8 +6653,8 @@ mod tests {
                 .iter()
                 .filter(|cp| cp.event == DurabilityEvent::FileSync)
                 .count(),
-            18,
-            "16 data + 1 tree + 1 file root deferred writes must emit 18 FileSyncs before the barrier"
+            19,
+            "every deferred object must emit one FileSync before the barrier"
         );
         assert_eq!(
             before_barrier
@@ -7684,7 +6666,7 @@ mod tests {
         );
         let root_stage_idx = checkpoints
             .iter()
-            .position(|cp| cp.context == "stage authenticated v2 root")
+            .position(|cp| cp.context == "stage authenticated root")
             .expect("root staging checkpoint must follow the barrier");
         assert!(
             barrier_idx < root_stage_idx,
@@ -7709,23 +6691,21 @@ mod tests {
 
         assert_eq!(update_writes.data, 16);
         assert_eq!(update_writes.tree, 1);
-        assert_eq!(update_writes.file_root, 1);
         assert_eq!(update_writes.index, 1);
         assert_eq!(update_writes.generation, 1);
-        assert_eq!(update_writes.total(), 20);
-        assert_eq!(object_count(dir.path()) - objects_before, 20);
+        assert_eq!(update_writes.total(), 19);
+        assert_eq!(object_count(dir.path()) - objects_before, 19);
         assert_eq!(
             update_reads.data, 0,
             "batched flush must use overlay bytes directly without re-reading base chunks"
         );
         assert_eq!(update_reads.tree, 1);
-        assert_eq!(update_reads.file_root, 1);
 
         let update_barrier_idx = update_checkpoints
             .iter()
             .position(|cp| {
                 cp.event == DurabilityEvent::DirectorySync
-                    && cp.context == "sync deferred v2 objects before generation commit"
+                    && cp.context == "sync deferred objects before commit"
             })
             .expect("overwrite flush must emit the single deferred-objects barrier");
         assert_eq!(
@@ -7733,7 +6713,7 @@ mod tests {
                 .iter()
                 .filter(|cp| cp.event == DurabilityEvent::FileSync)
                 .count(),
-            18
+            19
         );
         assert_eq!(
             update_checkpoints[..update_barrier_idx]
@@ -7744,9 +6724,15 @@ mod tests {
         );
 
         // 3. Rewriting all 16 chunks with identical bytes produces zero new file objects
-        //    and reuses the exact same encoded file root.
-        let root_before_noop = ztfs.inner.state.read().unwrap().inodes[&ino]
-            .disk_filename
+        //    and keeps the exact same content reference.
+        let content_before_noop = ztfs
+            .inner
+            .state
+            .read()
+            .unwrap()
+            .get(ino)
+            .unwrap()
+            .content
             .clone();
         for chunk in 0..DIRTY_CHUNK_LIMIT {
             let offset = chunk as u64 * store::CHUNK_SIZE as u64;
@@ -7754,25 +6740,21 @@ mod tests {
                 .unwrap();
         }
         writes.reset();
-        let recorder = FaultInjectionGuard::record();
         ztfs.fsync_inode(ino).unwrap();
-        let noop_checkpoints = recorder.checkpoints();
         let noop_writes = writes.snapshot();
-        drop(recorder);
-
-        assert_eq!(noop_writes.data, 0);
-        assert_eq!(noop_writes.tree, 0);
-        assert_eq!(noop_writes.file_root, 0);
         assert_eq!(
-            ztfs.inner.state.read().unwrap().inodes[&ino].disk_filename,
-            root_before_noop,
-            "identical rewrite of all 16 chunks must reuse the existing file root"
+            (
+                noop_writes.index,
+                noop_writes.generation,
+                noop_writes.total()
+            ),
+            (1, 1, 2),
+            "an identical rewrite of all 16 chunks may only store the new times"
         );
-        assert!(
-            !noop_checkpoints
-                .iter()
-                .any(|cp| cp.context == "sync deferred v2 objects before generation commit"),
-            "no-op file flush writes no deferred objects and needs no objects-directory barrier"
+        assert_eq!(
+            ztfs.inner.state.read().unwrap().get(ino).unwrap().content,
+            content_before_noop,
+            "an identical rewrite must keep the existing content"
         );
 
         // 4. Shrink then rewrite identical prefix on the shrunk boundary chunk must still
@@ -7811,7 +6793,7 @@ mod tests {
     fn overlay_flush_crash_before_barrier_recovers_old_and_gc_handles_orphans() {
         use crate::fault::{DurabilityCheckpoint, DurabilityEvent, FaultInjectionGuard};
 
-        let root_dir = crate::remote::TestDir::new("v2-pre-barrier-crash");
+        let root_dir = crate::remote::TestDir::new("pre-barrier-crash");
         let baseline = root_dir.path().join("baseline");
         let ino;
         {
@@ -7830,19 +6812,19 @@ mod tests {
         let fault_cases = [
             (
                 "mid-data-fsync",
-                DurabilityCheckpoint::new(DurabilityEvent::FileSync, "publish immutable v2 object"),
+                DurabilityCheckpoint::new(DurabilityEvent::FileSync, "publish immutable object"),
                 8usize,
             ),
             (
-                "file-root-fsync",
-                DurabilityCheckpoint::new(DurabilityEvent::FileSync, "publish immutable v2 object"),
+                "index-page-fsync",
+                DurabilityCheckpoint::new(DurabilityEvent::FileSync, "publish immutable object"),
                 18usize,
             ),
             (
                 "objects-barrier",
                 DurabilityCheckpoint::new(
                     DurabilityEvent::DirectorySync,
-                    "sync deferred v2 objects before generation commit",
+                    "sync deferred objects before commit",
                 ),
                 1usize,
             ),
@@ -7873,7 +6855,7 @@ mod tests {
             let objects_dir = crashed
                 .join(store::OBJECT_DIRECTORY)
                 .join(store::OBJECTS_DIRECTORY);
-            let torn_name = "deadbeefdeadbeefdeadbeefdeadbeef.z2";
+            let torn_name = "deadbeefdeadbeefdeadbeefdeadbeef.z3";
             fs::write(objects_dir.join(torn_name), b"torn-deferred-bytes").unwrap();
 
             // Reopen must recover the exact old generation untouched.
@@ -7916,7 +6898,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn mount_read_cache_eliminates_sequential_read_amplification() {
-        let dir = crate::remote::TestDir::new("v2-mount-read-cache");
+        let dir = crate::remote::TestDir::new("mount-read-cache");
         let payload: Vec<u8> = (0..store::CHUNK_SIZE)
             .map(|i| ((i.wrapping_mul(73) ^ (i >> 7)) & 0xff) as u8)
             .collect();
@@ -7935,8 +6917,13 @@ mod tests {
         // the mount's NamespacePin and read_cache.
         let mut reopened = ZeroTrustFs::new("pw", dir.path().to_path_buf());
         reopened.stop_debounce_thread_for_test();
-        let ino =
-            ZeroTrustFs::find_child(&reopened.inner.state.read().unwrap(), 1, "chunk.bin").unwrap();
+        let ino = reopened
+            .inner
+            .state
+            .read()
+            .unwrap()
+            .child(1, "chunk.bin")
+            .unwrap();
 
         let slice_len = 128 * 1024;
         let slices = store::CHUNK_SIZE / slice_len;
@@ -7953,20 +6940,14 @@ mod tests {
             counts.data, 1,
             "32 x 128 KiB reads of one 4 MiB chunk must authenticate only 1 data object"
         );
-        assert_eq!(counts.tree, 1);
-        assert_eq!(counts.file_root, 1);
-        assert_eq!(reopened.inner.read_cache.counts(), (1, 1, 1));
+        assert_eq!(counts.tree, 0, "one chunk needs no tree node");
+        assert_eq!(reopened.inner.read_cache.counts(), (1, 0));
 
         // Clean read-only open file unlinked into orphan_inodes also serves from
         // the same immutable read cache without re-reading disk.
         let fh = reopened.open_inode_with_mode(ino, false).unwrap();
         reopened.unlink_name(1, "chunk.bin").unwrap();
-        reopened
-            .inner
-            .state
-            .read()
-            .unwrap()
-            .assert_child_names_consistent();
+        reopened.inner.state.read().unwrap().assert_consistent();
         counter.reset();
         let orphan_tail = reopened
             .read_inode_range(ino, (store::CHUNK_SIZE - 64) as u64, 64)
@@ -8000,29 +6981,6 @@ mod tests {
         reopened.release_inode_handle(new_ino, new_fh).unwrap();
     }
 
-    #[test]
-    fn child_name_key_hash_matches_owned_tuple() {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-
-        fn hash_of<T: Hash + ?Sized>(value: &T) -> u64 {
-            let mut hasher = DefaultHasher::new();
-            value.hash(&mut hasher);
-            hasher.finish()
-        }
-
-        for (parent, name) in [
-            (1u64, ""),
-            (1, "alpha.txt"),
-            (42, "nested-file-with-unicode-λ.bin"),
-            (u64::MAX, "edge"),
-        ] {
-            let owned = (parent, name.to_string());
-            let borrowed: &dyn ChildNameKey = &(parent, name);
-            assert_eq!(hash_of(&owned), hash_of(borrowed));
-        }
-    }
-
     #[cfg(unix)]
     #[test]
     fn child_name_index_consistent_across_mutations_rollbacks_orphans_and_fast_forward() {
@@ -8030,15 +6988,11 @@ mod tests {
 
         let owner = fuser::Owner { uid: 501, gid: 20 };
         let assert_consistent = |ztfs: &ZeroTrustFs| {
-            ztfs.inner
-                .state
-                .read()
-                .unwrap()
-                .assert_child_names_consistent();
+            ztfs.inner.state.read().unwrap().assert_consistent();
         };
 
-        // --- V2 store: create, mknod, mkdir, rename, overwrite, orphan, unlink, rmdir, rollback, reopen ---
-        let dir = crate::remote::TestDir::new("child-name-index-v2");
+        // --- create, mknod, mkdir, rename, overwrite, orphan, unlink, rmdir, rollback, reopen ---
+        let dir = crate::remote::TestDir::new("child-name-index");
         {
             let mut ztfs = ZeroTrustFs::new("pw", dir.path().to_path_buf());
             ztfs.stop_debounce_thread_for_test();
@@ -8050,7 +7004,7 @@ mod tests {
                 .unwrap();
             assert_consistent(&ztfs);
             assert_eq!(
-                ZeroTrustFs::find_child(&ztfs.inner.state.read().unwrap(), 1, "created.txt"),
+                ztfs.inner.state.read().unwrap().child(1, "created.txt"),
                 Some(f1)
             );
             assert_eq!(
@@ -8068,7 +7022,7 @@ mod tests {
             let (f2, _) = ztfs.mknod_name(1, "mknod.txt", 0o600, owner).unwrap();
             assert_consistent(&ztfs);
             assert_eq!(
-                ZeroTrustFs::find_child(&ztfs.inner.state.read().unwrap(), 1, "mknod.txt"),
+                ztfs.inner.state.read().unwrap().child(1, "mknod.txt"),
                 Some(f2)
             );
             assert_eq!(
@@ -8086,11 +7040,11 @@ mod tests {
             assert_consistent(&ztfs);
             assert_ne!(nested, f1);
             assert_eq!(
-                ZeroTrustFs::find_child(&ztfs.inner.state.read().unwrap(), 1, "created.txt"),
+                ztfs.inner.state.read().unwrap().child(1, "created.txt"),
                 Some(f1)
             );
             assert_eq!(
-                ZeroTrustFs::find_child(&ztfs.inner.state.read().unwrap(), dir_a, "created.txt"),
+                ztfs.inner.state.read().unwrap().child(dir_a, "created.txt"),
                 Some(nested)
             );
 
@@ -8106,11 +7060,11 @@ mod tests {
                 .unwrap();
             assert_consistent(&ztfs);
             assert_eq!(
-                ZeroTrustFs::find_child(&ztfs.inner.state.read().unwrap(), dir_a, "created.txt"),
+                ztfs.inner.state.read().unwrap().child(dir_a, "created.txt"),
                 None
             );
             assert_eq!(
-                ZeroTrustFs::find_child(&ztfs.inner.state.read().unwrap(), dir_a, "moved.txt"),
+                ztfs.inner.state.read().unwrap().child(dir_a, "moved.txt"),
                 Some(nested)
             );
 
@@ -8118,34 +7072,31 @@ mod tests {
                 .unwrap();
             assert_consistent(&ztfs);
             assert_eq!(
-                ZeroTrustFs::find_child(&ztfs.inner.state.read().unwrap(), dir_a, "moved.txt"),
+                ztfs.inner.state.read().unwrap().child(dir_a, "moved.txt"),
                 None
             );
             assert_eq!(
-                ZeroTrustFs::find_child(&ztfs.inner.state.read().unwrap(), dir_b, "in_b.txt"),
+                ztfs.inner.state.read().unwrap().child(dir_b, "in_b.txt"),
                 Some(nested)
             );
 
             // Empty dir_a can now be removed via rmdir_name.
             ztfs.rmdir_name(1, "dir_a").unwrap();
             assert_consistent(&ztfs);
-            assert_eq!(
-                ZeroTrustFs::find_child(&ztfs.inner.state.read().unwrap(), 1, "dir_a"),
-                None
-            );
+            assert_eq!(ztfs.inner.state.read().unwrap().child(1, "dir_a"), None);
 
             // Clean open-file orphaning via unlink_name, replacement creation, and orphan release.
             let orphan_fh = ztfs.open_inode_with_mode(f1, false).unwrap();
             ztfs.unlink_name(1, "created.txt").unwrap();
             assert_consistent(&ztfs);
             assert_eq!(
-                ZeroTrustFs::find_child(&ztfs.inner.state.read().unwrap(), 1, "created.txt"),
+                ztfs.inner.state.read().unwrap().child(1, "created.txt"),
                 None
             );
             let (f1_new, _) = ztfs.mknod_name(1, "created.txt", 0o600, owner).unwrap();
             assert_consistent(&ztfs);
             assert_eq!(
-                ZeroTrustFs::find_child(&ztfs.inner.state.read().unwrap(), 1, "created.txt"),
+                ztfs.inner.state.read().unwrap().child(1, "created.txt"),
                 Some(f1_new)
             );
             assert_eq!(ztfs.read_inode_range(f1, 0, 16).unwrap(), b"first");
@@ -8160,11 +7111,8 @@ mod tests {
             assert_consistent(&ztfs);
             {
                 let state = ztfs.inner.state.read().unwrap();
-                assert_eq!(ZeroTrustFs::find_child(&state, 1, "mknod.txt"), Some(f2));
-                assert_eq!(
-                    ZeroTrustFs::find_child(&state, 1, "created.txt"),
-                    Some(f1_new)
-                );
+                assert_eq!(state.child(1, "mknod.txt"), Some(f2));
+                assert_eq!(state.child(1, "created.txt"), Some(f1_new));
             }
 
             // Succeed overwrite-rename and verify updated index.
@@ -8172,25 +7120,25 @@ mod tests {
             assert_consistent(&ztfs);
             {
                 let state = ztfs.inner.state.read().unwrap();
-                assert_eq!(ZeroTrustFs::find_child(&state, 1, "mknod.txt"), None);
-                assert_eq!(ZeroTrustFs::find_child(&state, 1, "created.txt"), Some(f2));
+                assert_eq!(state.child(1, "mknod.txt"), None);
+                assert_eq!(state.child(1, "created.txt"), Some(f2));
             }
             ztfs.flush_state().unwrap();
         }
 
-        // Reopen V2 store and confirm child_names is rebuilt from on-disk index JSON.
+        // Reopen the store: the directory lists are rebuilt from the index pages.
         {
             let mut reopened = ZeroTrustFs::new("pw", dir.path().to_path_buf());
             reopened.stop_debounce_thread_for_test();
             assert_consistent(&reopened);
             let state = reopened.inner.state.read().unwrap();
-            assert!(ZeroTrustFs::find_child(&state, 1, "created.txt").is_some());
-            assert!(ZeroTrustFs::find_child(&state, 1, "mknod.txt").is_none());
-            let dir_b = ZeroTrustFs::find_child(&state, 1, "dir_b").unwrap();
-            assert!(ZeroTrustFs::find_child(&state, dir_b, "in_b.txt").is_some());
+            assert!(state.child(1, "created.txt").is_some());
+            assert!(state.child(1, "mknod.txt").is_none());
+            let dir_b = state.child(1, "dir_b").unwrap();
+            assert!(state.child(dir_b, "in_b.txt").is_some());
         }
 
-        // --- V2 remote fast-forward: fast_forward_pinned + store::load_with_pin rebuild child_names ---
+        // --- a remote fast-forward rebuilds them too ---
         let ff_source = crate::remote::TestDir::new("child-name-index-ff-src");
         let ff_target = crate::remote::TestDir::new("child-name-index-ff-dst");
         {
@@ -8236,36 +7184,31 @@ mod tests {
                 fs::copy(entry.path(), dst).unwrap();
             }
         }
-        let (kdf, kdf_fp) = crate::crypto::load_kdf_with_fingerprint(ff_target.path())
+        let key = crate::crypto::load_key_file(ff_target.path())
             .unwrap()
+            .unwrap()
+            .file
+            .unlock("pw")
             .unwrap();
-        let key = crate::crypto::try_derive_key("pw", &kdf).unwrap();
-        let pin = store::NamespacePin::capture(ff_target.path()).unwrap();
-        let (_, current_state) = store::load_with_pin(ff_target.path(), &key, &pin).unwrap();
-        let (_, target_state) = store::load(ff_source.path(), &key).unwrap();
-        store::fast_forward_pinned(
-            ff_target.path(),
-            &key,
-            &current_state,
-            target_state.generation,
-            &kdf_fp,
-            &pin,
-            store::ChildFiles::Validate,
-        )
+        let target = load(ff_source.path(), &key).unwrap().1.generation;
+        let loaded_index = with_objects(ff_target.path(), &key, |objects| {
+            let (_, current) = store::load(objects)?;
+            store::fast_forward(objects, &current, target, store::ChildFiles::Validate)
+                .map_err(|failure| failure.error)?;
+            Ok(store::load(objects)?.0)
+        })
         .unwrap();
-
-        let (loaded_index, _) = store::load_with_pin(ff_target.path(), &key, &pin).unwrap();
-        loaded_index.assert_child_names_consistent();
-        assert_eq!(ZeroTrustFs::find_child(&loaded_index, 1, "gen1.txt"), None);
-        assert!(ZeroTrustFs::find_child(&loaded_index, 1, "gen2.txt").is_some());
+        loaded_index.assert_consistent();
+        assert_eq!(loaded_index.child(1, "gen1.txt"), None);
+        assert!(loaded_index.child(1, "gen2.txt").is_some());
 
         let mut mounted_target = ZeroTrustFs::new("pw", ff_target.path().to_path_buf());
         mounted_target.stop_debounce_thread_for_test();
         assert_consistent(&mounted_target);
         {
             let state = mounted_target.inner.state.read().unwrap();
-            assert_eq!(ZeroTrustFs::find_child(&state, 1, "gen1.txt"), None);
-            assert!(ZeroTrustFs::find_child(&state, 1, "gen2.txt").is_some());
+            assert_eq!(state.child(1, "gen1.txt"), None);
+            assert!(state.child(1, "gen2.txt").is_some());
         }
     }
 
@@ -8288,15 +7231,15 @@ mod tests {
         let create_elapsed = create_start.elapsed();
 
         let state = ztfs.inner.state.read().unwrap();
-        state.assert_child_names_consistent();
+        state.assert_consistent();
 
         let lookup_start = Instant::now();
         for (name, ino) in &expected {
-            assert_eq!(ZeroTrustFs::find_child(&state, 1, name), Some(*ino));
+            assert_eq!(state.child(1, name), Some(*ino));
         }
         for i in 0..1_000 {
             let missing = format!("missing-{i:05}.txt");
-            assert_eq!(ZeroTrustFs::find_child(&state, 1, &missing), None);
+            assert_eq!(state.child(1, &missing), None);
         }
         let lookup_elapsed = lookup_start.elapsed();
 
@@ -8307,14 +7250,14 @@ mod tests {
         let mut hits = 0usize;
         let head_start = Instant::now();
         for _ in 0..1_000 {
-            if ZeroTrustFs::find_child(&state, 1, head_name).is_some() {
+            if state.child(1, head_name).is_some() {
                 hits += 1;
             }
         }
         let head_elapsed = head_start.elapsed();
         let tail_start = Instant::now();
         for _ in 0..1_000 {
-            if ZeroTrustFs::find_child(&state, 1, tail_name).is_some() {
+            if state.child(1, tail_name).is_some() {
                 hits += 1;
             }
         }
@@ -8330,58 +7273,6 @@ mod tests {
             lookup_elapsed.as_secs_f64() * 1000.0,
             head_elapsed.as_secs_f64() * 1000.0,
             tail_elapsed.as_secs_f64() * 1000.0,
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[ignore = "micro-benchmark for 50,000-entry directory find_child lookup (run with --release -- --ignored --nocapture)"]
-    fn bench_find_child_50k_entries() {
-        const COUNT: usize = 50_000;
-        let dir = crate::remote::TestDir::new("bench-find-child-50k");
-        let mut ztfs = ZeroTrustFs::new("pw", dir.path().to_path_buf());
-        ztfs.stop_debounce_thread_for_test();
-        let owner = fuser::Owner { uid: 501, gid: 20 };
-
-        let mut names = Vec::with_capacity(COUNT);
-        let create_start = Instant::now();
-        for i in 0..COUNT {
-            let name = format!("file-{i:06}.dat");
-            let (ino, _) = ztfs.mknod_name(1, &name, 0o600, owner).unwrap();
-            names.push((name, ino));
-        }
-        let create_ms = create_start.elapsed().as_secs_f64() * 1000.0;
-
-        let state = ztfs.inner.state.read().unwrap();
-        state.assert_child_names_consistent();
-
-        let indexed_start = Instant::now();
-        for (name, ino) in &names {
-            assert_eq!(ZeroTrustFs::find_child(&state, 1, name), Some(*ino));
-        }
-        let indexed_ms = indexed_start.elapsed().as_secs_f64() * 1000.0;
-
-        // Measure a bounded 2,000-entry sample of linear scan on the same
-        // 50,000-entry directory and extrapolate for comparison without taking
-        // tens of seconds in debug mode.
-        let sample = 2_000usize;
-        let linear_start = Instant::now();
-        for (name, ino) in names.iter().step_by(COUNT / sample) {
-            let found = state
-                .children
-                .get(&1)
-                .unwrap()
-                .iter()
-                .find(|c| c.name == *name)
-                .map(|c| c.inode);
-            assert_eq!(found, Some(*ino));
-        }
-        let linear_sample_ms = linear_start.elapsed().as_secs_f64() * 1000.0;
-        let linear_est_50k_ms = linear_sample_ms * (COUNT as f64 / sample as f64);
-
-        eprintln!(
-            "bench_find_child_50k_entries: create_50k={create_ms:.1} ms, indexed_50k_lookups={indexed_ms:.2} ms, linear_scan_50k_est={linear_est_50k_ms:.1} ms (speedup={:.1}x)",
-            linear_est_50k_ms / indexed_ms.max(0.001)
         );
     }
 }

@@ -152,7 +152,7 @@ fn push_bootstrap_pull_status_and_verify_run_through_execute() {
 
     let verified = run_command(&env, Action::Verify { full: true }, &base, &replica_state).unwrap();
     assert!(verified.healthy, "{verified:?}");
-    let replica = Store::open(dir, origin.key);
+    let replica = Store::open(dir, &origin.key);
     assert_eq!(replica.contents(), origin.contents());
 }
 
@@ -240,7 +240,7 @@ fn an_interrupted_first_pull_resumes_through_execute() {
     env.fake.overwrite(&pack.id, &pack.content);
     let resumed = run_command(&env, Action::Pull, &base, &state).unwrap();
     assert!(resumed.lines[0].starts_with("new replica"), "{resumed:?}");
-    let replica = Store::open(dir, origin.key);
+    let replica = Store::open(dir, &origin.key);
     assert_eq!(replica.contents(), origin.contents());
 }
 

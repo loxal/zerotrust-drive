@@ -3,7 +3,7 @@
 //! A service instance that can never start must not be restarted forever.
 //!
 //! Runs the shipped binary the way `zdrive service run` execs it, against a
-//! copy of the committed v2 format fixture with a wrong passphrase. The
+//! copy of the committed v3 format fixture with a wrong passphrase. The
 //! passphrase is checked before anything is mounted, so this needs no FUSE.
 
 use std::fs;
@@ -22,7 +22,7 @@ impl Sandbox {
         ));
         let _ = fs::remove_dir_all(&root);
         copy_tree(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/format/v2"),
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/format/v3"),
             &root.join("store"),
         );
         fs::create_dir_all(root.join("home")).unwrap();
@@ -99,10 +99,7 @@ fn a_service_with_a_wrong_passphrase_is_refused_and_recorded() {
     assert!(stderr.contains("refused (passphrase)"), "{stderr}");
     // The drive runs relative to its store; the refusal names the store.
     let store = fs::canonicalize(sandbox.0.join("store")).unwrap();
-    let message = format!(
-        "wrong passphrase: it does not open the root of {}",
-        store.display()
-    );
+    let message = format!("wrong passphrase: it does not open {}", store.display());
     assert!(stderr.contains(&message), "{stderr}");
 
     let record = fs::read_to_string(sandbox.record()).unwrap();

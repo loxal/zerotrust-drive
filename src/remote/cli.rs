@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
 
 //! `zdrive remote ...`: authorize a Google Drive folder, then replicate the
-//! local encrypted v2 store to it and back. Google only receives ciphertext.
+//! local encrypted store to it and back. Google only receives ciphertext.
 //!
 //! The shell here resolves paths, takes the drive-operation lock, reads the
 //! passphrase and builds the client; [`execute`] runs one command against an
@@ -11,9 +11,9 @@ use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
 
-use crate::crypto::{KdfParams, RecoveryFingerprint, load_kdf_with_fingerprint, try_derive_key};
+use crate::crypto::{KdfParams, KeyFile, StoreKey, StoredKeyFile, UnlockError, load_key_file};
 use crate::prompt::{self, PassphraseSource, SecretReader, TerminalReader};
-use crate::store::{self, NamespacePin, replica};
+use crate::store::{self, NamespacePin};
 
 use super::config::{
     self, ClientKind, Issuer, Paths, RemoteConfig, RemoteMode, RemoteName, RemoteProviderKind,
@@ -164,7 +164,7 @@ pub(crate) struct StoreArgs {
     #[arg(long)]
     pub(crate) remote: String,
 
-    /// Local encrypted v2 store. Keep it outside folders that a desktop sync
+    /// Local encrypted store. Keep it outside folders that a desktop sync
     /// client uploads; the API replication replaces that client
     #[arg(long)]
     pub(crate) encrypted_dir: PathBuf,
@@ -190,7 +190,7 @@ pub(crate) struct GcArgs {
     #[arg(long)]
     pub(crate) remote: String,
 
-    /// Optional local encrypted v2 store (read-only metadata/repack cache)
+    /// Optional local encrypted store (read-only metadata/repack cache)
     #[arg(long)]
     pub(crate) encrypted_dir: Option<PathBuf>,
 
@@ -973,7 +973,7 @@ fn authorize_yandex(
 ) -> Result<Authorized, String> {
     if args.plain || args.mirror {
         return Err(
-            "Yandex Disk remotes support encrypted v2 stores only (--plain and --mirror are Google Drive only)"
+            "Yandex Disk remotes support encrypted stores only (--plain and --mirror are Google Drive only)"
                 .to_string(),
         );
     }
@@ -1357,6 +1357,57 @@ fn admit(
     }
 }
 
+/// A local store that its passphrase opened and crash recovery finished.
+struct OpenedStore {
+    key: StoreKey,
+    /// Exact `_kdf.json` bytes that gave the key.
+    kdf_bytes: Vec<u8>,
+    pin: NamespacePin,
+}
+
+impl OpenedStore {
+    fn open(base: &Path, display: &str, passphrase: &str) -> Result<Self, RemoteError> {
+        let StoredKeyFile { file, bytes } = load_key_file(base)
+            .map_err(RemoteError::Local)?
+            .ok_or_else(|| RemoteError::Local(format!("{display} has a root but no _kdf.json")))?;
+        let key = file.unlock(passphrase).map_err(|error| match error {
+            UnlockError::WrongPassphrase => {
+                RemoteError::Auth(format!("wrong passphrase: it does not open {display}"))
+            }
+            UnlockError::Failed(message) => RemoteError::Local(message),
+        })?;
+        let pin = NamespacePin::capture(base)?;
+        let objects = store::Objects {
+            base_path: base,
+            key: &key,
+            pin: &pin,
+        };
+        store::recover(objects, &mut store::Validation::default())?;
+        Ok(Self {
+            key,
+            kdf_bytes: bytes,
+            pin,
+        })
+    }
+}
+
+/// The key of a remote store whose key file is `bytes`.
+pub(crate) fn unlock_remote(bytes: &[u8], passphrase: &str) -> Result<StoreKey, RemoteError> {
+    KeyFile::parse(bytes)
+        .map_err(|error| {
+            RemoteError::Integrity(format!("the remote _kdf.json is malformed: {error}"))
+        })?
+        .unlock(passphrase)
+        .map_err(|error| match error {
+            UnlockError::WrongPassphrase => RemoteError::Auth(
+                "wrong passphrase: it does not open the store on the remote".to_string(),
+            ),
+            UnlockError::Failed(message) => {
+                RemoteError::Integrity(format!("the remote _kdf.json is unusable: {message}"))
+            }
+        })
+}
+
 /// Runs one admitted command with the drive-operation lock held.
 pub(crate) fn execute(
     action: Action,
@@ -1373,35 +1424,12 @@ pub(crate) fn execute(
         }
         return bootstrap(remote, base, display, passphrase, state_dir);
     }
-    let (kdf, fingerprint) = load_kdf_with_fingerprint(base)
-        .map_err(RemoteError::Local)?
-        .ok_or_else(|| RemoteError::Local(format!("{display} has a root but no _kdf.json")))?;
-    // The exact bytes the fingerprint authenticated, not a second read.
-    let kdf_bytes = match &fingerprint {
-        RecoveryFingerprint::Exact { bytes } => bytes.clone(),
-        RecoveryFingerprint::Ciphertext { .. } => {
-            return Err(RemoteError::Local(
-                "_kdf.json has an unexpected fingerprint kind".to_string(),
-            ));
-        }
-    };
-    let key = try_derive_key(passphrase, &kdf).map_err(RemoteError::Local)?;
-    let root = replica::read_root_bytes(base)?
-        .ok_or_else(|| RemoteError::Local(format!("{display} lost its root")))?;
-    replica::decode_root(&key, &root).map_err(|_| {
-        RemoteError::Auth(format!(
-            "wrong passphrase: it does not open the root of {display}"
-        ))
-    })?;
-    let pin = NamespacePin::capture(base)?;
-    let mut validated_objects = store::ValidatedObjectCache::new();
-    store::recover_with_namespace_pin(base, &key, &fingerprint, &pin, &mut validated_objects)?;
+    let opened = OpenedStore::open(base, display, passphrase)?;
     let local = LocalStore {
         base,
-        key: &key,
-        kdf_bytes: &kdf_bytes,
-        kdf_fingerprint: &fingerprint,
-        pin: &pin,
+        key: &opened.key,
+        kdf_bytes: &opened.kdf_bytes,
+        pin: &opened.pin,
         display,
     };
     let mut state = RemoteState::open(state_dir, remote.folder_id)?;
@@ -1423,12 +1451,7 @@ fn bootstrap(
     state_dir: &Path,
 ) -> Result<Summary, RemoteError> {
     let remote_kdf = sync::remote_kdf(remote)?;
-    let kdf: KdfParams = serde_json::from_slice(&remote_kdf.bytes).map_err(|error| {
-        RemoteError::Integrity(format!("the remote _kdf.json is malformed: {error}"))
-    })?;
-    let key = try_derive_key(passphrase, &kdf).map_err(|error| {
-        RemoteError::Integrity(format!("the remote _kdf.json is unusable: {error}"))
-    })?;
+    let key = unlock_remote(&remote_kdf.bytes, passphrase)?;
     let mut state = RemoteState::open(state_dir, remote.folder_id)?;
     let report = sync::bootstrap(remote, base, display, &key, &remote_kdf, &mut state)?;
     Ok(pull_summary(&report))
@@ -1610,7 +1633,7 @@ pub(crate) fn gc_command(
     let config = RemoteConfig::load(&paths, &name).map_err(|error| error.to_string())?;
     if config.mode != RemoteMode::Encrypted {
         return Err(format!(
-            "remote {name} stores plain files; `zdrive remote gc` applies to encrypted v2 remotes only"
+            "remote {name} stores plain files; `zdrive remote gc` applies to encrypted remotes only"
         ));
     }
 
@@ -1651,7 +1674,7 @@ pub(crate) fn gc_command(
         let kind = inspect_store(base, &display)?;
         if kind != StoreKind::Ready {
             return Err(format!(
-                "{display} is not an initialized v2 store; omit --encrypted-dir or pass a v2 replica"
+                "{display} is not an initialized store; omit --encrypted-dir or pass a replica"
             ));
         }
         let state_dir = replica_state(&paths, &name, &canonical)?;
@@ -1689,7 +1712,7 @@ pub(crate) fn gc_command(
 }
 
 /// Runs `zdrive remote gc` against an injected [`Remote`], with or without a
-/// local v2 store hint. Used by `gc_command` and hermetic CLI tests.
+/// local store hint. Used by `gc_command` and hermetic CLI tests.
 pub(crate) fn execute_gc(
     remote_name: &str,
     remote: &Remote<'_>,
@@ -1700,47 +1723,24 @@ pub(crate) fn execute_gc(
 ) -> Result<Summary, RemoteError> {
     options.validate().map_err(RemoteError::Local)?;
     let report = if let Some((base, display, state_dir)) = local_store {
-        let (kdf, fingerprint) = load_kdf_with_fingerprint(base)
-            .map_err(RemoteError::Local)?
-            .ok_or_else(|| RemoteError::Local(format!("{display} has a root but no _kdf.json")))?;
-        let kdf_bytes = match &fingerprint {
-            RecoveryFingerprint::Exact { bytes } => bytes.clone(),
-            RecoveryFingerprint::Ciphertext { .. } => {
-                return Err(RemoteError::Local(
-                    "_kdf.json has an unexpected fingerprint kind".to_string(),
-                ));
-            }
-        };
-        let key = try_derive_key(passphrase, &kdf).map_err(RemoteError::Local)?;
-        let root = replica::read_root_bytes(base)?
-            .ok_or_else(|| RemoteError::Local(format!("{display} lost its root")))?;
-        replica::decode_root(&key, &root).map_err(|_| {
-            RemoteError::Auth(format!(
-                "wrong passphrase: it does not open the root of {display}"
-            ))
-        })?;
-        let pin = NamespacePin::capture(base)?;
-        let mut validated_objects = store::ValidatedObjectCache::new();
-        store::recover_with_namespace_pin(base, &key, &fingerprint, &pin, &mut validated_objects)?;
+        let opened = OpenedStore::open(base, display, passphrase)?;
         let mut replica_state = RemoteState::open(state_dir, remote.folder_id)?;
-        let expected_kdf_md5 = super::md5_bytes(&kdf_bytes);
+        let expected_kdf_md5 = super::md5_bytes(&opened.kdf_bytes);
         gc::run(
             remote,
-            &key,
+            &opened.key,
             &expected_kdf_md5,
             remote_dir,
-            Some(LocalHint { base, pin: &pin }),
+            Some(LocalHint {
+                base,
+                pin: &opened.pin,
+            }),
             Some(&mut replica_state),
             options,
         )?
     } else {
         let remote_kdf = sync::remote_kdf(remote)?;
-        let kdf: KdfParams = serde_json::from_slice(&remote_kdf.bytes).map_err(|error| {
-            RemoteError::Integrity(format!("the remote _kdf.json is malformed: {error}"))
-        })?;
-        let key = try_derive_key(passphrase, &kdf).map_err(|error| {
-            RemoteError::Integrity(format!("the remote _kdf.json is unusable: {error}"))
-        })?;
+        let key = unlock_remote(&remote_kdf.bytes, passphrase)?;
         let expected_kdf_md5 = super::md5_bytes(&remote_kdf.bytes);
         gc::run(
             remote,

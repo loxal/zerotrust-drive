@@ -2,9 +2,11 @@
 
 //! Key derivation + authenticated encryption for the encrypted store.
 //!
-//! The key comes from the passphrase through Argon2id with a random salt per
-//! store, recorded in `_kdf.json`. Argon2id is memory-hard, so guessing a
-//! passphrase against files copied from cloud storage stays expensive.
+//! A random data key encrypts every object of a store. It is kept in
+//! `_kdf.json`, locked with a key that comes from the passphrase through
+//! Argon2id with a random salt, so changing the passphrase rewrites only that
+//! file. Argon2id is memory-hard, so guessing a passphrase against files copied
+//! from cloud storage stays expensive.
 //!
 //! Every ciphertext uses XChaCha20-Poly1305 with a random 24-byte nonce. One
 //! long-lived key encrypts all objects of a store, and a repeated nonce would
@@ -18,11 +20,18 @@ use chacha20poly1305::{
     aead::{Aead, AeadInOut, KeyInit, Payload},
 };
 use serde::{Deserialize, Serialize};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Format version recorded in `_kdf.json`.
+/// Version of [`KdfParams`] where they are stored on their own, beside a saved
+/// sign-in.
 pub const FORMAT_VERSION: u32 = 1;
+
+/// Version of `_kdf.json`. Version 1 belongs to stores from before 0.28.
+pub(crate) const KEY_FILE_VERSION: u32 = 2;
+
+/// Associated data of the locked data key, before the values it covers.
+const DATA_KEY_AAD: &[u8] = b"zerotrust-drive\0v3\0data-key\0";
 
 /// Argon2id salt length. 16 bytes is well above Argon2's 8-byte
 /// minimum and matches common practice.
@@ -48,18 +57,11 @@ const TAG_LEN: usize = 16;
 /// Bytes added to each plaintext: 24-byte nonce + 16-byte tag.
 pub(crate) const CIPHERTEXT_OVERHEAD: u64 = (XNONCE_LEN + TAG_LEN) as u64;
 
-/// `_kdf.json` is tiny. This bound prevents a malformed recovery manifest
-/// from making startup retain an unexpectedly large exact fingerprint.
-const MAX_EXACT_FINGERPRINT_LEN: u64 = 64 * 1024;
 static KDF_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Argon2id parameters + per-drive salt, persisted unencrypted as
-/// `_kdf.json`. The salt is not secret — its job is to defeat
-/// precomputation/rainbow-table attacks and to make two drives with
-/// the same passphrase derive different keys. The cost parameters are
-/// recorded too so a future parameter change never locks anyone out of
-/// an existing drive: its key is always reproducible from its own
-/// recorded params.
+/// Argon2id settings and salt. The salt is not secret: it defeats precomputed
+/// tables and makes two stores with the same passphrase derive different keys.
+/// The costs are recorded too, so changing the defaults never locks anyone out.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct KdfParams {
     pub format_version: u32,
@@ -130,11 +132,164 @@ pub fn kdf_path(base_path: &std::path::Path) -> std::path::PathBuf {
     base_path.join("_kdf.json")
 }
 
-/// Read `_kdf.json` if present. `Ok(None)` means the drive has no KDF
-/// file yet.
-pub(crate) fn load_kdf_with_fingerprint(
-    base_path: &std::path::Path,
-) -> Result<Option<(KdfParams, RecoveryFingerprint)>, String> {
+/// The keys of one open store.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct StoreKey {
+    pub(crate) data_key: [u8; 32],
+    /// Fixed for the life of the store. A passphrase change keeps it.
+    pub(crate) store_id: [u8; 16],
+}
+
+impl StoreKey {
+    pub(crate) fn random() -> Self {
+        let mut key = Self {
+            data_key: [0; 32],
+            store_id: [0; 16],
+        };
+        fill_random(&mut key.data_key);
+        fill_random(&mut key.store_id);
+        key
+    }
+}
+
+impl std::fmt::Debug for StoreKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("StoreKey")
+            .field("store_id", &self.store_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why a passphrase did not open a store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum UnlockError {
+    /// It does not open the locked data key. A damaged `_kdf.json` looks the
+    /// same.
+    WrongPassphrase,
+    /// The passphrase could not be tried.
+    Failed(String),
+}
+
+impl std::fmt::Display for UnlockError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WrongPassphrase => formatter.write_str("wrong passphrase"),
+            Self::Failed(error) => formatter.write_str(error),
+        }
+    }
+}
+
+/// Content of `_kdf.json`, the only plaintext file of a store.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct KeyFile {
+    format_version: u32,
+    algorithm: String,
+    salt: Vec<u8>,
+    m_cost: u32,
+    t_cost: u32,
+    p_cost: u32,
+    pub(crate) store_id: [u8; 16],
+    locked_data_key: Vec<u8>,
+}
+
+impl KeyFile {
+    /// Locks `key` with a passphrase.
+    pub(crate) fn lock(
+        passphrase: &str,
+        key: &StoreKey,
+        settings: KdfParams,
+    ) -> Result<Self, String> {
+        let passphrase_key = try_derive_key(passphrase, &settings)?;
+        let mut file = Self {
+            format_version: KEY_FILE_VERSION,
+            algorithm: settings.algorithm,
+            salt: settings.salt,
+            m_cost: settings.m_cost,
+            t_cost: settings.t_cost,
+            p_cost: settings.p_cost,
+            store_id: key.store_id,
+            locked_data_key: Vec::new(),
+        };
+        file.locked_data_key = encrypt_bytes(&passphrase_key, &key.data_key, &file.aad())?;
+        Ok(file)
+    }
+
+    pub(crate) fn unlock(&self, passphrase: &str) -> Result<StoreKey, UnlockError> {
+        let passphrase_key =
+            try_derive_key(passphrase, &self.settings()).map_err(UnlockError::Failed)?;
+        let data_key = decrypt_bytes(&passphrase_key, &self.locked_data_key, &self.aad())
+            .map_err(|_| UnlockError::WrongPassphrase)?;
+        Ok(StoreKey {
+            data_key: data_key.try_into().map_err(|_| {
+                UnlockError::Failed("the locked data key has a wrong length".into())
+            })?,
+            store_id: self.store_id,
+        })
+    }
+
+    /// Parses and checks the file. Nothing is derived from unchecked settings.
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Self, String> {
+        #[derive(Deserialize)]
+        struct Version {
+            format_version: u32,
+        }
+        let Version { format_version } =
+            serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+        if format_version != KEY_FILE_VERSION {
+            return Err(format!(
+                "unsupported key file version {format_version} (expected {KEY_FILE_VERSION})"
+            ));
+        }
+        let file: Self = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+        file.settings().validate()?;
+        if file.locked_data_key.len() as u64 != 32 + CIPHERTEXT_OVERHEAD {
+            return Err("the locked data key has a wrong length".to_string());
+        }
+        Ok(file)
+    }
+
+    pub(crate) fn to_bytes(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec_pretty(self).map_err(|error| error.to_string())
+    }
+
+    fn settings(&self) -> KdfParams {
+        KdfParams {
+            format_version: FORMAT_VERSION,
+            algorithm: self.algorithm.clone(),
+            salt: self.salt.clone(),
+            m_cost: self.m_cost,
+            t_cost: self.t_cost,
+            p_cost: self.p_cost,
+        }
+    }
+
+    /// Covers every other value of the file, so parts of two files cannot be
+    /// combined.
+    fn aad(&self) -> Vec<u8> {
+        [
+            DATA_KEY_AAD,
+            &self.store_id,
+            &self.salt,
+            &self.m_cost.to_le_bytes(),
+            &self.t_cost.to_le_bytes(),
+            &self.p_cost.to_le_bytes(),
+        ]
+        .concat()
+    }
+}
+
+/// `_kdf.json` with the exact bytes it was parsed from, which a remote needs.
+#[derive(Clone, Debug)]
+pub(crate) struct StoredKeyFile {
+    pub(crate) file: KeyFile,
+    pub(crate) bytes: Vec<u8>,
+}
+
+/// Reads `_kdf.json` without checking its contents. `Ok(None)` means there is
+/// none yet.
+pub(crate) fn read_key_file(base_path: &std::path::Path) -> Result<Option<Vec<u8>>, String> {
     let path = kdf_path(base_path);
     let file = {
         let mut options = std::fs::OpenOptions::new();
@@ -176,23 +331,32 @@ pub(crate) fn load_kdf_with_fingerprint(
             path.display()
         ));
     }
-    let params: KdfParams =
-        serde_json::from_slice(&bytes).map_err(|e| format!("parse {}: {e}", path.display()))?;
-    params
-        .validate()
-        .map_err(|e| format!("validate {}: {e}", path.display()))?;
-    let fingerprint = RecoveryFingerprint::Exact { bytes };
-    Ok(Some((params, fingerprint)))
+    Ok(Some(bytes))
 }
 
-/// Persist brand-new KDF params without ever replacing an existing salt.
-/// A delayed cloud copy appearing during initialization must win rather than
-/// becoming undecryptable. A hard-link publication keeps the fully fsynced
+/// Reads and checks `_kdf.json`. `Ok(None)` means there is none yet.
+pub(crate) fn load_key_file(base_path: &std::path::Path) -> Result<Option<StoredKeyFile>, String> {
+    let Some(bytes) = read_key_file(base_path)? else {
+        return Ok(None);
+    };
+    let file = KeyFile::parse(&bytes)
+        .map_err(|error| format!("read {}: {error}", kdf_path(base_path).display()))?;
+    Ok(Some(StoredKeyFile { file, bytes }))
+}
+
+/// Identity of the store in `base_path`, or `None` without a `_kdf.json`.
+pub(crate) fn load_store_id(base_path: &std::path::Path) -> Result<Option<[u8; 16]>, String> {
+    Ok(load_key_file(base_path)?.map(|stored| stored.file.store_id))
+}
+
+/// Publish a new `_kdf.json` without ever replacing an existing one. A delayed
+/// cloud copy appearing during initialization must win rather than becoming
+/// undecryptable. A hard-link publication keeps the fully fsynced
 /// temp atomic; filesystems without hard links use `create_new` and fail
 /// closed with a partial target after a crash.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn save_kdf(base_path: &std::path::Path, params: &KdfParams) -> Result<(), String> {
-    save_kdf_with_publication_guard(base_path, params, |_| Ok(()))
+#[cfg(test)]
+pub(crate) fn save_key_file(base_path: &std::path::Path, file: &KeyFile) -> Result<(), String> {
+    publish_key_file(base_path, file, |_| Ok(()))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -201,25 +365,10 @@ pub(crate) enum KdfPublicationPhase {
     After,
 }
 
-/// Publish brand-new KDF metadata while a caller-supplied read-only guard
-/// verifies that no encrypted head or recovery intent arrived concurrently.
-/// The guard runs after the durable temp is staged, immediately before the
-/// canonical name is created, and immediately after it becomes visible. A
-/// failed guard preserves the staged temp and any canonical KDF already
-/// published so no local or provider evidence is silently discarded.
-fn save_kdf_with_publication_guard<F>(
+fn create_key_file_temp(
     base_path: &std::path::Path,
-    params: &KdfParams,
-    mut publication_guard: F,
-) -> Result<(), String>
-where
-    F: FnMut(KdfPublicationPhase) -> Result<(), String>,
-{
-    use std::io::Write;
-    params.validate()?;
-    let path = kdf_path(base_path);
-    let json = serde_json::to_vec_pretty(params).map_err(|e| e.to_string())?;
-    let (tmp, mut f) = loop {
+) -> Result<(std::path::PathBuf, std::fs::File), String> {
+    loop {
         let sequence = KDF_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp = base_path.join(format!("._kdf.json.{}.{sequence}.tmp", std::process::id()));
         let mut options = std::fs::OpenOptions::new();
@@ -230,11 +379,64 @@ where
             options.custom_flags(libc::O_NOFOLLOW);
         }
         match options.open(&tmp) {
-            Ok(file) => break (tmp, file),
+            Ok(file) => return Ok((tmp, file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(format!("create {}: {e}", tmp.display())),
         }
-    };
+    }
+}
+
+/// Replaces `_kdf.json` in one step, provided that it still has the bytes of
+/// `expected`. The caller holds the operation lock of the store. After an error
+/// or a crash the store has either the old file or the new one.
+pub(crate) fn replace_key_file(
+    base_path: &std::path::Path,
+    expected: &StoredKeyFile,
+    file: &KeyFile,
+) -> Result<(), String> {
+    use std::io::Write;
+    let path = kdf_path(base_path);
+    let bytes = file.to_bytes()?;
+    let (temp, mut staged) = create_key_file_temp(base_path)?;
+    let replaced = staged
+        .write_all(&bytes)
+        .and_then(|()| staged.sync_all())
+        .map_err(|error| format!("write {}: {error}", temp.display()))
+        .and_then(|()| match load_key_file(base_path)? {
+            Some(current) if current.bytes == expected.bytes => Ok(()),
+            _ => Err(format!("{} changed in the meantime", path.display())),
+        })
+        .and_then(|()| {
+            std::fs::rename(&temp, &path)
+                .map_err(|error| format!("replace {}: {error}", path.display()))
+        });
+    if replaced.is_err() {
+        let _ = std::fs::remove_file(&temp);
+        return replaced;
+    }
+    std::fs::File::open(base_path)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| format!("sync {}: {error}", base_path.display()))
+}
+
+/// Publish brand-new KDF metadata while a caller-supplied read-only guard
+/// verifies that no encrypted head or recovery intent arrived concurrently.
+/// The guard runs after the durable temp is staged, immediately before the
+/// canonical name is created, and immediately after it becomes visible. A
+/// failed guard preserves the staged temp and any canonical KDF already
+/// published so no local or provider evidence is silently discarded.
+fn publish_key_file<F>(
+    base_path: &std::path::Path,
+    file: &KeyFile,
+    mut publication_guard: F,
+) -> Result<(), String>
+where
+    F: FnMut(KdfPublicationPhase) -> Result<(), String>,
+{
+    use std::io::Write;
+    let path = kdf_path(base_path);
+    let json = file.to_bytes()?;
+    let (tmp, mut f) = create_key_file_temp(base_path)?;
     let mut preserve_temp_on_error = false;
     let sync_parent = || {
         std::fs::File::open(base_path)
@@ -303,35 +505,39 @@ where
     result
 }
 
-/// Load the drive's KDF params, creating + persisting fresh random
-/// params if none exist.
+/// Creates the key file of a new store: a random data key, locked with
+/// `passphrase`.
 ///
-/// **Caller contract:** only safe on an empty store or one that already has its
-/// KDF file. Creating new parameters beside existing ciphertext would derive a
-/// key that cannot open it.
-pub(crate) fn load_or_create_kdf_with_fingerprint_guarded<F>(
+/// Only for a directory that holds no store. Beside existing ciphertext, a new
+/// data key could not open it.
+pub(crate) fn create_key_file<F>(
     base_path: &std::path::Path,
+    passphrase: &str,
     publication_guard: F,
-) -> Result<(KdfParams, RecoveryFingerprint), String>
+) -> Result<(StoredKeyFile, StoreKey), String>
 where
     F: FnMut(KdfPublicationPhase) -> Result<(), String>,
 {
-    if let Some(loaded) = load_kdf_with_fingerprint(base_path)? {
-        return Ok(loaded);
-    }
-    let params = KdfParams::new_random();
-    save_kdf_with_publication_guard(base_path, &params, publication_guard)?;
-    load_kdf_with_fingerprint(base_path)?.ok_or_else(|| {
+    let key = StoreKey::random();
+    let file = KeyFile::lock(passphrase, &key, KdfParams::new_random())?;
+    publish_key_file(base_path, &file, publication_guard)?;
+    let stored = load_key_file(base_path)?.ok_or_else(|| {
         format!(
             "new KDF metadata {} disappeared immediately after publication",
             kdf_path(base_path).display()
         )
-    })
+    })?;
+    if stored.file != file {
+        return Err(format!(
+            "{} changed immediately after publication",
+            kdf_path(base_path).display()
+        ));
+    }
+    Ok((stored, key))
 }
 
-/// Derive a 256-bit key from a passphrase with Argon2id, using the
-/// drive's stored salt and cost parameters. Memory-hard — the primary
-/// defense against offline passphrase guessing against the blobs.
+/// Derives a 256-bit key from a passphrase with Argon2id, using the stored salt
+/// and costs.
 pub fn try_derive_key(passphrase: &str, kdf: &KdfParams) -> Result<[u8; 32], String> {
     kdf.validate()?;
     let params = Params::new(kdf.m_cost, kdf.t_cost, kdf.p_cost, Some(32))
@@ -344,58 +550,23 @@ pub fn try_derive_key(passphrase: &str, kdf: &KdfParams) -> Result<[u8; 32], Str
     Ok(key)
 }
 
-/// Infallible compatibility wrapper for callers that already validated their
-/// in-memory parameters. Production metadata paths should use
-/// [`try_derive_key`] so resource/allocation failures remain recoverable.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn derive_key(passphrase: &str, kdf: &KdfParams) -> [u8; 32] {
+#[cfg(test)]
+pub(crate) fn derive_key(passphrase: &str, kdf: &KdfParams) -> [u8; 32] {
     try_derive_key(passphrase, kdf).expect("argon2 key derivation failed")
 }
 
-/// Compact identity for recovery artifacts. Ciphertexts include a streaming
-/// BLAKE2s-256 digest of every byte; nonce, tag, and length retain diagnostics
-/// and compatibility with manifests created before full digests were added.
-/// `_kdf.json` uses an exact fingerprint because it is plaintext and tiny.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub(crate) enum RecoveryFingerprint {
-    Ciphertext {
-        len: u64,
-        nonce: Vec<u8>,
-        tag: Vec<u8>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        digest: Option<Vec<u8>>,
-    },
-    Exact {
-        bytes: Vec<u8>,
-    },
+/// Identity of one exact ciphertext: its length and the BLAKE2s-256 digest of
+/// every byte.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct RecoveryFingerprint {
+    pub(crate) len: u64,
+    pub(crate) digest: [u8; 32],
 }
 
-impl RecoveryFingerprint {
-    pub(crate) fn is_exact(&self) -> bool {
-        matches!(self, Self::Exact { .. })
-    }
-
-    pub(crate) fn has_full_content_identity(&self) -> bool {
-        match self {
-            Self::Ciphertext { digest, .. } => {
-                digest.as_ref().is_some_and(|value| value.len() == 32)
-            }
-            Self::Exact { .. } => true,
-        }
-    }
-}
-
+/// Fingerprints a file without reading it into memory. Fails if its size
+/// changes meanwhile.
 pub(crate) fn ciphertext_fingerprint_bounded(
     path: &std::path::Path,
-    max_len: u64,
-) -> Result<RecoveryFingerprint, String> {
-    ciphertext_fingerprint_with_bounds(path, None, max_len)
-}
-
-fn ciphertext_fingerprint_with_bounds(
-    path: &std::path::Path,
-    expected_len: Option<u64>,
     max_len: u64,
 ) -> Result<RecoveryFingerprint, String> {
     let mut options = std::fs::OpenOptions::new();
@@ -424,31 +595,12 @@ fn ciphertext_fingerprint_with_bounds(
             path.display()
         ));
     }
-    if let Some(expected_len) = expected_len
-        && len != expected_len
-    {
-        return Err(format!(
-            "{} has {len} bytes; expected {expected_len}",
-            path.display()
-        ));
-    }
-    if len < (XNONCE_LEN + TAG_LEN) as u64 {
+    if len < CIPHERTEXT_OVERHEAD {
         return Err(format!(
             "{} is too short to be an XChaCha20-Poly1305 ciphertext",
             path.display()
         ));
     }
-
-    let mut nonce = vec![0u8; XNONCE_LEN];
-    file.read_exact(&mut nonce)
-        .map_err(|e| format!("read nonce from {}: {e}", path.display()))?;
-    file.seek(SeekFrom::End(-(TAG_LEN as i64)))
-        .map_err(|e| format!("seek tag in {}: {e}", path.display()))?;
-    let mut tag = vec![0u8; TAG_LEN];
-    file.read_exact(&mut tag)
-        .map_err(|e| format!("read tag from {}: {e}", path.display()))?;
-    file.seek(SeekFrom::Start(0))
-        .map_err(|e| format!("rewind {} for hashing: {e}", path.display()))?;
     let mut hasher = Blake2s256::new();
     let mut total = 0u64;
     let mut chunk = [0u8; 64 * 1024];
@@ -480,69 +632,20 @@ fn ciphertext_fingerprint_with_bounds(
             path.display()
         ));
     }
-    let digest = Some(hasher.finalize().to_vec());
-
-    Ok(RecoveryFingerprint::Ciphertext {
+    Ok(RecoveryFingerprint {
         len,
-        nonce,
-        tag,
-        digest,
+        digest: hasher.finalize().into(),
     })
 }
 
 pub(crate) fn ciphertext_bytes_fingerprint(bytes: &[u8]) -> Result<RecoveryFingerprint, String> {
-    if bytes.len() < XNONCE_LEN + TAG_LEN {
+    if (bytes.len() as u64) < CIPHERTEXT_OVERHEAD {
         return Err("data is too short to be an XChaCha20-Poly1305 ciphertext".to_string());
     }
-    Ok(RecoveryFingerprint::Ciphertext {
+    Ok(RecoveryFingerprint {
         len: bytes.len() as u64,
-        nonce: bytes[..XNONCE_LEN].to_vec(),
-        tag: bytes[bytes.len() - TAG_LEN..].to_vec(),
-        digest: Some(Blake2s256::digest(bytes).to_vec()),
+        digest: Blake2s256::digest(bytes).into(),
     })
-}
-
-pub(crate) fn exact_fingerprint(path: &std::path::Path) -> Result<RecoveryFingerprint, String> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = options
-        .open(path)
-        .map_err(|e| format!("open {}: {e}", path.display()))?;
-    let metadata = file
-        .metadata()
-        .map_err(|e| format!("stat {}: {e}", path.display()))?;
-    if !metadata.is_file() {
-        return Err(format!("{} is not a regular metadata file", path.display()));
-    }
-    let len = metadata.len();
-    if len > MAX_EXACT_FINGERPRINT_LEN {
-        return Err(format!(
-            "{} is unexpectedly large ({len} bytes)",
-            path.display()
-        ));
-    }
-    let capacity = usize::try_from(len)
-        .map_err(|_| format!("{} is too large for this platform", path.display()))?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(capacity)
-        .map_err(|_| format!("cannot allocate {len} bytes to read {}", path.display()))?;
-    file.take(MAX_EXACT_FINGERPRINT_LEN + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("read {}: {e}", path.display()))?;
-    if bytes.len() as u64 != len {
-        return Err(format!(
-            "{} changed size while being fingerprinted (expected {len}, read {})",
-            path.display(),
-            bytes.len()
-        ));
-    }
-    Ok(RecoveryFingerprint::Exact { bytes })
 }
 
 // Every caller binds a ciphertext to its logical identity through the
@@ -724,7 +827,6 @@ mod tests {
         let mut ciphertext = encrypt_bytes(&key, b"fingerprinted body", b"name").unwrap();
         std::fs::write(&path, &ciphertext).unwrap();
         let before = ciphertext_fingerprint_bounded(&path, u64::MAX).unwrap();
-        assert!(before.has_full_content_identity());
 
         ciphertext[XNONCE_LEN + 1] ^= 0x80;
         std::fs::write(&path, &ciphertext).unwrap();
@@ -778,20 +880,69 @@ mod tests {
         assert_ne!(derive_key("pw", &a), derive_key("pw", &b));
     }
 
+    fn test_store_key() -> StoreKey {
+        StoreKey {
+            data_key: [0x33; 32],
+            store_id: [0x44; 16],
+        }
+    }
+
     #[test]
-    fn kdf_load_or_create_is_stable() {
-        let dir = std::path::PathBuf::from("target/test-kdf-stable");
+    fn a_key_file_opens_only_with_its_passphrase() {
+        let key = test_store_key();
+        let file = KeyFile::lock("right", &key, test_kdf()).unwrap();
+        let read = KeyFile::parse(&file.to_bytes().unwrap()).unwrap();
+        assert_eq!(read, file);
+        assert_eq!(read.unlock("right").unwrap(), key);
+        assert_eq!(read.unlock("wrong"), Err(UnlockError::WrongPassphrase));
+        assert!(!format!("{key:?}").contains("51"), "{key:?}");
+    }
+
+    #[test]
+    fn a_new_passphrase_keeps_the_keys() {
+        let key = test_store_key();
+        let mut settings = test_kdf();
+        settings.salt = vec![9; SALT_LEN];
+        let changed = KeyFile::lock("new", &key, settings).unwrap();
+        assert_eq!(changed.unlock("new").unwrap(), key);
+        assert_eq!(changed.unlock("old"), Err(UnlockError::WrongPassphrase));
+    }
+
+    #[test]
+    fn parts_of_two_key_files_cannot_be_combined() {
+        let file = KeyFile::lock("pw", &test_store_key(), test_kdf()).unwrap();
+        for change in [
+            (|file: &mut KeyFile| file.store_id[0] ^= 1) as fn(&mut KeyFile),
+            |file| file.salt[0] ^= 1,
+            |file| file.m_cost += 8,
+            |file| file.t_cost += 1,
+            |file| file.locked_data_key[30] ^= 1,
+        ] {
+            let mut changed = file.clone();
+            change(&mut changed);
+            assert_eq!(changed.unlock("pw"), Err(UnlockError::WrongPassphrase));
+        }
+    }
+
+    #[test]
+    fn a_new_store_gets_its_own_random_keys() {
+        let dir = std::path::PathBuf::from("target/test-key-file-create");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let a = load_or_create_kdf_with_fingerprint_guarded(&dir, |_| Ok(()))
-            .unwrap()
-            .0;
-        let b = load_or_create_kdf_with_fingerprint_guarded(&dir, |_| Ok(()))
-            .unwrap()
-            .0;
-        assert_eq!(a.salt, b.salt, "second load must return the persisted salt");
-        assert_eq!(a.format_version, FORMAT_VERSION);
-        assert_eq!(a.salt.len(), SALT_LEN);
+        assert!(load_key_file(&dir).unwrap().is_none());
+        assert!(load_store_id(&dir).unwrap().is_none());
+
+        let (stored, key) = create_key_file(&dir, "pw", |_| Ok(())).unwrap();
+        let loaded = load_key_file(&dir).unwrap().unwrap();
+        assert_eq!(loaded.file, stored.file);
+        assert_eq!(loaded.bytes, std::fs::read(kdf_path(&dir)).unwrap());
+        assert_eq!(loaded.file.unlock("pw").unwrap(), key);
+        assert_eq!(load_store_id(&dir).unwrap(), Some(key.store_id));
+        assert_ne!(StoreKey::random(), StoreKey::random());
+
+        let before = std::fs::read(kdf_path(&dir)).unwrap();
+        assert!(create_key_file(&dir, "pw", |_| Ok(())).is_err());
+        assert_eq!(std::fs::read(kdf_path(&dir)).unwrap(), before);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -811,61 +962,54 @@ mod tests {
         let save_dir = root.join("save");
         std::fs::create_dir_all(&save_dir).unwrap();
         symlink(&sentinel, save_dir.join("_kdf.json.tmp")).unwrap();
-        save_kdf(&save_dir, &test_kdf()).unwrap();
+        let file = KeyFile::lock("pw", &test_store_key(), test_kdf()).unwrap();
+        save_key_file(&save_dir, &file).unwrap();
         assert_eq!(std::fs::read(&sentinel).unwrap(), b"unchanged");
-
-        let existing = std::fs::read(save_dir.join("_kdf.json")).unwrap();
-        assert!(save_kdf(&save_dir, &KdfParams::new_random()).is_err());
-        assert_eq!(std::fs::read(save_dir.join("_kdf.json")).unwrap(), existing);
 
         let load_dir = root.join("load");
         std::fs::create_dir_all(&load_dir).unwrap();
         symlink("../save/_kdf.json", load_dir.join("_kdf.json")).unwrap();
-        assert!(load_kdf_with_fingerprint(&load_dir).is_err());
+        assert!(load_key_file(&load_dir).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn load_kdf_rejects_untrusted_metadata_before_derivation() {
+    fn untrusted_key_files_are_refused_before_derivation() {
+        let valid = KeyFile::lock("pw", &test_store_key(), test_kdf()).unwrap();
+        for change in [
+            (|file: &mut KeyFile| file.format_version = 1) as fn(&mut KeyFile),
+            |file| file.format_version = KEY_FILE_VERSION + 1,
+            |file| file.algorithm = "argon2i".to_string(),
+            |file| {
+                file.salt.pop();
+            },
+            |file| file.m_cost = MAX_M_COST_KIB + 1,
+            |file| file.t_cost = MAX_T_COST + 1,
+            |file| file.p_cost = MAX_P_COST + 1,
+            |file| file.m_cost = 1,
+            |file| {
+                file.locked_data_key.pop();
+            },
+        ] {
+            let mut file = valid.clone();
+            change(&mut file);
+            assert!(
+                KeyFile::parse(&file.to_bytes().unwrap()).is_err(),
+                "must be refused: {file:?}"
+            );
+        }
+        let mut extra: serde_json::Value =
+            serde_json::from_slice(&valid.to_bytes().unwrap()).unwrap();
+        extra["extra"] = 1.into();
+        assert!(KeyFile::parse(&serde_json::to_vec(&extra).unwrap()).is_err());
+
         let dir = std::path::PathBuf::from("target/test-kdf-validation");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-
-        let mut invalid = Vec::new();
-        let mut value = test_kdf();
-        value.format_version = FORMAT_VERSION + 1;
-        invalid.push(value);
-        let mut value = test_kdf();
-        value.algorithm = "argon2i".to_string();
-        invalid.push(value);
-        let mut value = test_kdf();
-        value.salt.pop();
-        invalid.push(value);
-        let mut value = test_kdf();
-        value.m_cost = MAX_M_COST_KIB + 1;
-        invalid.push(value);
-        let mut value = test_kdf();
-        value.t_cost = MAX_T_COST + 1;
-        invalid.push(value);
-        let mut value = test_kdf();
-        value.p_cost = MAX_P_COST + 1;
-        invalid.push(value);
-        let mut value = test_kdf();
-        value.m_cost = 1;
-        invalid.push(value);
-
-        for params in invalid {
-            std::fs::write(kdf_path(&dir), serde_json::to_vec(&params).unwrap()).unwrap();
-            assert!(
-                load_kdf_with_fingerprint(&dir).is_err(),
-                "invalid metadata must be rejected: {params:?}"
-            );
-        }
-
         std::fs::write(kdf_path(&dir), vec![b' '; MAX_KDF_FILE_LEN as usize + 1]).unwrap();
         assert!(
-            load_kdf_with_fingerprint(&dir)
+            load_key_file(&dir)
                 .unwrap_err()
                 .contains("unexpectedly large")
         );
@@ -882,7 +1026,7 @@ mod tests {
     // dependency set (chacha20poly1305 0.10, argon2 0.5, blake2 0.10) and pin
     // the on-disk format across dependency upgrades. A failure here means
     // existing stores would stop decrypting - never "fix" it by updating the
-    // expected values without a versioned format change and a migration.
+    // expected values without a versioned format change and an upgrade script.
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -905,6 +1049,8 @@ mod tests {
 
     const KAT_WIRE: &str = "404142434445464748494a4b4c4d4e4f50515253545556578b69019b2f8281298f3f13a19fd8f8754476520c692bfebd9dd92e8c6223bc3ffc04d7a684cd1c";
 
+    const KAT_LOCKED_DATA_KEY: &str = "404142434445464748494a4b4c4d4e4f5051525354555657c1c977d0f078c441add9e144bcfb19b020a5cbbeed6a4d8ae3844fcb6fee39b97c27b7167a7db911be5926da3cfaa4a9";
+
     #[test]
     fn kat_ciphertext_wire_format_is_stable() {
         let key = kat_key();
@@ -921,6 +1067,26 @@ mod tests {
             decrypt_bytes_owned(&key, unhex(KAT_WIRE), aad).unwrap(),
             b"zerotrust-drive v1 blob"
         );
+    }
+
+    #[test]
+    fn kat_key_file_is_stable() {
+        let settings = test_kdf();
+        let mut file = KeyFile::lock("pw", &test_store_key(), settings.clone()).unwrap();
+        file.locked_data_key = encrypt_bytes_owned_with_nonce(
+            &derive_key("pw", &settings),
+            test_store_key().data_key.to_vec(),
+            &file.aad(),
+            kat_nonce(),
+        )
+        .unwrap();
+        let mut aad = b"zerotrust-drive\0v3\0data-key\0".to_vec();
+        aad.extend_from_slice(&test_store_key().store_id);
+        aad.extend_from_slice(&settings.salt);
+        aad.extend_from_slice(&[8, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(hex(&file.aad()), hex(&aad));
+        assert_eq!(hex(&file.locked_data_key), KAT_LOCKED_DATA_KEY);
+        assert_eq!(file.unlock("pw").unwrap(), test_store_key());
     }
 
     #[test]

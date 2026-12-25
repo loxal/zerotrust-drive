@@ -17,9 +17,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::{hex, unhex};
-use crate::crypto::{decrypt_bytes, encrypt_bytes};
-use crate::store::ObjectRef;
-use crate::store::replica::MAX_OBJECT_CIPHERTEXT;
+use crate::crypto::{StoreKey, decrypt_bytes, encrypt_bytes};
+use crate::store::{MAX_OBJECT_CIPHERTEXT, ObjectRef};
 
 pub(crate) const MARKER_NAME: &str = "zdrive-remote.json";
 pub(crate) const KDF_NAME: &str = "_kdf.json";
@@ -226,12 +225,12 @@ pub(crate) fn parse_epoch_record_name(name: &str) -> Option<(u64, [u8; 16])> {
 }
 
 /// Derives a domain-separated subkey for encrypting and authenticating remote
-/// GC epoch records without reusing the raw v2 store key directly.
-pub(crate) fn derive_remote_epoch_key(store_key: &[u8; 32]) -> [u8; 32] {
+/// GC epoch records without reusing the data key directly.
+pub(crate) fn derive_remote_epoch_key(store_key: &StoreKey) -> [u8; 32] {
     use blake2::{Blake2s256, Digest};
     let mut hasher = Blake2s256::new();
     hasher.update(EPOCH_KEY_DOMAIN);
-    hasher.update(store_key);
+    hasher.update(store_key.data_key);
     hasher.finalize().into()
 }
 
@@ -394,7 +393,7 @@ pub(crate) fn encode_pack_header(objects: &[(ObjectRef, u64)]) -> Result<Vec<u8>
     header.extend_from_slice(&count.to_le_bytes());
     for (reference, len) in objects {
         if *len == 0 || *len > MAX_OBJECT_CIPHERTEXT {
-            return Err("pack object length is outside the v2 object bound".to_string());
+            return Err("pack object length is outside the object bound".to_string());
         }
         header.extend_from_slice(reference.id());
         header.extend_from_slice(reference.digest());
@@ -434,7 +433,7 @@ pub(crate) fn parse_pack_header(bytes: &[u8], file_len: u64) -> Result<Vec<PackE
         let digest: [u8; 32] = raw[16..48].try_into().expect("32 bytes");
         let len = u64::from_le_bytes(raw[48..56].try_into().expect("8 bytes"));
         if len == 0 || len > MAX_OBJECT_CIPHERTEXT {
-            return Err("pack entry length is outside the v2 object bound".to_string());
+            return Err("pack entry length is outside the object bound".to_string());
         }
         let reference = ObjectRef::from_parts(id, digest);
         if !seen.insert(reference) {
@@ -574,17 +573,20 @@ mod tests {
 
     #[test]
     fn epoch_record_crypto_kat_round_trip_and_tamper_rejection() {
-        let store_key = [0x42u8; 32];
-        let epoch_key = derive_remote_epoch_key(&store_key);
+        let data_key = [0x42u8; 32];
+        let epoch_key = derive_remote_epoch_key(&StoreKey {
+            data_key,
+            store_id: [0x24; 16],
+        });
         // Pin domain-separated Blake2s-256 derivation against accidental drift.
-        assert_ne!(epoch_key, store_key);
+        assert_ne!(epoch_key, data_key);
         assert_eq!(
             hex(&epoch_key),
             hex(&{
                 use blake2::{Blake2s256, Digest};
                 let mut h = Blake2s256::new();
                 h.update(b"zerotrust-drive\0remote-v1\0epoch-key\0");
-                h.update(store_key);
+                h.update(data_key);
                 let out: [u8; 32] = h.finalize().into();
                 out
             })

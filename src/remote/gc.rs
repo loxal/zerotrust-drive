@@ -19,8 +19,9 @@ use std::path::{Path, PathBuf};
 use md5::Digest;
 use serde::{Deserialize, Serialize};
 
-use crate::store::replica::{self, GenerationInfo, MAX_OBJECT_CIPHERTEXT, MAX_ROOT_RECORD};
-use crate::store::{NamespacePin, ObjectRef};
+use crate::crypto::StoreKey;
+use crate::store::replica::{self, GenerationInfo, MAX_ROOT_RECORD};
+use crate::store::{self, MAX_OBJECT_CIPHERTEXT, NamespacePin, NodeKind, ObjectRef};
 
 use super::format::{
     EPOCH_RECORD_FORMAT, EPOCH_RECORD_VERSION, EPOCHS_DIR, EpochRecord, MAX_EPOCH_RECORD,
@@ -52,7 +53,6 @@ const OUTGOING_DIR: &str = "outgoing";
 const MAX_GC_STATE_FILE: u64 = 64 * 1024;
 const MAX_CHECKPOINT_FILE: u64 = 16 * 1024;
 const MAX_HEADER_FILE: u64 = 15 << 20;
-const MAX_GC_METADATA_CACHE: usize = 65_536;
 
 /// Default minimum dead-byte percentage for `--repack` candidates.
 pub(crate) const DEFAULT_REPACK_MIN_DEAD_PERCENT: u8 = 50;
@@ -99,12 +99,12 @@ pub(crate) fn epochs_folders(folder_listing: &[RemoteFile]) -> Vec<RemoteFile> {
 
 /// Lists all `epochs` folders present in `folder_listing` (in parallel) and
 /// authenticates every `.ze` record found across them. Performs zero network
-/// calls on legacy remotes that have no `epochs/` folder.
+/// calls on remotes that have no `epochs/` folder yet.
 pub(crate) fn read_remote_epochs(
     remote: &Remote<'_>,
     folder_listing: &[RemoteFile],
     kdf_md5: &[u8; 16],
-    store_key: &[u8; 32],
+    store_key: &StoreKey,
     cache: &mut EpochSessionCache,
 ) -> Result<RemoteEpochs, RemoteError> {
     let folders = epochs_folders(folder_listing);
@@ -152,7 +152,7 @@ pub(crate) fn parse_remote_epochs(
     folders: Vec<RemoteFile>,
     folder_files: Vec<Vec<RemoteFile>>,
     kdf_md5: &[u8; 16],
-    store_key: &[u8; 32],
+    store_key: &StoreKey,
     cache: &mut EpochSessionCache,
 ) -> Result<RemoteEpochs, RemoteError> {
     let mut by_id: BTreeMap<String, RemoteFile> = BTreeMap::new();
@@ -576,24 +576,16 @@ impl GcState {
     }
 }
 
-#[derive(Clone, Copy, Hash, PartialEq, Eq)]
-enum MetaCacheKey {
-    Generation(ObjectRef),
-    FileRoot(ObjectRef, u64),
-    Tree(ObjectRef, u8),
-}
-
 struct HybridObjectReader<'a> {
     remote: &'a Remote<'a>,
     index: &'a RemoteIndex,
-    key: &'a [u8; 32],
+    key: &'a StoreKey,
     local: Option<LocalHint<'a>>,
-    generations: HashMap<ObjectRef, (GenerationInfo, ObjectRef)>,
-    file_roots: HashMap<(ObjectRef, u64), Option<(ObjectRef, u8)>>,
-    trees: HashMap<(ObjectRef, u8), Vec<ObjectRef>>,
-    lru: VecDeque<MetaCacheKey>,
-    complete_files: HashSet<(ObjectRef, u64)>,
-    visited_trees: HashSet<ObjectRef>,
+    /// Retained generations read so far; walks along forks meet them again.
+    retained: HashMap<ObjectRef, GenerationInfo>,
+    /// Objects below retained generations that are not walked yet.
+    pending: Vec<(ObjectRef, NodeKind)>,
+    visited: HashSet<(ObjectRef, NodeKind)>,
     reachable: HashSet<ObjectRef>,
     missing_remote: HashSet<ObjectRef>,
     damaged_remote: Vec<String>,
@@ -603,7 +595,7 @@ impl<'a> HybridObjectReader<'a> {
     fn new(
         remote: &'a Remote<'a>,
         index: &'a RemoteIndex,
-        key: &'a [u8; 32],
+        key: &'a StoreKey,
         local: Option<LocalHint<'a>>,
     ) -> Self {
         Self {
@@ -611,34 +603,12 @@ impl<'a> HybridObjectReader<'a> {
             index,
             key,
             local,
-            generations: HashMap::new(),
-            file_roots: HashMap::new(),
-            trees: HashMap::new(),
-            lru: VecDeque::new(),
-            complete_files: HashSet::new(),
-            visited_trees: HashSet::new(),
+            retained: HashMap::new(),
+            pending: Vec::new(),
+            visited: HashSet::new(),
             reachable: HashSet::new(),
             missing_remote: HashSet::new(),
             damaged_remote: Vec::new(),
-        }
-    }
-
-    fn cache_evict_if_full(&mut self) {
-        while self.lru.len() >= MAX_GC_METADATA_CACHE {
-            let Some(oldest) = self.lru.pop_front() else {
-                break;
-            };
-            match oldest {
-                MetaCacheKey::Generation(r) => {
-                    self.generations.remove(&r);
-                }
-                MetaCacheKey::FileRoot(r, s) => {
-                    self.file_roots.remove(&(r, s));
-                }
-                MetaCacheKey::Tree(r, h) => {
-                    self.trees.remove(&(r, h));
-                }
-            }
         }
     }
 
@@ -652,15 +622,8 @@ impl<'a> HybridObjectReader<'a> {
     /// Reads object ciphertext without touching disk: tries local `--encrypted-dir`
     /// first if provided, then falls back to `download_range` from intact remote
     /// packs. Always verifies ciphertext digest against `reference.digest()`.
-    fn read_ciphertext(
-        &mut self,
-        reference: &ObjectRef,
-        max_len: u64,
-        record_missing_as_reachable: bool,
-    ) -> Result<Vec<u8>, RemoteError> {
-        if record_missing_as_reachable {
-            self.mark_reachable(*reference);
-        }
+    fn read_ciphertext(&mut self, reference: &ObjectRef) -> Result<Vec<u8>, RemoteError> {
+        let max_len = MAX_OBJECT_CIPHERTEXT;
         if let Some(local) = self.local
             && let Ok(bytes) = replica::read_ciphertext(local.base, local.pin, reference, max_len)
         {
@@ -704,123 +667,53 @@ impl<'a> HybridObjectReader<'a> {
         Err(RemoteError::Integrity(reason))
     }
 
+    /// Reads one generation. With `retain`, everything it refers to counts as
+    /// reachable and waits for `walk_retained`.
     fn read_generation(
         &mut self,
         reference: ObjectRef,
-        mark_reachable: bool,
-    ) -> Result<(GenerationInfo, ObjectRef), RemoteError> {
-        if mark_reachable {
+        retain: bool,
+    ) -> Result<GenerationInfo, RemoteError> {
+        if let Some(info) = self.retained.get(&reference) {
+            return Ok(info.clone());
+        }
+        if retain {
             self.mark_reachable(reference);
         }
-        if let Some(cached) = self.generations.get(&reference) {
-            return Ok(cached.clone());
-        }
-        let ciphertext = self.read_ciphertext(&reference, MAX_OBJECT_CIPHERTEXT, mark_reachable)?;
-        let decoded = replica::decode_generation_object(self.key, &reference, &ciphertext)
+        let ciphertext = self.read_ciphertext(&reference)?;
+        let (info, pages) = replica::decode_generation(self.key, reference, &ciphertext)
             .map_err(|error| RemoteError::Integrity(error.to_string()))?;
-        self.cache_evict_if_full();
-        self.generations.insert(reference, decoded.clone());
-        self.lru.push_back(MetaCacheKey::Generation(reference));
-        Ok(decoded)
+        if retain {
+            self.enqueue(pages);
+            self.retained.insert(reference, info.clone());
+        }
+        Ok(info)
     }
 
-    fn walk_generation_closure(&mut self, index_ref: ObjectRef) -> Result<(), RemoteError> {
-        self.mark_reachable(index_ref);
-        let index_bytes = match self.read_ciphertext(&index_ref, MAX_OBJECT_CIPHERTEXT, true) {
-            Ok(bytes) => bytes,
-            Err(RemoteError::NotFound(_)) => return Ok(()),
-            Err(RemoteError::Integrity(reason)) => {
-                self.damaged_remote.push(reason);
-                return Ok(());
-            }
-            Err(error) => return Err(error),
-        };
-        let files = match replica::decode_index_files(self.key, &index_ref, &index_bytes) {
-            Ok(files) => files,
-            Err(error) => {
-                self.damaged_remote.push(error.to_string());
-                return Ok(());
-            }
-        };
-        // Drop index_bytes immediately; retain only (file_root, size) pairs.
-        drop(index_bytes);
-
-        for (file_root_ref, size) in files {
-            let marker = (file_root_ref, size);
-            if !self.complete_files.insert(marker) {
-                continue;
-            }
-            self.mark_reachable(file_root_ref);
-            let top = if let Some(cached) = self.file_roots.get(&marker) {
-                *cached
-            } else {
-                let bytes = match self.read_ciphertext(&file_root_ref, MAX_OBJECT_CIPHERTEXT, true)
-                {
-                    Ok(bytes) => bytes,
-                    Err(RemoteError::NotFound(_)) => continue,
-                    Err(RemoteError::Integrity(reason)) => {
-                        self.damaged_remote.push(reason);
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                };
-                match replica::decode_file_root_object(self.key, &file_root_ref, size, &bytes) {
-                    Ok(top) => {
-                        self.cache_evict_if_full();
-                        self.file_roots.insert(marker, top);
-                        self.lru
-                            .push_back(MetaCacheKey::FileRoot(file_root_ref, size));
-                        top
-                    }
-                    Err(error) => {
-                        self.damaged_remote.push(error.to_string());
-                        continue;
-                    }
+    fn enqueue(&mut self, children: Vec<(ObjectRef, NodeKind)>) {
+        for (reference, kind) in children {
+            if self.visited.insert((reference, kind)) {
+                self.mark_reachable(reference);
+                // File data has no children, so it is never downloaded.
+                if kind != NodeKind::Data {
+                    self.pending.push((reference, kind));
                 }
-            };
-            if let Some((tree_ref, height)) = top {
-                self.walk_tree(tree_ref, height)?;
             }
         }
-        Ok(())
     }
 
-    fn walk_tree(&mut self, reference: ObjectRef, height: u8) -> Result<(), RemoteError> {
-        if !self.visited_trees.insert(reference) {
-            return Ok(());
-        }
-        self.mark_reachable(reference);
-        let children = if let Some(cached) = self.trees.get(&(reference, height)) {
-            cached.clone()
-        } else {
-            let bytes = match self.read_ciphertext(&reference, MAX_OBJECT_CIPHERTEXT, true) {
-                Ok(bytes) => bytes,
-                Err(RemoteError::NotFound(_)) => return Ok(()),
-                Err(RemoteError::Integrity(reason)) => {
-                    self.damaged_remote.push(reason);
-                    return Ok(());
-                }
+    /// Walks everything below the retained generations.
+    fn walk_retained(&mut self) -> Result<(), RemoteError> {
+        while let Some((reference, kind)) = self.pending.pop() {
+            let ciphertext = match self.read_ciphertext(&reference) {
+                Ok(ciphertext) => ciphertext,
+                // Both are recorded and block an applied run.
+                Err(RemoteError::NotFound(_) | RemoteError::Integrity(_)) => continue,
                 Err(error) => return Err(error),
             };
-            match replica::decode_tree_children(self.key, &reference, height, &bytes) {
-                Ok(children) => {
-                    self.cache_evict_if_full();
-                    self.trees.insert((reference, height), children.clone());
-                    self.lru.push_back(MetaCacheKey::Tree(reference, height));
-                    children
-                }
-                Err(error) => {
-                    self.damaged_remote.push(error.to_string());
-                    return Ok(());
-                }
-            }
-        };
-        for child in children {
-            if height == 0 {
-                // Never download Data chunks; only record reachability and check index presence.
-                self.mark_reachable(child);
-            } else {
-                self.walk_tree(child, height - 1)?;
+            match store::decode_children(self.key, reference, kind, &ciphertext) {
+                Ok(children) => self.enqueue(children),
+                Err(error) => self.damaged_remote.push(error.to_string()),
             }
         }
         Ok(())
@@ -846,7 +739,7 @@ struct RootAudit {
 fn audit_all_roots(
     remote: &Remote<'_>,
     root_files: &[RemoteFile],
-    store_key: &[u8; 32],
+    store_key: &StoreKey,
 ) -> Result<RootAudit, RemoteError> {
     let list_md5 = remote.provider.capabilities().list_md5;
     let mut candidates: Vec<(RemoteFile, u64, [u8; 16])> = Vec::new();
@@ -885,7 +778,7 @@ fn audit_all_roots(
                 file.name
             )));
         }
-        let generation = replica::decode_root(store_key, &bytes).map_err(|error| {
+        let generation = store::decode_root(store_key, bytes).map_err(|error| {
             RemoteError::Integrity(format!(
                 "root record {} does not authenticate: {error}",
                 file.name
@@ -1136,7 +1029,7 @@ fn fire_after_epoch_upload_hook() {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
     remote: &Remote<'_>,
-    store_key: &[u8; 32],
+    store_key: &StoreKey,
     expected_kdf_md5: &[u8; 16],
     remote_dir: &Path,
     local: Option<LocalHint<'_>>,
@@ -1269,7 +1162,6 @@ pub(crate) fn run(
     let mut reclaimable_roots: Vec<RemoteFile> = Vec::new();
     let mut head_meta: Option<(u64, ObjectRef)> = None;
     let mut retained_floor: Option<(u64, ObjectRef)> = None;
-    let mut retained_generations: Vec<(GenerationInfo, ObjectRef)> = Vec::new();
 
     if root_audit.by_number.is_empty() {
         if options.prune_pre_checkpoint {
@@ -1297,8 +1189,8 @@ pub(crate) fn run(
         let mut walked_prior_from: Option<(u64, [u8; 16], ObjectRef, ObjectRef)> = None;
 
         loop {
-            let (info, index_ref) = match reader.read_generation(cur_ref, true) {
-                Ok(pair) => pair,
+            let info = match reader.read_generation(cur_ref, true) {
+                Ok(info) => info,
                 Err(RemoteError::NotFound(reason)) => {
                     report
                         .blockers
@@ -1332,7 +1224,7 @@ pub(crate) fn run(
                 break;
             }
             canonical_chain.insert(info.number, info.reference);
-            retained_generations.push((info.clone(), index_ref));
+            report.retained_generations += 1;
 
             match info.previous {
                 Some(previous) => {
@@ -1397,7 +1289,7 @@ pub(crate) fn run(
                             retained_floor = Some((info.number, info.reference));
                             if options.prune_pre_checkpoint {
                                 report.blockers.push(
-                                    "remote lineage reaches generation 1 with no OriginCheckpoint; run `zdrive --compact-v2` on a replica and push the compacted generation first"
+                                    "remote lineage reaches generation 1 with no OriginCheckpoint; run `zdrive --compact` on a replica and push the compacted generation first"
                                         .to_string(),
                                 );
                             }
@@ -1421,8 +1313,8 @@ pub(crate) fn run(
                 let mut cur = prior_head;
                 let mut exp = (prior_num, lineage_id, prior_origin);
                 loop {
-                    let (info, _) = match reader.read_generation(cur, false) {
-                        Ok(pair) => pair,
+                    let info = match reader.read_generation(cur, false) {
+                        Ok(info) => info,
                         Err(RemoteError::NotFound(_)) => break,
                         Err(RemoteError::Integrity(reason)) => {
                             report.blockers.push(format!(
@@ -1497,14 +1389,10 @@ pub(crate) fn run(
             walk_union_of_roots(&mut reader, &off_chain_roots, &index)?;
         }
 
-        // Walk file closures of all retained generations.
-        for (_, index_ref) in &retained_generations {
-            reader.walk_generation_closure(*index_ref)?;
-        }
+        reader.walk_retained()?;
     }
 
     report.retained_floor_number = retained_floor.map(|(n, _)| n);
-    report.retained_generations = retained_generations.len();
     report.reachable_objects = reader.reachable.len();
 
     if !reader.missing_remote.is_empty() {
@@ -2034,13 +1922,12 @@ fn walk_union_of_roots(
         if !visited_gens.insert(gen_ref) {
             continue;
         }
-        let (info, index_ref) = match reader.read_generation(gen_ref, true) {
-            Ok(pair) => pair,
+        let info = match reader.read_generation(gen_ref, true) {
+            Ok(info) => info,
             Err(RemoteError::NotFound(_)) => continue,
             Err(RemoteError::Integrity(_)) => continue,
             Err(error) => return Err(error),
         };
-        reader.walk_generation_closure(index_ref)?;
         if let Some(prev) = info.previous {
             queue.push_back(prev);
         } else if let Some(ckpt) = &info.checkpoint
@@ -2049,7 +1936,7 @@ fn walk_union_of_roots(
             queue.push_back(ckpt.prior_head);
         }
     }
-    Ok(())
+    reader.walk_retained()
 }
 
 fn plan_repack(

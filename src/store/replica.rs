@@ -1,21 +1,19 @@
 // SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
 
-//! Replication primitives for remote mirrors of a v2 store.
+//! Replication primitives for remote mirrors of a store.
 //!
-//! A remote holds exact copies of immutable `.z2` objects and `_root.age`
-//! records; it never sees plaintext or the key. These helpers walk the
-//! authenticated object graph of every generation in a lineage, read and
-//! install exact ciphertext checked against its `ObjectRef` digest, and
-//! bootstrap a new local replica. Publishing a pulled generation reuses the
-//! local crash-safe manifest protocol through `fast_forward_pinned`.
+//! A remote holds exact copies of immutable objects and `_root.age` records;
+//! it never sees plaintext or the key. These helpers walk the authenticated
+//! object graph of every generation in a lineage, read and install exact
+//! ciphertext checked against its `ObjectRef` digest, and bootstrap a new
+//! local replica. Publishing a pulled generation reuses the local crash-safe
+//! manifest protocol through `fast_forward`.
 
 use std::collections::HashSet;
 use std::path::Path;
 
 use super::*;
 
-/// Upper bound for any immutable object's ciphertext.
-pub(crate) const MAX_OBJECT_CIPHERTEXT: u64 = MAX_INDEX_CIPHERTEXT;
 /// Upper bound for a root record (`_root.age`) ciphertext.
 pub(crate) const MAX_ROOT_RECORD: u64 = MAX_ROOT_CIPHERTEXT;
 pub(crate) const KDF_FILE_NAME: &str = "_kdf.json";
@@ -34,16 +32,12 @@ impl ObjectRef {
     }
 }
 
-fn max_ciphertext(kind: ObjectKind) -> u64 {
-    kind.max_plaintext_len() + CIPHERTEXT_OVERHEAD
-}
-
 /// Blake2s-256 of exact ciphertext, the digest an `ObjectRef` commits to.
 pub(crate) fn ciphertext_digest(bytes: &[u8]) -> [u8; 32] {
     digest_bytes(bytes)
 }
 
-/// Exact `_root.age` bytes, or `None` for a store without a v2 root.
+/// Exact `_root.age` bytes, or `None` for a store without a root.
 pub(crate) fn read_root_bytes(base_path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     let path = base_path.join(ROOT_FILE);
     if !backing_entry_exists(&path)? {
@@ -52,98 +46,17 @@ pub(crate) fn read_root_bytes(base_path: &Path) -> std::io::Result<Option<Vec<u8
     read_bounded_regular(&path, MAX_ROOT_CIPHERTEXT).map(Some)
 }
 
-/// Whether `key` opens the root record `ciphertext`. Every root is sealed
-/// under the store key, so a failure means a wrong passphrase (or a damaged
-/// root, which needs the operator as much).
-pub(crate) fn root_opens(key: &[u8; 32], ciphertext: &[u8]) -> bool {
-    decrypt_bytes_owned(key, ciphertext.to_vec(), ROOT_AAD).is_ok()
-}
-
-/// Authenticates a root record and returns the generation it names.
-pub(crate) fn decode_root(key: &[u8; 32], ciphertext: &[u8]) -> std::io::Result<ObjectRef> {
-    if ciphertext.len() as u64 > MAX_ROOT_CIPHERTEXT {
-        return Err(io_invalid("v2 root record exceeds its size bound"));
-    }
-    let plaintext = decrypt_bytes_owned(key, ciphertext.to_vec(), ROOT_AAD).map_err(io_invalid)?;
-    let pointer: RootPointer = serde_json::from_slice(&plaintext)
-        .map_err(|error| io_invalid(format!("parse authenticated v2 root: {error}")))?;
-    if pointer.magic != ROOT_MAGIC || pointer.format_version != FORMAT_VERSION {
-        return Err(io_invalid(
-            "authenticated v2 root has an unsupported format",
-        ));
-    }
-    Ok(pointer.generation)
-}
-
-/// Authenticates a raw generation object ciphertext without touching local disk
-/// and returns its lineage info together with its index `ObjectRef`.
-pub(crate) fn decode_generation_object(
-    key: &[u8; 32],
-    reference: &ObjectRef,
+/// Checks a generation object that is not in the local store, and returns its
+/// place in the lineage and its index pages.
+pub(crate) fn decode_generation(
+    key: &StoreKey,
+    reference: ObjectRef,
     ciphertext: &[u8],
-) -> std::io::Result<(GenerationInfo, ObjectRef)> {
-    let plaintext = decrypt_object_bytes(key, ObjectKind::Generation, reference, ciphertext)?;
-    let generation = parse_generation_plaintext(*reference, &plaintext)?;
-    Ok((
-        GenerationInfo {
-            reference: *reference,
-            number: generation.number,
-            lineage_id: generation.lineage_id,
-            previous: generation.previous,
-            origin: generation.origin.unwrap_or(*reference),
-            checkpoint: generation.checkpoint,
-        },
-        generation.index,
-    ))
-}
-
-/// Authenticates a raw index object ciphertext without touching local disk and
-/// returns the sorted `(file_root_ref, size)` pairs of every file with a root.
-pub(crate) fn decode_index_files(
-    key: &[u8; 32],
-    reference: &ObjectRef,
-    ciphertext: &[u8],
-) -> std::io::Result<Vec<(ObjectRef, u64)>> {
-    let plaintext = decrypt_object_bytes(key, ObjectKind::Index, reference, ciphertext)?;
-    let index = parse_index_plaintext(&plaintext)?;
-    let mut files = Vec::new();
-    for entry in index.inodes.values() {
-        if entry.kind == crate::fs::InodeKind::File && !entry.disk_filename.is_empty() {
-            let file_root = decode_file_root(&entry.disk_filename)
-                .ok_or_else(|| io_invalid("v2 file has an invalid authenticated root reference"))?;
-            files.push((file_root, entry.size));
-        }
-    }
-    files.sort_unstable_by(|left, right| {
-        (left.0.id(), left.0.digest(), left.1).cmp(&(right.0.id(), right.0.digest(), right.1))
-    });
-    Ok(files)
-}
-
-/// Authenticates a raw file-root object ciphertext without touching local disk
-/// and returns its top tree reference and height, if any.
-pub(crate) fn decode_file_root_object(
-    key: &[u8; 32],
-    reference: &ObjectRef,
-    expected_size: u64,
-    ciphertext: &[u8],
-) -> std::io::Result<Option<(ObjectRef, u8)>> {
-    let plaintext = decrypt_object_bytes(key, ObjectKind::FileRoot, reference, ciphertext)?;
-    let root = parse_file_root_plaintext(expected_size, &plaintext)?;
-    Ok(root.tree.map(|tree| (tree, root.height)))
-}
-
-/// Authenticates a raw tree-node object ciphertext without touching local disk
-/// and returns its ordered child references.
-pub(crate) fn decode_tree_children(
-    key: &[u8; 32],
-    reference: &ObjectRef,
-    expected_height: u8,
-    ciphertext: &[u8],
-) -> std::io::Result<Vec<ObjectRef>> {
-    let plaintext = decrypt_object_bytes(key, ObjectKind::Tree, reference, ciphertext)?;
-    let node = parse_tree_plaintext(expected_height, &plaintext)?;
-    Ok(node.slots.into_iter().map(|slot| slot.child).collect())
+) -> std::io::Result<(GenerationInfo, graph::Children)> {
+    let plaintext = decrypt_object_bytes(key, ObjectKind::Generation, &reference, ciphertext)?;
+    let generation = parse_generation(key, reference, &plaintext)?;
+    let pages = graph::index_pages(&generation);
+    Ok((GenerationInfo::new(reference, generation.link), pages))
 }
 
 /// The authenticated lineage position of one generation record.
@@ -155,6 +68,19 @@ pub(crate) struct GenerationInfo {
     pub(crate) previous: Option<ObjectRef>,
     pub(crate) origin: ObjectRef,
     pub(crate) checkpoint: Option<OriginCheckpoint>,
+}
+
+impl GenerationInfo {
+    fn new(reference: ObjectRef, link: GenerationLink) -> Self {
+        Self {
+            reference,
+            number: link.number,
+            lineage_id: link.lineage_id,
+            previous: link.previous,
+            origin: link.origin_or(reference),
+            checkpoint: link.checkpoint,
+        }
+    }
 }
 
 /// Where a chain walk must end.
@@ -179,50 +105,38 @@ pub(crate) enum ChainOutcome {
 /// A push records the object; a pull makes it locally present.
 pub(crate) type Visit<'v> = dyn FnMut(ObjectRef, u64) -> std::io::Result<()> + 'v;
 
-/// Authenticated walker over the object closure of v2 generations.
+/// Authenticated walker over the object closure of generations.
 pub(crate) struct ClosureWalker<'a> {
-    base_path: &'a Path,
-    key: &'a [u8; 32],
-    pin: &'a NamespacePin,
-    complete_files: HashSet<(String, u64)>,
-    visited_trees: HashSet<ObjectRef>,
-    visited_data: HashSet<ObjectRef>,
+    objects: Objects<'a>,
+    visited: HashSet<(ObjectRef, NodeKind)>,
 }
 
 impl<'a> ClosureWalker<'a> {
-    pub(crate) fn new(base_path: &'a Path, key: &'a [u8; 32], pin: &'a NamespacePin) -> Self {
+    pub(crate) fn new(objects: Objects<'a>) -> Self {
         Self {
-            base_path,
-            key,
-            pin,
-            complete_files: HashSet::new(),
-            visited_trees: HashSet::new(),
-            visited_data: HashSet::new(),
+            objects,
+            visited: HashSet::new(),
         }
     }
 
     pub(crate) fn generation_info(&self, reference: ObjectRef) -> std::io::Result<GenerationInfo> {
-        let generation =
-            read_generation_record_with_pin(self.base_path, self.key, reference, Some(self.pin))?;
-        Ok(GenerationInfo {
-            reference,
-            number: generation.number,
-            lineage_id: generation.lineage_id,
-            previous: generation.previous,
-            origin: generation.origin.unwrap_or(reference),
-            checkpoint: generation.checkpoint,
-        })
+        let generation = self.objects.read_generation(reference)?;
+        Ok(GenerationInfo::new(reference, generation.link))
+    }
+
+    fn children(&self, reference: ObjectRef, kind: NodeKind) -> std::io::Result<graph::Children> {
+        let plaintext = self.objects.read(kind.object_kind(), &reference)?;
+        kind.children(self.objects.key, reference, &plaintext)
+            .map_err(|error| io_invalid(format!("object {}: {error}", object_name(&reference.id))))
     }
 
     /// Declares that `generation`'s complete closure already exists on the
-    /// side being written to, so files it shares are not walked again.
+    /// side being written to, so what it shares is not walked again.
     pub(crate) fn mark_complete(&mut self, generation: ObjectRef) -> std::io::Result<()> {
-        let (_, index) =
-            load_generation_with_pin(self.base_path, self.key, generation, Some(self.pin))?;
-        for entry in index.inodes.values() {
-            if entry.kind == crate::fs::InodeKind::File && !entry.disk_filename.is_empty() {
-                self.complete_files
-                    .insert((entry.disk_filename.clone(), entry.size));
+        let mut pending = self.children(generation, NodeKind::Generation)?;
+        while let Some((reference, kind)) = pending.pop() {
+            if self.visited.insert((reference, kind)) && matches!(kind, NodeKind::Index { .. }) {
+                pending.extend(self.children(reference, kind)?);
             }
         }
         Ok(())
@@ -254,18 +168,18 @@ impl<'a> ClosureWalker<'a> {
                 let info = self.generation_info(ancestor)?;
                 if info.number != number || info.lineage_id != lineage_id || info.origin != origin {
                     return Err(io_invalid(
-                        "replicated v2 generation lineage has an inconsistent parent",
+                        "replicated generation lineage has an inconsistent parent",
                     ));
                 }
                 break;
             }
-            visit(reference, max_ciphertext(ObjectKind::Generation))?;
+            visit(reference, ObjectKind::Generation.max_ciphertext_len())?;
             let info = self.generation_info(reference)?;
             if let Some((number, lineage_id, origin)) = expected
                 && (info.number != number || info.lineage_id != lineage_id || info.origin != origin)
             {
                 return Err(io_invalid(
-                    "replicated v2 generation lineage has an inconsistent parent",
+                    "replicated generation lineage has an inconsistent parent",
                 ));
             }
             if let ChainBase::Ancestor {
@@ -299,14 +213,18 @@ impl<'a> ClosureWalker<'a> {
                             } => {
                                 if ckpt.prior_head_number == target_num {
                                     if ckpt.prior_head == target_ref {
-                                        if object_exists(self.base_path, self.pin, &target_ref)? {
+                                        if object_exists(
+                                            self.objects.base_path,
+                                            self.objects.pin,
+                                            &target_ref,
+                                        )? {
                                             let prior = self.generation_info(target_ref)?;
                                             if prior.number != target_num
                                                 || prior.lineage_id != info.lineage_id
                                                 || prior.origin != ckpt.prior_origin
                                             {
                                                 return Err(io_invalid(
-                                                    "replicated v2 origin checkpoint has an inconsistent prior head",
+                                                    "replicated origin checkpoint has an inconsistent prior head",
                                                 ));
                                             }
                                         }
@@ -328,7 +246,7 @@ impl<'a> ClosureWalker<'a> {
                     } else {
                         if info.number != 1 || info.origin != reference {
                             return Err(io_invalid(
-                                "replicated v2 generation lineage does not terminate at its origin",
+                                "replicated generation lineage does not terminate at its origin",
                             ));
                         }
                         if let ChainBase::Ancestor { .. } = base {
@@ -343,76 +261,27 @@ impl<'a> ClosureWalker<'a> {
         Ok(ChainOutcome::Extends(descending))
     }
 
-    /// Visits one generation's index and every object of every file it
-    /// references that is not already known complete.
+    /// Visits every object that one generation's files and index consist of
+    /// and that is not already known complete.
     pub(crate) fn generation(
         &mut self,
         info: &GenerationInfo,
         visit: &mut Visit<'_>,
     ) -> std::io::Result<()> {
-        let generation = read_generation_record_with_pin(
-            self.base_path,
-            self.key,
-            info.reference,
-            Some(self.pin),
-        )?;
-        visit(generation.index, max_ciphertext(ObjectKind::Index))?;
-        let (_, index) =
-            load_generation_with_pin(self.base_path, self.key, info.reference, Some(self.pin))?;
-        let mut files: Vec<(&str, u64)> = index
-            .inodes
-            .values()
-            .filter(|entry| entry.kind == crate::fs::InodeKind::File)
-            .filter(|entry| !entry.disk_filename.is_empty())
-            .map(|entry| (entry.disk_filename.as_str(), entry.size))
-            .collect();
-        // Deterministic order keeps packs and resumed walks reproducible.
-        files.sort_unstable();
-        for (encoded, size) in files {
-            let marker = (encoded.to_string(), size);
-            if self.complete_files.contains(&marker) {
+        // Depth first in stored order keeps packs and resumed walks
+        // reproducible.
+        let mut pending = self.children(info.reference, NodeKind::Generation)?;
+        pending.reverse();
+        while let Some((reference, kind)) = pending.pop() {
+            if !self.visited.insert((reference, kind)) {
                 continue;
             }
-            self.file(encoded, size, visit)?;
-            self.complete_files.insert(marker);
-        }
-        Ok(())
-    }
-
-    fn file(&mut self, encoded: &str, size: u64, visit: &mut Visit<'_>) -> std::io::Result<()> {
-        let reference = decode_file_root(encoded)
-            .ok_or_else(|| io_invalid("v2 file has an invalid authenticated root reference"))?;
-        visit(reference, max_ciphertext(ObjectKind::FileRoot))?;
-        let root =
-            load_file_root_with_pin(self.base_path, self.key, encoded, size, Some(self.pin))?;
-        if let Some(tree) = root.tree {
-            self.tree(tree, root.height, visit)?;
-        }
-        Ok(())
-    }
-
-    fn tree(
-        &mut self,
-        reference: ObjectRef,
-        height: u8,
-        visit: &mut Visit<'_>,
-    ) -> std::io::Result<()> {
-        if self.visited_trees.contains(&reference) {
-            return Ok(());
-        }
-        visit(reference, max_ciphertext(ObjectKind::Tree))?;
-        let node =
-            read_tree_with_pin(self.base_path, self.key, &reference, height, Some(self.pin))?;
-        for slot in node.slots {
-            if height == 0 {
-                if self.visited_data.insert(slot.child) {
-                    visit(slot.child, max_ciphertext(ObjectKind::Data))?;
-                }
-            } else {
-                self.tree(slot.child, height - 1, visit)?;
+            visit(reference, kind.object_kind().max_ciphertext_len())?;
+            if kind != NodeKind::Data {
+                let children = self.children(reference, kind)?;
+                pending.extend(children.into_iter().rev());
             }
         }
-        self.visited_trees.insert(reference);
         Ok(())
     }
 }
@@ -446,7 +315,7 @@ pub(crate) fn read_ciphertext(
     let bytes = pin.read_object_file(base_path, &object_name(&reference.id), max_len)?;
     if digest_bytes(&bytes) != reference.digest {
         return Err(io_invalid(format!(
-            "local immutable v2 object {} has the wrong complete ciphertext digest",
+            "local immutable object {} has the wrong complete ciphertext digest",
             object_name(&reference.id)
         )));
     }
@@ -454,9 +323,9 @@ pub(crate) fn read_ciphertext(
 }
 
 /// Durability checkpoint context of [`install_ciphertext`].
-pub(crate) const INSTALL_CONTEXT: &str = "install replicated v2 object";
+pub(crate) const INSTALL_CONTEXT: &str = "install replicated object";
 /// Durability checkpoint context of [`sync_installed`].
-pub(crate) const SYNC_INSTALLED_CONTEXT: &str = "sync replicated v2 objects";
+pub(crate) const SYNC_INSTALLED_CONTEXT: &str = "sync replicated objects";
 
 /// Installs replicated ciphertext under its object name without replacing
 /// anything. Returns whether a new file was created; an existing object must
@@ -515,52 +384,37 @@ pub(crate) fn remove_damaged_object(
         &reference.digest,
         MAX_OBJECT_CIPHERTEXT,
         keep,
-        "remove damaged replicated v2 object",
+        "remove damaged replicated object",
     )
 }
 
-/// Validates every file of `index` that is not byte-identical (root and size)
-/// to a file of `previous`, whose closure is already validated.
+/// Validates every file of `generation` that `previous`, whose files are
+/// already validated, does not have with the same content.
 pub(crate) fn validate_generation_delta(
-    base_path: &Path,
-    key: &[u8; 32],
-    pin: &NamespacePin,
+    objects: Objects<'_>,
     previous: Option<ObjectRef>,
     generation: ObjectRef,
 ) -> std::io::Result<()> {
-    let (_, index) = load_generation_with_pin(base_path, key, generation, Some(pin))?;
-    let previous_index = match previous {
-        Some(previous) => Some(load_generation_with_pin(base_path, key, previous, Some(pin))?.1),
-        None => None,
+    let files = |reference| -> std::io::Result<FileIndex> {
+        Ok(index::load(objects, &objects.read_generation(reference)?.index)?.0)
     };
-    let unchanged: HashSet<(&str, u64)> = previous_index
-        .iter()
-        .flat_map(|index| index.inodes.values())
-        .filter(|entry| entry.kind == crate::fs::InodeKind::File)
-        .map(|entry| (entry.disk_filename.as_str(), entry.size))
-        .collect();
-    for (&inode, entry) in index
-        .inodes
-        .iter()
-        .filter(|(_, entry)| entry.kind == crate::fs::InodeKind::File)
-    {
-        if entry.disk_filename.is_empty()
-            || unchanged.contains(&(entry.disk_filename.as_str(), entry.size))
-        {
-            continue;
+    let index = files(generation)?;
+    let previous = previous.map(files).transpose()?;
+    let mut validation = Validation::default();
+    for (inode, entry) in index.iter() {
+        let unchanged = previous
+            .as_ref()
+            .and_then(|index| index.get(inode))
+            .is_some_and(|old| old.content == entry.content && old.size == entry.size);
+        if !unchanged {
+            validate_file(objects, inode, entry, &mut validation)?;
         }
-        validate_reachable_file_with_pin(base_path, key, &entry.disk_filename, entry.size, pin)
-            .map_err(|error| {
-                io_invalid(format!(
-                    "replicated file inode {inode} is not completely materialized and authenticated: {error}"
-                ))
-            })?;
     }
     Ok(())
 }
 
 /// Creates (or resumes) a bootstrap staging store holding the exact remote
-/// KDF metadata and the v2 object namespace.
+/// key file and the object namespace.
 pub(crate) fn prepare_bootstrap(staging: &Path, kdf_bytes: &[u8]) -> std::io::Result<()> {
     match fs::create_dir(staging) {
         Ok(()) => {
@@ -597,25 +451,21 @@ pub(crate) fn prepare_bootstrap(staging: &Path, kdf_bytes: &[u8]) -> std::io::Re
 /// Publishes the exact remote root record into a fully installed and
 /// validated bootstrap staging store, then reloads it as a mount would.
 pub(crate) fn finish_bootstrap(
-    staging: &Path,
-    key: &[u8; 32],
+    objects: Objects<'_>,
     root_bytes: &[u8],
-    pin: &NamespacePin,
 ) -> std::io::Result<CommitState> {
-    let root_path = staging.join(ROOT_FILE);
+    let root_path = objects.base_path.join(ROOT_FILE);
     if backing_entry_exists(&root_path)? {
         if read_bounded_regular(&root_path, MAX_ROOT_CIPHERTEXT)? != root_bytes {
             return Err(io_invalid(
-                "bootstrap staging already holds a different v2 root; preserving it",
+                "bootstrap staging already holds a different root; preserving it",
             ));
         }
     } else {
-        write_new_file(&root_path, root_bytes, "publish replicated v2 root")?;
+        write_new_file(&root_path, root_bytes, "publish replicated root")?;
     }
-    let (index, state) = load_with_pin(staging, key, pin)?;
-    let mut validated_objects = ValidatedObjectCache::new();
-    validate_reachable_files_with_pin(staging, key, &index, pin, &mut validated_objects)
-        .map_err(io_invalid)?;
+    let (index, state) = load(objects)?;
+    validate_files(objects, &index, &mut Validation::default())?;
     Ok(state)
 }
 
@@ -623,14 +473,11 @@ pub(crate) fn finish_bootstrap(
 /// bytes it came from, after the caller ran recovery. The root is read once,
 /// so a commit by a concurrently mounted filesystem cannot pair one
 /// generation with another generation's root bytes.
-pub(crate) fn local_head(
-    base_path: &Path,
-    key: &[u8; 32],
-    pin: &NamespacePin,
-) -> std::io::Result<(CommitState, Vec<u8>)> {
+pub(crate) fn local_head(objects: Objects<'_>) -> std::io::Result<(CommitState, Vec<u8>)> {
+    let Objects { base_path, pin, .. } = objects;
     pin.verify(base_path)?;
     let root_bytes = read_bounded_backing_file(&base_path.join(ROOT_FILE), MAX_ROOT_CIPHERTEXT)?;
-    let (_, state) = load_root_bytes_with_pin(base_path, key, root_bytes.clone(), Some(pin))?;
+    let (_, state) = load_root(objects, root_bytes.clone())?;
     pin.verify(base_path)?;
     Ok((state, root_bytes))
 }

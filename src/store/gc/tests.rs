@@ -1,127 +1,65 @@
 // SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
 
 use super::*;
-use crate::crypto::{KdfParams, SALT_LEN, kdf_path, save_kdf};
-use crate::fault::FaultInjectionGuard;
-use crate::fs::{DirChild, InodeEntry};
-use std::io::Write;
+use crate::crypto::{KeyFile, encrypt_bytes, load_key_file, replace_key_file};
+use crate::fault::{DurabilityEvent, FaultInjectionGuard};
+use crate::store::testing::{
+    TEST_PASSPHRASE as PASSPHRASE, cheap_kdf, commit_index, index_with_file, index_with_files,
+    load, prepare_store, test_key, with_objects, write_file_range,
+};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEST_ID: AtomicU64 = AtomicU64::new(0);
-const PASSPHRASE: &str = "gc-test-passphrase";
 
 fn test_directory(label: &str) -> PathBuf {
     std::env::temp_dir().join(format!(
-        "zerotrust-drive-v2-gc-{label}-{}-{}",
+        "zerotrust-drive-gc-{label}-{}-{}",
         std::process::id(),
         TEST_ID.fetch_add(1, Ordering::Relaxed)
     ))
 }
 
-fn test_index(name: &str) -> DiskIndex {
-    let root = InodeEntry {
-        name: String::new(),
-        kind: InodeKind::Directory,
-        disk_filename: String::new(),
-        size: 0,
-        perm: 0o755,
-        uid: 501,
-        gid: 20,
-        atime_secs: 1,
-        mtime_secs: 1,
-        ctime_secs: 1,
-        nlink: 2,
-        parent: 1,
-    };
-    let file = InodeEntry {
-        name: name.to_string(),
-        kind: InodeKind::File,
-        disk_filename: String::new(),
-        size: 0,
-        perm: 0o600,
-        uid: 501,
-        gid: 20,
-        atime_secs: 1,
-        mtime_secs: 1,
-        ctime_secs: 1,
-        nlink: 1,
-        parent: 1,
-    };
-    DiskIndex {
-        next_inode: 3,
-        next_file_id: 1,
-        inodes: HashMap::from([(1, root), (2, file)]),
-        children: HashMap::from([(
-            1,
-            vec![DirChild {
-                name: name.to_string(),
-                inode: 2,
-            }],
-        )]),
-        child_names: HashMap::new(),
-    }
-}
-
-fn create_store(label: &str) -> (PathBuf, [u8; 32], RecoveryFingerprint, DiskIndex) {
+fn create_store(label: &str) -> (PathBuf, StoreKey, FileIndex) {
     let directory = test_directory(label);
-    fs::create_dir_all(&directory).unwrap();
-    let kdf = KdfParams {
-        format_version: crate::crypto::FORMAT_VERSION,
-        algorithm: "argon2id".to_string(),
-        salt: vec![0x5a; SALT_LEN],
-        m_cost: 32,
-        t_cost: 1,
-        p_cost: 1,
+    let key = test_key();
+    prepare_store(&directory, &key);
+    let index = index_with_file("live.txt");
+    commit_index(&directory, &key, &index, None).unwrap();
+    (directory, key, index)
+}
+
+fn scan_store(directory: &Path, key: &StoreKey) -> std::io::Result<Scan> {
+    with_objects(directory, key, scan)
+}
+
+fn add_orphan(directory: &Path, key: &StoreKey, bytes: &[u8]) -> ObjectRef {
+    with_objects(directory, key, |objects| {
+        objects.write(ObjectKind::Data, bytes, ObjectDurability::Immediate)
+    })
+    .unwrap()
+}
+
+/// Two data chunks and the tree node that names them.
+fn add_orphan_graph(directory: &Path, key: &StoreKey) -> [ObjectRef; 3] {
+    let zeros = FileContent::Zeros;
+    let (content, size) = write_file_range(directory, key, &zeros, 0, 0, &[7; 300]).unwrap();
+    let second = CHUNK_SIZE as u64;
+    let (content, _) = write_file_range(directory, key, &content, size, second, &[8; 300]).unwrap();
+    let (level, tree) = content.object().unwrap();
+    let ciphertext = fs::read(object_path(directory, &tree)).unwrap();
+    let children = decode_children(key, tree, NodeKind::Tree { level }, &ciphertext).unwrap();
+    let [(first, NodeKind::Data), (second, NodeKind::Data)] = children[..] else {
+        panic!("unexpected children: {children:?}");
     };
-    save_kdf(&directory, &kdf).unwrap();
-    let key = try_derive_key(PASSPHRASE, &kdf).unwrap();
-    let (_, kdf_fingerprint) = load_kdf_with_fingerprint(&directory).unwrap().unwrap();
-    let index = test_index("live.txt");
-    let json = serde_json::to_vec(&index).unwrap();
-    commit(&directory, &key, &json, None, &kdf_fingerprint).unwrap();
-    (directory, key, kdf_fingerprint, index)
-}
-
-fn add_orphan(directory: &Path, key: &[u8; 32], bytes: &[u8]) -> ObjectRef {
-    write_object(directory, key, ObjectKind::Data, bytes).unwrap()
-}
-
-fn add_orphan_graph(directory: &Path, key: &[u8; 32]) -> [ObjectRef; 3] {
-    let data = add_orphan(directory, key, b"orphan graph payload");
-    let tree = write_tree(
-        directory,
-        key,
-        &TreeNode {
-            format_version: FORMAT_VERSION,
-            height: 0,
-            slots: vec![TreeSlot {
-                slot: 0,
-                child: data,
-            }],
-        },
-    )
-    .unwrap();
-    let file_root = write_file_root(
-        directory,
-        key,
-        &FileRoot {
-            format_version: FORMAT_VERSION,
-            size: b"orphan graph payload".len() as u64,
-            height: 0,
-            tree: Some(tree),
-        },
-    )
-    .unwrap();
-    [data, tree, decode_file_root(&file_root).unwrap()]
+    [first, second, tree]
 }
 
 fn persist_plan_with_partial_graph(
     directory: &Path,
-    key: &[u8; 32],
-    kdf_fingerprint: &RecoveryFingerprint,
+    key: &StoreKey,
 ) -> (GcPlan, OperationPaths, [ObjectRef; 3]) {
     let graph = add_orphan_graph(directory, key);
-    let scan = scan(directory, key, kdf_fingerprint).unwrap();
+    let scan = scan_store(directory, key).unwrap();
     assert_eq!(scan.plan.core.candidates.len(), graph.len());
     persist_gc_plan(directory, key, &scan.plan).unwrap();
     let paths = operation_paths(directory, &scan.plan.plan_id).unwrap();
@@ -134,23 +72,27 @@ fn persist_plan_with_partial_graph(
 
 fn write_test_object(
     directory: &Path,
-    key: &[u8; 32],
+    key: &StoreKey,
     kind: ObjectKind,
     id: [u8; 16],
     plaintext: &[u8],
 ) -> ObjectRef {
-    let ciphertext = encrypt_bytes(key, plaintext, &object_aad(kind, &id)).unwrap();
+    let ciphertext = encrypt_bytes(&key.data_key, plaintext, &kind.aad(&id)).unwrap();
     let reference = ObjectRef {
         id,
         digest: digest_bytes(&ciphertext),
     };
-    fs::write(object_path(directory, &reference).unwrap(), ciphertext).unwrap();
+    fs::write(object_path(directory, &reference), ciphertext).unwrap();
     reference
 }
 
-fn gc_plan_ciphertext(key: &[u8; 32], plan: &GcPlan) -> Vec<u8> {
-    let plaintext = serde_json::to_vec(plan).unwrap();
-    encrypt_bytes(key, &plaintext, &plan_aad(&plan.plan_id)).unwrap()
+fn gc_plan_ciphertext(key: &StoreKey, plan: &GcPlan) -> Vec<u8> {
+    encrypt_bytes(
+        &key.data_key,
+        &wire::to_bytes(plan),
+        &plan_aad(&plan.plan_id),
+    )
+    .unwrap()
 }
 
 fn copy_directory(source: &Path, destination: &Path) {
@@ -196,7 +138,7 @@ fn tree_snapshot(root: &Path) -> Vec<(String, Vec<u8>)> {
 
 #[test]
 fn preview_is_mutation_free() {
-    let (directory, key, _, _) = create_store("preview");
+    let (directory, key, _) = create_store("preview");
     let orphan = add_orphan(&directory, &key, b"orphan");
     let before = tree_snapshot(&directory);
 
@@ -213,7 +155,7 @@ fn preview_is_mutation_free() {
 
 #[test]
 fn quarantine_and_restore_preserve_the_authenticated_root() {
-    let (restore_dir, key, _, index) = create_store("restore");
+    let (restore_dir, key, index) = create_store("restore");
     let orphan = add_orphan(&restore_dir, &key, b"restore-orphan");
     let root_before = fs::read(restore_dir.join(ROOT_FILE)).unwrap();
     let id = gc_preview(&restore_dir, PASSPHRASE).unwrap().plan_id;
@@ -232,43 +174,36 @@ fn quarantine_and_restore_preserve_the_authenticated_root() {
 
 #[test]
 fn untrusted_evidence_and_hardlinked_objects_fail_closed() {
-    let (directory, key, kdf_fingerprint, _) = create_store("fail-closed");
+    let (directory, key, _) = create_store("fail-closed");
     let orphan = add_orphan(&directory, &key, b"evidence");
     let evidence = namespace_directory(&directory)
         .join(EVIDENCE_DIRECTORY)
         .join("provider-conflict.untrusted");
     fs::write(&evidence, b"preserve").unwrap();
-    assert!(scan(&directory, &key, &kdf_fingerprint).is_err());
-    assert!(object_path(&directory, &orphan).unwrap().exists());
+    assert!(scan_store(&directory, &key).is_err());
+    assert!(object_path(&directory, &orphan).exists());
     fs::remove_file(evidence).unwrap();
 
     let hardlink = directory.join("orphan-hardlink.keep");
-    fs::hard_link(object_path(&directory, &orphan).unwrap(), &hardlink).unwrap();
-    assert!(scan(&directory, &key, &kdf_fingerprint).is_err());
+    fs::hard_link(object_path(&directory, &orphan), &hardlink).unwrap();
+    assert!(scan_store(&directory, &key).is_err());
     assert!(hardlink.exists());
-    assert!(object_path(&directory, &orphan).unwrap().exists());
+    assert!(object_path(&directory, &orphan).exists());
 
     fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
 fn stale_preview_refuses_quarantine_without_creating_gc_state() {
-    let (directory, key, kdf_fingerprint, _) = create_store("stale-preview");
+    let (directory, key, _) = create_store("stale-preview");
     let orphan = add_orphan(&directory, &key, b"stale-orphan");
     let stale_id = gc_preview(&directory, PASSPHRASE).unwrap().plan_id;
 
     let (_, old_state) = load(&directory, &key).unwrap();
-    let changed_index = test_index("changed.txt");
-    commit(
-        &directory,
-        &key,
-        &serde_json::to_vec(&changed_index).unwrap(),
-        Some(&old_state),
-        &kdf_fingerprint,
-    )
-    .unwrap();
+    let changed_index = index_with_file("changed.txt");
+    commit_index(&directory, &key, &changed_index, Some(&old_state)).unwrap();
     let root_before_attempt = fs::read(directory.join(ROOT_FILE)).unwrap();
-    let object_before_attempt = fs::read(object_path(&directory, &orphan).unwrap()).unwrap();
+    let object_before_attempt = fs::read(object_path(&directory, &orphan)).unwrap();
 
     let error = gc_quarantine(&directory, PASSPHRASE, &stale_id).unwrap_err();
     assert!(error.contains("preview is stale"));
@@ -277,7 +212,7 @@ fn stale_preview_refuses_quarantine_without_creating_gc_state() {
         root_before_attempt
     );
     assert_eq!(
-        fs::read(object_path(&directory, &orphan).unwrap()).unwrap(),
+        fs::read(object_path(&directory, &orphan)).unwrap(),
         object_before_attempt
     );
     assert!(!namespace_directory(&directory).join(GC_DIRECTORY).exists());
@@ -287,10 +222,8 @@ fn stale_preview_refuses_quarantine_without_creating_gc_state() {
 
 #[test]
 fn partial_orphan_graph_quarantine_and_pre_marker_restore_resume() {
-    let (quarantine_directory, key, kdf_fingerprint, index) =
-        create_store("partial-graph-quarantine");
-    let (plan, paths, graph) =
-        persist_plan_with_partial_graph(&quarantine_directory, &key, &kdf_fingerprint);
+    let (quarantine_directory, key, index) = create_store("partial-graph-quarantine");
+    let (plan, paths, graph) = persist_plan_with_partial_graph(&quarantine_directory, &key);
 
     gc_quarantine(&quarantine_directory, PASSPHRASE, &plan.plan_id).unwrap();
     for reference in graph {
@@ -301,9 +234,9 @@ fn partial_orphan_graph_quarantine_and_pre_marker_restore_resume() {
     assert!(read_marker(&paths, &key, &plan.plan_id, "quarantine").unwrap());
     assert_eq!(load(&quarantine_directory, &key).unwrap().0, index);
 
-    let (restore_directory, restore_key, restore_kdf, _) = create_store("partial-graph-restore");
+    let (restore_directory, restore_key, _) = create_store("partial-graph-restore");
     let (restore_plan, restore_paths, restore_graph) =
-        persist_plan_with_partial_graph(&restore_directory, &restore_key, &restore_kdf);
+        persist_plan_with_partial_graph(&restore_directory, &restore_key);
     assert!(
         !read_marker(
             &restore_paths,
@@ -315,13 +248,12 @@ fn partial_orphan_graph_quarantine_and_pre_marker_restore_resume() {
     );
 
     let (_, previous) = load(&restore_directory, &restore_key).unwrap();
-    let changed_index = test_index("root-changed-after-preview.txt");
-    commit(
+    let changed_index = index_with_file("root-changed-after-preview.txt");
+    commit_index(
         &restore_directory,
         &restore_key,
-        &serde_json::to_vec(&changed_index).unwrap(),
+        &changed_index,
         Some(&previous),
-        &restore_kdf,
     )
     .unwrap();
     gc_restore(&restore_directory, PASSPHRASE, &restore_plan.plan_id).unwrap();
@@ -350,9 +282,9 @@ fn partial_orphan_graph_quarantine_and_pre_marker_restore_resume() {
 
 #[test]
 fn restore_fails_closed_for_both_or_missing_candidate_names() {
-    let (both_directory, key, kdf_fingerprint, _) = create_store("restore-both");
+    let (both_directory, key, _) = create_store("restore-both");
     let orphan = add_orphan(&both_directory, &key, b"preserve both");
-    let plan = scan(&both_directory, &key, &kdf_fingerprint).unwrap().plan;
+    let plan = scan_store(&both_directory, &key).unwrap().plan;
     persist_gc_plan(&both_directory, &key, &plan).unwrap();
     let paths = operation_paths(&both_directory, &plan.plan_id).unwrap();
     let name = object_name(&orphan.id);
@@ -362,15 +294,13 @@ fn restore_fails_closed_for_both_or_missing_candidate_names() {
     assert!(paths.objects.join(&name).exists());
     assert!(paths.quarantine.join(&name).exists());
 
-    let (missing_directory, missing_key, missing_kdf, _) = create_store("restore-missing");
+    let (missing_directory, missing_key, _) = create_store("restore-missing");
     let missing = add_orphan(
         &missing_directory,
         &missing_key,
         b"preserve missing evidence",
     );
-    let missing_plan = scan(&missing_directory, &missing_key, &missing_kdf)
-        .unwrap()
-        .plan;
+    let missing_plan = scan_store(&missing_directory, &missing_key).unwrap().plan;
     persist_gc_plan(&missing_directory, &missing_key, &missing_plan).unwrap();
     let missing_paths = operation_paths(&missing_directory, &missing_plan.plan_id).unwrap();
     fs::remove_file(missing_paths.objects.join(object_name(&missing.id))).unwrap();
@@ -389,9 +319,9 @@ fn restore_fails_closed_for_both_or_missing_candidate_names() {
 
 #[test]
 fn active_and_conflicted_gc_names_block_while_completed_records_anchor_new_plans() {
-    let (directory, key, kdf_fingerprint, _) = create_store("operation-audit");
+    let (directory, key, _) = create_store("operation-audit");
     add_orphan(&directory, &key, b"operation audit orphan");
-    let first_plan = scan(&directory, &key, &kdf_fingerprint).unwrap().plan;
+    let first_plan = scan_store(&directory, &key).unwrap().plan;
     persist_gc_plan(&directory, &key, &first_plan).unwrap();
     let active_error = gc_preview(&directory, PASSPHRASE).unwrap_err();
     assert!(active_error.contains("incomplete"), "{active_error}");
@@ -418,7 +348,7 @@ fn active_and_conflicted_gc_names_block_while_completed_records_anchor_new_plans
     assert_eq!(fs::read(&sibling).unwrap(), b"provider conflict");
     fs::remove_file(&sibling).unwrap();
 
-    let extra = paths.quarantine.join("provider-extra.z2");
+    let extra = paths.quarantine.join("provider-extra.z3");
     fs::write(&extra, b"provider conflict").unwrap();
     let error = gc_preview(&directory, PASSPHRASE).unwrap_err();
     assert!(error.contains("unexpected entry"), "{error}");
@@ -437,7 +367,7 @@ fn active_and_conflicted_gc_names_block_while_completed_records_anchor_new_plans
 
 #[test]
 fn partial_staged_plan_is_preserved_ignored_and_resume_uses_a_fresh_stage() {
-    let (directory, key, _, _) = create_store("partial-staged-plan");
+    let (directory, key, _) = create_store("partial-staged-plan");
     add_orphan(&directory, &key, b"partial staged plan orphan");
     let preview = gc_preview(&directory, PASSPHRASE).unwrap();
     let id = preview.plan_id;
@@ -474,9 +404,9 @@ fn partial_staged_plan_is_preserved_ignored_and_resume_uses_a_fresh_stage() {
 
 #[test]
 fn staged_control_inventory_rejects_conflicts_links_types_and_oversize() {
-    let (directory, key, kdf_fingerprint, _) = create_store("staged-control-audit");
+    let (directory, key, _) = create_store("staged-control-audit");
     add_orphan(&directory, &key, b"staged control audit orphan");
-    let plan = scan(&directory, &key, &kdf_fingerprint).unwrap().plan;
+    let plan = scan_store(&directory, &key).unwrap().plan;
     persist_gc_plan(&directory, &key, &plan).unwrap();
     gc_restore(&directory, PASSPHRASE, &plan.plan_id).unwrap();
     let paths = operation_paths(&directory, &plan.plan_id).unwrap();
@@ -535,9 +465,9 @@ fn staged_control_inventory_rejects_conflicts_links_types_and_oversize() {
 
 #[test]
 fn staged_control_eexist_preserves_fresh_evidence_and_authenticates_final() {
-    let (directory, key, kdf_fingerprint, _) = create_store("staged-eexist");
+    let (directory, key, _) = create_store("staged-eexist");
     add_orphan(&directory, &key, b"staged EEXIST orphan");
-    let plan = scan(&directory, &key, &kdf_fingerprint).unwrap().plan;
+    let plan = scan_store(&directory, &key).unwrap().plan;
     let paths = operation_paths(&directory, &plan.plan_id).unwrap();
     ensure_operation_directories(&paths).unwrap();
     let operation_directory = open_real_directory(&paths.operation).unwrap();
@@ -605,7 +535,7 @@ fn staged_control_eexist_preserves_fresh_evidence_and_authenticates_final() {
     .unwrap();
     assert_eq!(outcome, ControlPublication::Existing);
     let error = open_authenticated_plan(&invalid_operation, &key, &plan.plan_id).unwrap_err();
-    assert!(error.to_string().contains("authenticate v2 GC plan"));
+    assert!(error.to_string().contains("authenticate GC plan"));
     assert!(invalid_paths.operation.join(retained_name).exists());
     assert_eq!(
         fs::read(invalid_paths.operation.join(GC_PLAN_FILE)).unwrap(),
@@ -618,7 +548,7 @@ fn staged_control_eexist_preserves_fresh_evidence_and_authenticates_final() {
 
 #[test]
 fn relocated_stores_accept_active_and_completed_plans() {
-    let (completed_source, key, _, _) = create_store("relocate-completed-source");
+    let (completed_source, key, _) = create_store("relocate-completed-source");
     add_orphan(&completed_source, &key, b"completed relocation orphan");
     let completed_id = gc_preview(&completed_source, PASSPHRASE).unwrap().plan_id;
     gc_quarantine(&completed_source, PASSPHRASE, &completed_id).unwrap();
@@ -627,7 +557,7 @@ fn relocated_stores_accept_active_and_completed_plans() {
     copy_directory(&completed_source, &completed_copy);
     gc_preview(&completed_copy, PASSPHRASE).unwrap();
 
-    let (active_source, active_key, _, _) = create_store("relocate-active-source");
+    let (active_source, active_key, _) = create_store("relocate-active-source");
     add_orphan(&active_source, &active_key, b"active relocation orphan");
     let active_id = gc_preview(&active_source, PASSPHRASE).unwrap().plan_id;
     gc_quarantine(&active_source, PASSPHRASE, &active_id).unwrap();
@@ -643,9 +573,9 @@ fn relocated_stores_accept_active_and_completed_plans() {
 
 #[test]
 fn shared_scan_budget_fails_before_unbounded_directory_inventory_growth() {
-    let (directory, key, kdf_fingerprint, _) = create_store("shared-scan-budget");
+    let (directory, key, _) = create_store("shared-scan-budget");
     add_orphan(&directory, &key, b"shared scan budget orphan");
-    let plan = scan(&directory, &key, &kdf_fingerprint).unwrap().plan;
+    let plan = scan_store(&directory, &key).unwrap().plan;
     persist_gc_plan(&directory, &key, &plan).unwrap();
 
     let mut staging_budget = GcScanBudget::with_limit(0);
@@ -686,7 +616,7 @@ fn shared_scan_budget_fails_before_unbounded_directory_inventory_growth() {
 
 #[test]
 fn shared_scan_budget_combines_object_and_evidence_entries() {
-    let (directory, key, _, _) = create_store("combined-object-evidence-budget");
+    let (directory, key, _) = create_store("combined-object-evidence-budget");
     let namespace = namespace_directory(&directory);
     let evidence = namespace.join(EVIDENCE_DIRECTORY);
     let retained = evidence.join("provider-added-evidence.keep");
@@ -723,29 +653,24 @@ fn shared_scan_budget_combines_object_and_evidence_entries() {
 }
 
 #[test]
-fn kdf_byte_drift_blocks_quarantine_but_not_additive_restore() {
-    let (directory, key, kdf_fingerprint, _) = create_store("kdf-byte-drift");
-    let orphan = add_orphan(&directory, &key, b"semantic KDF drift");
-    let plan = scan(&directory, &key, &kdf_fingerprint).unwrap().plan;
-    persist_gc_plan(&directory, &key, &plan).unwrap();
-    let paths = operation_paths(&directory, &plan.plan_id).unwrap();
-    let name = object_name(&orphan.id);
-    fs::rename(paths.objects.join(&name), paths.quarantine.join(&name)).unwrap();
-    File::open(&paths.quarantine).unwrap().sync_all().unwrap();
-    File::open(&paths.objects).unwrap().sync_all().unwrap();
+fn a_passphrase_change_does_not_invalidate_a_plan() {
+    const NEW_PASSPHRASE: &str = "store-test-passphrase-2";
+    let (directory, key, _) = create_store("passphrase-change");
+    let orphan = add_orphan(&directory, &key, b"orphan");
+    let id = gc_preview(&directory, PASSPHRASE).unwrap().plan_id;
 
-    let kdf_path = kdf_path(&directory);
-    let params: KdfParams = serde_json::from_slice(&fs::read(&kdf_path).unwrap()).unwrap();
-    fs::write(&kdf_path, serde_json::to_vec(&params).unwrap()).unwrap();
-    let (_, changed_fingerprint) = load_kdf_with_fingerprint(&directory).unwrap().unwrap();
-    assert_ne!(changed_fingerprint, kdf_fingerprint);
+    let relocked = KeyFile::lock(NEW_PASSPHRASE, &key, cheap_kdf()).unwrap();
+    let current = load_key_file(&directory).unwrap().unwrap();
+    replace_key_file(&directory, &current, &relocked).unwrap();
+    let before = tree_snapshot(&directory);
+    let error = gc_quarantine(&directory, PASSPHRASE, &id).unwrap_err();
+    assert!(error.contains("wrong passphrase"), "{error}");
+    assert_eq!(tree_snapshot(&directory), before);
 
-    let error = gc_quarantine(&directory, PASSPHRASE, &plan.plan_id).unwrap_err();
-    assert!(error.contains("KDF metadata changed"), "{error}");
-    assert!(paths.quarantine.join(&name).exists());
-    gc_restore(&directory, PASSPHRASE, &plan.plan_id).unwrap();
-    assert!(paths.objects.join(&name).exists());
-    assert!(!paths.quarantine.join(&name).exists());
+    gc_quarantine(&directory, NEW_PASSPHRASE, &id).unwrap();
+    let paths = operation_paths(&directory, &id).unwrap();
+    assert!(paths.quarantine.join(object_name(&orphan.id)).exists());
+    assert_eq!(gc_restore(&directory, NEW_PASSPHRASE, &id).unwrap(), 1);
 
     fs::remove_dir_all(directory).unwrap();
 }
@@ -780,69 +705,67 @@ fn unknown_operation_entries_fail_closed_and_stay_untouched() {
 }
 
 #[test]
-fn generation_history_beyond_old_recursive_limit_scans_iteratively() {
+fn a_long_generation_history_scans_iteratively() {
     const GENERATIONS: u64 = 1_100;
-    let (directory, key, kdf_fingerprint, _) = create_store("long-generation-history");
-    let mut index_id = [0u8; 16];
-    index_id[0] = 0xe0;
-    let index = write_test_object(
-        &directory,
-        &key,
-        ObjectKind::Index,
-        index_id,
-        &serde_json::to_vec(&test_index("long-history.txt")).unwrap(),
-    );
-    let lineage_id = [0x33; 16];
-    let mut previous = None;
-    let mut origin = None;
-    for number in 1..=GENERATIONS {
+    let (directory, key, _) = create_store("long-generation-history");
+    let (_, state) = load(&directory, &key).unwrap();
+    let first = with_objects(&directory, &key, |objects| {
+        objects.read_generation(state.generation)
+    })
+    .unwrap();
+    let mut previous = state.generation;
+    for number in 2..=GENERATIONS {
         let generation = Generation {
-            format_version: FORMAT_VERSION,
-            number,
-            lineage_id,
-            index,
-            previous,
-            origin,
-            checkpoint: None,
+            link: GenerationLink {
+                number,
+                previous: Some(previous),
+                origin: Some(state.generation),
+                ..first.link.clone()
+            },
+            ..first.clone()
         };
         let mut id = [0u8; 16];
         id[0] = 0xe1;
         id[8..].copy_from_slice(&number.to_be_bytes());
-        let reference = write_test_object(
+        previous = write_test_object(
             &directory,
             &key,
             ObjectKind::Generation,
             id,
-            &serialize_metadata(&generation, "test generation").unwrap(),
+            &wire::to_bytes(&generation),
         );
-        if number == 1 {
-            origin = Some(reference);
-        }
-        previous = Some(reference);
     }
-    let (root, _) = prepare_root(&key, previous.unwrap()).unwrap();
+    let (root, _) = prepare_root(&key, previous).unwrap();
     fs::write(directory.join(ROOT_FILE), root).unwrap();
 
-    let scan = scan(&directory, &key, &kdf_fingerprint).unwrap();
+    let scan = scan_store(&directory, &key).unwrap();
     assert!(scan.reachable_objects > GENERATIONS as usize);
 
     fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
-fn gc_plan_streaming_limit_fails_before_exceeding_bound() {
-    let mut limiter = GcPlanSizeLimiter {
-        written: 0,
-        maximum: 3,
+fn a_plan_above_the_size_limit_is_refused() {
+    let (directory, key, _) = create_store("plan-size");
+    let mut plan = scan_store(&directory, &key).unwrap().plan;
+    ensure_plan_fits(&plan).unwrap();
+    let candidate = ObjectIdentity {
+        reference: ObjectRef {
+            id: [1; 16],
+            digest: [2; 32],
+        },
+        ciphertext_len: 3,
     };
-    assert_eq!(limiter.write(b"abc").unwrap(), 3);
-    let error = limiter.write(b"d").unwrap_err();
+    plan.core.candidates = vec![candidate; MAX_GC_PLAN_CIPHERTEXT as usize / 56];
+    let error = ensure_plan_fits(&plan).unwrap_err();
     assert_eq!(error.raw_os_error(), Some(libc::EFBIG));
+
+    fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
 fn quarantine_resumes_after_every_durability_checkpoint() {
-    let (trace, key, _, _) = create_store("fault-trace");
+    let (trace, key, _) = create_store("fault-trace");
     add_orphan(&trace, &key, b"checkpoint-orphan");
     let trace_id = gc_preview(&trace, PASSPHRASE).unwrap().plan_id;
     let recorder = FaultInjectionGuard::record();
@@ -857,7 +780,7 @@ fn quarantine_resumes_after_every_durability_checkpoint() {
     fs::remove_dir_all(trace).unwrap();
 
     for checkpoint in 1..=events.len() {
-        let (directory, key, _, index) = create_store(&format!("fault-{checkpoint}"));
+        let (directory, key, index) = create_store(&format!("fault-{checkpoint}"));
         add_orphan(&directory, &key, b"checkpoint-orphan");
         let root_before = fs::read(directory.join(ROOT_FILE)).unwrap();
         let id = gc_preview(&directory, PASSPHRASE).unwrap().plan_id;
@@ -874,12 +797,36 @@ fn quarantine_resumes_after_every_durability_checkpoint() {
     }
 }
 
-fn quarantined_store(label: &str) -> (PathBuf, [u8; 32], DiskIndex, String) {
-    let (directory, key, _, index) = create_store(label);
+fn quarantined_store(label: &str) -> (PathBuf, StoreKey, FileIndex, String) {
+    let (directory, key, index) = create_store(label);
     add_orphan(&directory, &key, b"operation-checkpoint-orphan");
     let id = gc_preview(&directory, PASSPHRASE).unwrap().plan_id;
     gc_quarantine(&directory, PASSPHRASE, &id).unwrap();
     (directory, key, index, id)
+}
+
+/// The documented way to free the space of quarantined objects.
+#[test]
+fn a_finished_quarantine_may_be_deleted_by_hand() {
+    let (directory, key, index, first) = quarantined_store("delete-quarantine");
+    fs::remove_dir_all(
+        namespace_directory(&directory)
+            .join(GC_DIRECTORY)
+            .join(&first),
+    )
+    .unwrap();
+
+    let (loaded, state) = load(&directory, &key).unwrap();
+    assert_eq!(loaded, index);
+    commit_index(&directory, &key, &index_with_file("later"), Some(&state)).unwrap();
+    let orphan = add_orphan(&directory, &key, b"found after the deletion");
+    let second = gc_preview(&directory, PASSPHRASE).unwrap();
+    assert_eq!(second.candidate_objects, 1);
+    gc_quarantine(&directory, PASSPHRASE, &second.plan_id).unwrap();
+    assert!(!object_path(&directory, &orphan).exists());
+    load(&directory, &key).unwrap();
+
+    fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
@@ -912,7 +859,7 @@ fn restore_resumes_after_every_durability_checkpoint() {
 
 #[test]
 fn torn_and_zero_length_orphans_are_preserved_unidentified_and_never_quarantined() {
-    let (directory, key, _, index) = create_store("torn-orphans");
+    let (directory, key, index) = create_store("torn-orphans");
     let baseline = gc_preview(&directory, PASSPHRASE).unwrap();
     assert_eq!(baseline.candidate_objects, 0);
     assert_eq!(baseline.preserved_unidentified_objects, 0);
@@ -934,9 +881,9 @@ fn torn_and_zero_length_orphans_are_preserved_unidentified_and_never_quarantined
     let torn_id = [0x33; 16];
     let torn_name = object_name(&torn_id);
     let valid_ct = encrypt_bytes(
-        &key,
+        &key.data_key,
         b"payload that was truncated mid-write before fsync",
-        &object_aad(ObjectKind::Data, &torn_id),
+        &ObjectKind::Data.aad(&torn_id),
     )
     .unwrap();
     let torn_bytes = valid_ct[..valid_ct.len() - 8].to_vec();
@@ -994,7 +941,7 @@ fn torn_and_zero_length_orphans_are_preserved_unidentified_and_never_quarantined
 
     // With only torn/unidentified orphans in a store, preview succeeds and
     // quarantine refuses to touch them.
-    let (only_torn_dir, only_torn_key, _, _) = create_store("torn-orphans-only");
+    let (only_torn_dir, only_torn_key, _) = create_store("torn-orphans-only");
     let only_baseline = gc_preview(&only_torn_dir, PASSPHRASE).unwrap();
     let only_objects = namespace_directory(&only_torn_dir).join(OBJECTS_DIRECTORY);
     let only_zero = only_objects.join(&zero_name);
@@ -1029,13 +976,18 @@ fn torn_and_zero_length_orphans_are_preserved_unidentified_and_never_quarantined
 
 #[test]
 fn identify_orphan_propagates_io_errors_and_digest_changes() {
-    let (directory, key, _, _) = create_store("identify-orphan-io");
+    let (directory, key, _) = create_store("identify-orphan-io");
     let orphan = add_orphan(&directory, &key, b"orphan for io error check");
     let mut budget = GcScanBudget::production();
     let (_, inventory) = inventory_objects(&directory, &mut budget).unwrap();
     let identity = inventory.get(&orphan.id).unwrap().clone();
-    let walker = GraphWalker::new(&directory, &key);
-    let path = object_path(&directory, &orphan).unwrap();
+    let pin = NamespacePin::capture(&directory).unwrap();
+    let walker = GraphWalker::new(Objects {
+        base_path: &directory,
+        key: &key,
+        pin: &pin,
+    });
+    let path = object_path(&directory, &orphan);
 
     // Missing file after inventory must propagate NotFound, not return Ok(None).
     let original = fs::read(&path).unwrap();
@@ -1067,7 +1019,7 @@ fn identify_orphan_propagates_io_errors_and_digest_changes() {
     fs::write(&path, &original).unwrap();
     assert_eq!(
         walker.identify_orphan(&identity).unwrap(),
-        Some(ExpectedObject::Data)
+        Some(NodeKind::Data)
     );
 
     fs::remove_dir_all(directory).unwrap();
@@ -1075,11 +1027,11 @@ fn identify_orphan_propagates_io_errors_and_digest_changes() {
 
 #[test]
 fn gc_plan_carries_a_consistent_inventory_summary() {
-    let (directory, key, kdf_fingerprint, _) = create_store("gc-plan-summary");
+    let (directory, key, _) = create_store("gc-plan-summary");
     add_orphan(&directory, &key, b"kat orphan payload");
 
-    let scan = scan(&directory, &key, &kdf_fingerprint).unwrap();
-    assert_eq!(scan.plan.gc_version, GC_VERSION);
+    let scan = scan_store(&directory, &key).unwrap();
+    assert_eq!(scan.plan.core.format_version, FORMAT_VERSION);
     let summary = &scan.plan.core.inventory_summary;
     assert_eq!(summary.total_candidate_objects, 1);
     assert_eq!(
@@ -1089,33 +1041,22 @@ fn gc_plan_carries_a_consistent_inventory_summary() {
         summary.inventory_object_count
     );
     // Deterministic plan_id is invariant to re-serialization.
-    assert_eq!(plan_id(&scan.plan.core).unwrap(), scan.plan.plan_id);
+    assert_eq!(plan_id(&scan.plan.core), scan.plan.plan_id);
 
     fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
 fn origin_checkpoint_compaction_reclaims_prior_generations_and_honors_keep_generations() {
-    let (directory, key, kdf_fingerprint, _) = create_store("c7-compact-and-gc");
-    let pin = NamespacePin::capture(&directory).unwrap();
-    let (_, mut state) = load_with_pin(&directory, &key, &pin).unwrap();
+    let (directory, key, _) = create_store("c7-compact-and-gc");
+    let (_, mut state) = load(&directory, &key).unwrap();
     let mut gen_refs = vec![state.generation];
     for i in 2..=10u64 {
-        let mut idx = test_index("evolving.bin");
-        let data = format!("generation-{i}-content-{}", "x".repeat(64));
-        let updated = import_authenticated_file(&directory, &key, data.as_bytes()).unwrap();
-        let entry = idx.inodes.get_mut(&2).unwrap();
-        entry.disk_filename = updated;
-        entry.size = data.len() as u64;
-        let next = commit_with_phase_pinned(
-            &directory,
-            &key,
-            &serde_json::to_vec(&idx).unwrap(),
-            Some(&state),
-            &kdf_fingerprint,
-            &pin,
-        )
-        .unwrap();
+        let data = format!("generation-{i}-content-{}", "x".repeat(300));
+        let (content, size) =
+            write_file_range(&directory, &key, &FileContent::Zeros, 0, 0, data.as_bytes()).unwrap();
+        let idx = index_with_files(&[("evolving.bin", &content, size)]);
+        let next = commit_index(&directory, &key, &idx, Some(&state)).unwrap();
         gen_refs.push(next.generation);
         state = next;
     }
@@ -1179,34 +1120,33 @@ fn origin_checkpoint_compaction_reclaims_prior_generations_and_honors_keep_gener
 
     // Remount recovery + full live file scrub MUST succeed WITHOUT generations 1..=10!
     for g in &gen_refs {
-        assert!(!object_path(&directory, g).unwrap().exists());
+        assert!(!object_path(&directory, g).exists());
     }
-    let mut cache = ValidatedObjectCache::new();
+    let mut validation = Validation::default();
     assert!(
-        !recover_with_namespace_pin(&directory, &key, &kdf_fingerprint, &pin, &mut cache).unwrap()
+        !with_objects(&directory, &key, |objects| super::super::recover(
+            objects,
+            &mut validation
+        ))
+        .unwrap()
     );
-    let (loaded_idx, loaded_state) = load_with_pin(&directory, &key, &pin).unwrap();
-    assert_eq!(loaded_state.number, 11);
-    validate_reachable_files_with_pin(&directory, &key, &loaded_idx, &pin, &mut cache).unwrap();
+    let (loaded_idx, loaded_state) = load(&directory, &key).unwrap();
+    assert_eq!(loaded_state.number(), 11);
+    with_objects(&directory, &key, |objects| {
+        validate_files(objects, &loaded_idx, &mut validation)
+    })
+    .unwrap();
 
     // Restore brings all prior generations back cleanly.
     gc_restore(&directory, PASSPHRASE, &plan_id).unwrap();
     for g in &gen_refs {
-        assert!(object_path(&directory, g).unwrap().exists());
+        assert!(object_path(&directory, g).exists());
     }
 
     // Repeated compaction (commit gen 12, then compact -> gen 13 seq=2) preserves genesis_origin == G_1!
-    let idx12 = test_index("after-seq1.txt");
-    let s12 = commit_with_phase_pinned(
-        &directory,
-        &key,
-        &serde_json::to_vec(&idx12).unwrap(),
-        Some(&loaded_state),
-        &kdf_fingerprint,
-        &pin,
-    )
-    .unwrap();
-    assert_eq!(s12.number, 12);
+    let idx12 = index_with_file("after-seq1.txt");
+    let s12 = commit_index(&directory, &key, &idx12, Some(&loaded_state)).unwrap();
+    assert_eq!(s12.number(), 12);
     let report_seq2 = ledger::compact(
         &directory,
         PASSPHRASE,
@@ -1219,8 +1159,9 @@ fn origin_checkpoint_compaction_reclaims_prior_generations_and_honors_keep_gener
     .unwrap();
     assert!(report_seq2.checkpoint_created);
     assert_eq!(report_seq2.head_generation, 13);
-    let (_, head13) = load_with_pin(&directory, &key, &pin).unwrap();
+    let (_, head13) = load(&directory, &key).unwrap();
     let ckpt2 = head13
+        .link
         .checkpoint
         .expect("gen 13 must carry seq=2 checkpoint");
     assert_eq!(ckpt2.sequence, 2);
@@ -1228,27 +1169,23 @@ fn origin_checkpoint_compaction_reclaims_prior_generations_and_honors_keep_gener
     assert_eq!(ckpt2.prior_origin, loaded_state.generation);
     assert_eq!(ckpt2.prior_origin_number, 11);
 
-    drop(pin);
     fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
 fn streaming_gc_scan_plan_id_is_invariant_to_chunk_size() {
-    let (directory, key, kdf_fingerprint, _) = create_store("streaming-chunk-invariant");
+    let (directory, key, _) = create_store("streaming-chunk-invariant");
     for i in 0..32u8 {
         add_orphan(&directory, &key, &[i; 64]);
     }
 
     let wide_plan_id = {
         let _chunk = gc_scan_chunk_override::Guard::set(10_000);
-        scan(&directory, &key, &kdf_fingerprint)
-            .unwrap()
-            .plan
-            .plan_id
+        scan_store(&directory, &key).unwrap().plan.plan_id
     };
     let narrow_scan = {
         let _chunk = gc_scan_chunk_override::Guard::set(4);
-        scan(&directory, &key, &kdf_fingerprint).unwrap()
+        scan_store(&directory, &key).unwrap()
     };
     assert_eq!(
         narrow_scan.plan.plan_id, wide_plan_id,
@@ -1269,10 +1206,10 @@ fn streaming_gc_scan_plan_id_is_invariant_to_chunk_size() {
     {
         let _chunk = gc_scan_chunk_override::Guard::set(4);
         let fresh_id = gc_preview(&directory, PASSPHRASE).unwrap().plan_id;
-        let fresh_plan = scan(&directory, &key, &kdf_fingerprint).unwrap().plan;
+        let fresh_plan = scan_store(&directory, &key).unwrap().plan;
         persist_gc_plan(&directory, &key, &fresh_plan).unwrap();
         let (_, current) = load(&directory, &key).unwrap();
-        let live_path = object_path(&directory, &current.generation).unwrap();
+        let live_path = object_path(&directory, &current.generation);
         let orig = fs::read(&live_path).unwrap();
         let mut tampered = orig.clone();
         tampered[0] ^= 0xff;
@@ -1286,7 +1223,7 @@ fn streaming_gc_scan_plan_id_is_invariant_to_chunk_size() {
 
 #[test]
 fn bounded_gc_plan_batches_orphans_across_multiple_quarantines_and_restores() {
-    let (directory, key, _, _) = create_store("bounded-batches");
+    let (directory, key, _) = create_store("bounded-batches");
     let mut orphans = Vec::new();
     for i in 0..8u8 {
         orphans.push(add_orphan(&directory, &key, &[0x50 + i; 48]));
@@ -1329,7 +1266,7 @@ fn bounded_gc_plan_batches_orphans_across_multiple_quarantines_and_restores() {
     assert_eq!(gc_restore(&directory, PASSPHRASE, &id2).unwrap(), 3);
     assert_eq!(gc_restore(&directory, PASSPHRASE, &id1).unwrap(), 3);
     for orphan in &orphans {
-        assert!(object_path(&directory, orphan).unwrap().exists());
+        assert!(object_path(&directory, orphan).exists());
     }
 
     fs::remove_dir_all(directory).unwrap();
@@ -1354,11 +1291,11 @@ fn streaming_gc_bucket_ranges_cover_full_keyspace_without_gaps() {
 
     // Verify for_each_object_streaming still sees an object in prefix 0x00
     // even when Pass 0 histogram reported 0 for prefix 0x00.
-    let (directory, key, _, _) = create_store("streaming-leading-zero-coverage");
+    let (directory, key, _) = create_store("streaming-leading-zero-coverage");
     let objects_dir = namespace_directory(&directory).join(OBJECTS_DIRECTORY);
     let low_id = [0x00u8; 16];
     let low_name = object_name(&low_id);
-    let ct = encrypt_bytes(&key, b"low-prefix", &object_aad(ObjectKind::Data, &low_id)).unwrap();
+    let ct = encrypt_bytes(&key.data_key, b"low-prefix", &ObjectKind::Data.aad(&low_id)).unwrap();
     fs::write(objects_dir.join(&low_name), ct).unwrap();
 
     let mut seen = HashSet::new();
@@ -1379,8 +1316,8 @@ fn streaming_gc_bucket_ranges_cover_full_keyspace_without_gaps() {
 fn gc_preview_refuses_ledger_tip_from_different_lineage() {
     // Two independent stores sharing the same KDF params and passphrase
     // (same key and KDF fingerprint) but different random lineage_ids.
-    let (store_a, _, _, _) = create_store("gc-ledger-lineage-a");
-    let (store_b, _, _, _) = create_store("gc-ledger-lineage-b");
+    let (store_a, _, _) = create_store("gc-ledger-lineage-a");
+    let (store_b, _, _) = create_store("gc-ledger-lineage-b");
     ledger::compact(
         &store_a,
         PASSPHRASE,

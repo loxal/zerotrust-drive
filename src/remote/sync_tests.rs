@@ -1,14 +1,18 @@
 // SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
 
 use super::*;
-use crate::crypto::{KdfParams, load_kdf_with_fingerprint, save_kdf, try_derive_key};
+use crate::crypto::{KeyFile, StoreKey, save_key_file};
 use crate::fault::{DurabilityCheckpoint, DurabilityEvent, FaultInjectionGuard};
-use crate::fs::{DirChild, DiskIndex, InodeEntry, InodeKind};
 use crate::remote::TestDir;
-use crate::remote::config::test_kdf;
+use crate::remote::cli::unlock_remote;
 use crate::remote::fake::{FakeDrive, Fault, Op, REFRESH_TOKEN, ROOT_ID};
 use crate::remote::gdrive::{FOLDER_MIME, GoogleDrive};
 use crate::remote::oauth::{Endpoints, RefreshTokenSource, test_client};
+use crate::store::testing::{
+    cheap_kdf, commit_index, empty_index, file_entry, load, read_file_range, recover, with_objects,
+    write_file_range,
+};
+use crate::store::{FileContent, FileIndex, InodeKind};
 
 pub(crate) const PASSPHRASE: &str = "sync-test-passphrase";
 pub(crate) const CANARY: &[u8] = b"PLAINTEXT-CANARY-7f3a";
@@ -126,8 +130,10 @@ impl Env {
         let base = dir.path().join("store");
         std::fs::create_dir_all(&base).unwrap();
         let remote_kdf = remote_kdf(&self.remote()).unwrap();
-        let kdf: KdfParams = serde_json::from_slice(&remote_kdf.bytes).unwrap();
-        let key = try_derive_key(passphrase, &kdf).unwrap();
+        let key = match unlock_remote(&remote_kdf.bytes, passphrase) {
+            Ok(key) => key,
+            Err(error) => return Err((dir, error)),
+        };
         let mut state = RemoteState::open(&dir.path().join("state"), &self.folder).unwrap();
         match bootstrap(
             &self.remote(),
@@ -140,7 +146,7 @@ impl Env {
             Ok(report) => {
                 assert_eq!(report.outcome, PullOutcome::Bootstrapped);
                 drop(state);
-                Ok(Store::open(dir, key))
+                Ok(Store::open(dir, &key))
             }
             Err(error) => Err((dir, error)),
         }
@@ -156,72 +162,68 @@ impl Env {
 pub(crate) struct Store {
     pub(crate) dir: TestDir,
     pub(crate) base: PathBuf,
-    pub(crate) key: [u8; 32],
+    pub(crate) key: StoreKey,
     pub(crate) kdf_bytes: Vec<u8>,
-    fingerprint: RecoveryFingerprint,
     pub(crate) pin: NamespacePin,
     pub(crate) head: CommitState,
-    /// Name => (plaintext, encoded file root).
-    files: BTreeMap<String, (Vec<u8>, String)>,
+    index: FileIndex,
+    contents: BTreeMap<String, Vec<u8>>,
 }
 
 impl Store {
-    pub(crate) fn create(label: &str, kdf: KdfParams, files: &[(&str, Vec<u8>)]) -> Self {
-        Self::create_in(TestDir::new(label), kdf, files)
+    pub(crate) fn create(label: &str, files: &[(&str, Vec<u8>)]) -> Self {
+        Self::create_in(TestDir::new(label), files)
     }
 
     /// Creates the store in `dir/store`; `dir` must exist.
-    pub(crate) fn create_in(dir: TestDir, kdf: KdfParams, files: &[(&str, Vec<u8>)]) -> Self {
+    pub(crate) fn create_in(dir: TestDir, files: &[(&str, Vec<u8>)]) -> Self {
         let base = dir.path().join("store");
         std::fs::create_dir_all(&base).unwrap();
-        save_kdf(&base, &kdf).unwrap();
-        let key = try_derive_key(PASSPHRASE, &kdf).unwrap();
-        let (_, fingerprint) = load_kdf_with_fingerprint(&base).unwrap().unwrap();
-        let mut entries = BTreeMap::new();
+        let key = StoreKey::random();
+        let key_file = KeyFile::lock(PASSPHRASE, &key, cheap_kdf()).unwrap();
+        save_key_file(&base, &key_file).unwrap();
+        let mut index = empty_index();
         for (name, plaintext) in files {
-            let root = store::import_authenticated_file(&base, &key, plaintext).unwrap();
-            entries.insert(name.to_string(), (plaintext.clone(), root));
+            put_file(&base, &key, &mut index, name, plaintext);
         }
-        let head = store::commit(&base, &key, &index_json(&entries), None, &fingerprint).unwrap();
-        let pin = NamespacePin::capture(&base).unwrap();
+        let head = commit_index(&base, &key, &index, None).unwrap();
+        index.committed(BTreeMap::new());
         Self {
             kdf_bytes: std::fs::read(base.join("_kdf.json")).unwrap(),
+            pin: NamespacePin::capture(&base).unwrap(),
             dir,
             base,
             key,
-            fingerprint,
-            pin,
             head,
-            files: entries,
+            index,
+            contents: files
+                .iter()
+                .map(|(name, plaintext)| (name.to_string(), plaintext.clone()))
+                .collect(),
         }
     }
 
     pub(crate) fn origin(label: &str) -> Self {
         Self::create(
             label,
-            test_kdf(),
-            &[("a.txt", content(1, 100)), ("big.bin", content(2, 300_000))],
+            &[("a.txt", content(1, 400)), ("big.bin", content(2, 300_000))],
         )
     }
 
     /// Opens a replica the way the CLI does after a bootstrap.
-    pub(crate) fn open(dir: TestDir, key: [u8; 32]) -> Self {
+    pub(crate) fn open(dir: TestDir, key: &StoreKey) -> Self {
         let base = dir.path().join("store");
-        let (_, fingerprint) = load_kdf_with_fingerprint(&base).unwrap().unwrap();
-        let pin = NamespacePin::capture(&base).unwrap();
-        let mut validated_objects = store::ValidatedObjectCache::new();
-        store::recover_with_namespace_pin(&base, &key, &fingerprint, &pin, &mut validated_objects)
-            .unwrap();
-        let (head, _) = replica::local_head(&base, &key, &pin).unwrap();
+        recover(&base, key).unwrap();
+        let (head, _) = with_objects(&base, key, replica::local_head).unwrap();
         let mut store = Self {
             kdf_bytes: std::fs::read(base.join("_kdf.json")).unwrap(),
+            pin: NamespacePin::capture(&base).unwrap(),
             dir,
             base,
-            key,
-            fingerprint,
-            pin,
+            key: key.clone(),
             head,
-            files: BTreeMap::new(),
+            index: empty_index(),
+            contents: BTreeMap::new(),
         };
         store.reload();
         store
@@ -229,45 +231,31 @@ impl Store {
 
     /// Re-reads the head and files after a pull.
     pub(crate) fn reload(&mut self) {
-        let (index, head) = store::load(&self.base, &self.key).unwrap();
-        self.head = head;
-        self.files = index
-            .inodes
-            .values()
-            .filter(|inode| matches!(inode.kind, InodeKind::File))
-            .map(|inode| {
-                let plaintext = store::read_file_range(
-                    &self.base,
-                    &self.key,
-                    &inode.disk_filename,
-                    inode.size,
-                    0,
-                    inode.size as usize,
-                )
-                .unwrap();
-                (inode.name.clone(), (plaintext, inode.disk_filename.clone()))
+        let (index, head) = load(&self.base, &self.key).unwrap();
+        self.contents = index
+            .iter()
+            .filter(|(_, entry)| entry.kind == InodeKind::File)
+            .map(|(_, entry)| {
+                let len = usize::try_from(entry.size).unwrap();
+                let plaintext =
+                    read_file_range(&self.base, &self.key, &entry.content, entry.size, 0, len)
+                        .unwrap();
+                (entry.name.clone(), plaintext)
             })
             .collect();
+        self.head = head;
+        self.index = index;
     }
 
     pub(crate) fn write(&mut self, name: &str, plaintext: Vec<u8>) {
-        let root = store::import_authenticated_file(&self.base, &self.key, &plaintext).unwrap();
-        self.files.insert(name.to_string(), (plaintext, root));
-        self.head = store::commit(
-            &self.base,
-            &self.key,
-            &index_json(&self.files),
-            Some(&self.head),
-            &self.fingerprint,
-        )
-        .unwrap();
+        put_file(&self.base, &self.key, &mut self.index, name, &plaintext);
+        self.head = commit_index(&self.base, &self.key, &self.index, Some(&self.head)).unwrap();
+        self.index.committed(BTreeMap::new());
+        self.contents.insert(name.to_string(), plaintext);
     }
 
     pub(crate) fn contents(&self) -> BTreeMap<String, Vec<u8>> {
-        self.files
-            .iter()
-            .map(|(name, (plaintext, _))| (name.clone(), plaintext.clone()))
-            .collect()
+        self.contents.clone()
     }
 
     pub(crate) fn local(&self) -> LocalStore<'_> {
@@ -275,7 +263,6 @@ impl Store {
             base: &self.base,
             key: &self.key,
             kdf_bytes: &self.kdf_bytes,
-            kdf_fingerprint: &self.fingerprint,
             pin: &self.pin,
             display: "test-store",
         }
@@ -286,55 +273,20 @@ impl Store {
     }
 }
 
-fn index_json(files: &BTreeMap<String, (Vec<u8>, String)>) -> Vec<u8> {
-    let directory = |name: &str, parent| InodeEntry {
-        name: name.to_string(),
-        kind: InodeKind::Directory,
-        disk_filename: String::new(),
-        size: 0,
-        perm: 0o755,
-        uid: 501,
-        gid: 20,
-        atime_secs: 1,
-        mtime_secs: 1,
-        ctime_secs: 1,
-        nlink: 2,
-        parent,
-    };
-    let mut inodes = HashMap::from([(1, directory("", 1))]);
-    let mut children = Vec::new();
-    for (position, (name, (plaintext, root))) in files.iter().enumerate() {
-        let inode = position as u64 + 2;
-        inodes.insert(
-            inode,
-            InodeEntry {
-                name: name.clone(),
-                kind: InodeKind::File,
-                disk_filename: root.clone(),
-                size: plaintext.len() as u64,
-                perm: 0o600,
-                uid: 501,
-                gid: 20,
-                atime_secs: 1,
-                mtime_secs: 1,
-                ctime_secs: 1,
-                nlink: 1,
-                parent: 1,
-            },
-        );
-        children.push(DirChild {
-            name: name.clone(),
-            inode,
-        });
+/// Stores `plaintext` as the whole content of `name`.
+fn put_file(base: &Path, key: &StoreKey, index: &mut FileIndex, name: &str, plaintext: &[u8]) {
+    let (content, size) =
+        write_file_range(base, key, &FileContent::Zeros, 0, 0, plaintext).unwrap();
+    match index.child(1, name) {
+        Some(inode) => {
+            let entry = index.get_mut(inode).unwrap();
+            entry.content = content;
+            entry.size = size;
+        }
+        None => {
+            index.create(file_entry(name, &content, size));
+        }
     }
-    serde_json::to_vec(&DiskIndex {
-        next_inode: files.len() as u64 + 2,
-        next_file_id: 1,
-        inodes,
-        children: HashMap::from([(1, children)]),
-        child_names: HashMap::new(),
-    })
-    .unwrap()
 }
 
 /// Times a first pull of many small files from the fake Drive, the local
@@ -364,7 +316,7 @@ fn bench_first_pull_of_many_small_files() {
         .map(|(name, bytes)| (name.as_str(), bytes.clone()))
         .collect();
     let env = Env::new();
-    let origin = Store::create("bench-pull-origin", test_kdf(), &named);
+    let origin = Store::create("bench-pull-origin", &named);
     env.push(&origin).unwrap();
     let dir = TestDir::new("bench-pull");
     let base = dir.path().join("store");
@@ -428,7 +380,7 @@ fn push_then_bootstrap_round_trips_every_file_as_ciphertext_only() {
     let env = Env::new();
     let origin = Store::origin("round-trip-origin");
     let report = env.push(&origin).unwrap();
-    assert_eq!(report.number, origin.head.number);
+    assert_eq!(report.number, origin.head.number());
     assert_eq!(report.previous, None);
     assert_eq!((report.packs, report.up_to_date), (1, false));
     assert!(report.objects >= 4, "{report:?}");
@@ -455,7 +407,7 @@ fn push_then_bootstrap_round_trips_every_file_as_ciphertext_only() {
         PullOutcome::UpToDate
     );
     assert_eq!(env.status(&replica).relation, Relation::Equal);
-    assert_eq!(root_records(&env, origin.head.number), 1);
+    assert_eq!(root_records(&env, origin.head.number()), 1);
 }
 
 #[test]
@@ -464,7 +416,7 @@ fn incremental_push_and_pull_fast_forward_several_generations_both_ways() {
     let mut origin = Store::origin("incremental-origin");
     env.push(&origin).unwrap();
     let mut replica = env.clone_store("incremental-replica");
-    let first = origin.head.number;
+    let first = origin.head.number();
 
     origin.write("b.txt", content(3, 5_000));
     origin.write("a.txt", content(4, 70_000));
@@ -481,7 +433,7 @@ fn incremental_push_and_pull_fast_forward_several_generations_both_ways() {
         (2, 1),
         "only the new pack is fetched"
     );
-    assert_eq!(pulled.number, origin.head.number);
+    assert_eq!(pulled.number, origin.head.number());
     assert_eq!(replica.contents(), origin.contents());
 
     replica.write("c.txt", content(5, 1));
@@ -562,9 +514,7 @@ fn bootstrap_with_the_wrong_passphrase_writes_nothing() {
 fn a_different_store_cannot_push_into_the_folder() {
     let env = Env::new();
     env.push(&Store::origin("foreign-store-origin")).unwrap();
-    let mut kdf = test_kdf();
-    kdf.salt = vec![7; kdf.salt.len()];
-    let other = Store::create("foreign-store-other", kdf, &[("x", content(13, 10))]);
+    let other = Store::create("foreign-store-other", &[("x", content(13, 10))]);
     assert!(matches!(env.push(&other), Err(RemoteError::Diverged(_))));
     assert_eq!(env.status(&other).relation, Relation::DifferentStore);
 }
@@ -637,7 +587,7 @@ fn a_damaged_pack_is_reported_and_its_objects_are_uploaded_again() {
     );
     let cache2 = origin.state(&env.folder).load_pack_cache().unwrap();
     let comp2 = cache2.compensated_damaged.as_ref().unwrap();
-    assert_eq!(comp2.generation_number, origin.head.number);
+    assert_eq!(comp2.generation_number, origin.head.number());
     assert!(comp2.packs.contains(&pack.name));
 
     let replica = env.clone_store("damaged-replica");
@@ -686,7 +636,7 @@ fn a_damaged_pack_is_reported_and_its_objects_are_uploaded_again() {
     );
     let cache4 = origin.state(&env.folder).load_pack_cache().unwrap();
     let comp4 = cache4.compensated_damaged.as_ref().unwrap();
-    assert_eq!(comp4.generation_number, origin.head.number);
+    assert_eq!(comp4.generation_number, origin.head.number());
     assert!(comp4.packs.contains(&pack.name));
     assert!(comp4.packs.contains(&pack3.name));
 
@@ -842,7 +792,7 @@ fn a_pull_makes_its_objects_durable_with_one_barrier_before_publishing() {
 
     let recorder = FaultInjectionGuard::record();
     let mut replica = env.clone_store("barrier-replica");
-    assert_one_barrier_before(&recorder.checkpoints(), "publish replicated v2 root");
+    assert_one_barrier_before(&recorder.checkpoints(), "publish replicated root");
 
     origin.write("b.txt", content(3, 5_000));
     origin.write("c.txt", content(4, 90_000));
@@ -852,7 +802,7 @@ fn a_pull_makes_its_objects_durable_with_one_barrier_before_publishing() {
         env.pull(&mut replica).unwrap().outcome,
         PullOutcome::Advanced
     );
-    assert_one_barrier_before(&recorder.checkpoints(), "publish authenticated v2 manifest");
+    assert_one_barrier_before(&recorder.checkpoints(), "publish authenticated manifest");
     drop(recorder);
     assert_eq!(replica.contents(), origin.contents());
 }
@@ -988,8 +938,8 @@ fn listing_lag_neither_breaks_nor_duplicates_publication() {
     origin.write("b.txt", content(16, 10));
     env.push(&origin).unwrap();
     env.drain_faults();
-    assert_eq!(root_records(&env, origin.head.number - 1), 1);
-    assert_eq!(root_records(&env, origin.head.number), 1);
+    assert_eq!(root_records(&env, origin.head.number() - 1), 1);
+    assert_eq!(root_records(&env, origin.head.number()), 1);
     assert_eq!(env.named("zdrive-remote.json").len(), 1);
     let replica = env.clone_store("lag-replica");
     assert_eq!(replica.contents(), origin.contents());
@@ -1016,14 +966,14 @@ fn an_ambiguous_root_create_converges_on_its_saved_id() {
         .pending_root
         .clone()
         .unwrap();
-    assert_eq!(root_records(&env, origin.head.number), 1);
+    assert_eq!(root_records(&env, origin.head.number()), 1);
 
     for _ in 0..10 {
         env.fake.fault(Op::List, Fault::ListLag);
     }
     assert!(env.push(&origin).unwrap().up_to_date);
     env.drain_faults();
-    assert_eq!(root_records(&env, origin.head.number), 1);
+    assert_eq!(root_records(&env, origin.head.number()), 1);
     let state = origin.state(&env.folder).record;
     assert!(state.pending_root.is_none());
     assert_eq!(state.synced.unwrap().record, pending.file_id);
@@ -1063,11 +1013,7 @@ fn a_quota_failure_is_typed_and_the_sealed_pack_is_resumed() {
 #[test]
 fn an_interrupted_resumable_upload_resumes_its_session() {
     let env = Env::resumable();
-    let origin = Store::create(
-        "session-origin",
-        test_kdf(),
-        &[("big.bin", content(18, 1 << 20))],
-    );
+    let origin = Store::create("session-origin", &[("big.bin", content(18, 1 << 20))]);
     env.fake.fault(Op::Chunk, Fault::Status(400, "badRequest"));
     assert!(matches!(env.push(&origin), Err(RemoteError::Protocol(_))));
     let queued = origin.state(&env.folder).outgoing_packs().unwrap();
@@ -1116,7 +1062,7 @@ fn a_revoked_grant_fails_as_auth_and_changes_nothing() {
     let refused = push(&remote, &origin.local(), &mut origin.state(&env.folder));
     assert!(matches!(refused, Err(RemoteError::Auth(_))), "{refused:?}");
     assert_eq!(origin.state(&env.folder).record, before);
-    assert_eq!(env.push(&origin).unwrap().number, origin.head.number);
+    assert_eq!(env.push(&origin).unwrap().number, origin.head.number());
 }
 
 #[test]
@@ -1128,7 +1074,7 @@ fn verify_walks_the_complete_remote_closure() {
     env.push(&origin).unwrap();
     let report = env.verify(&origin, true);
     assert!(report.problems.is_empty(), "{report:?}");
-    assert_eq!(report.number, Some(origin.head.number));
+    assert_eq!(report.number, Some(origin.head.number()));
     assert_eq!((report.generations, report.packs), (2, 2));
     assert!(report.objects >= 6, "{report:?}");
 }
@@ -1248,7 +1194,7 @@ fn yandex_bootstrap_uses_only_the_admitted_suffix() {
         fake.take_downloads(&pack.id),
         [(Some(format!("bytes={prefix}-")), bytes.len() - prefix)]
     );
-    assert_eq!(Store::open(dir, origin.key).contents(), origin.contents());
+    assert_eq!(Store::open(dir, &origin.key).contents(), origin.contents());
 }
 
 /// Requests `action` sends, by endpoint, without token refreshes.
@@ -1386,11 +1332,11 @@ fn a_known_record_never_hides_a_rival_generation() {
     let roots = env.named(".zr")[0].parents[0].clone();
     env.fake.insert(
         &roots,
-        &root_record_name(replica.head.number, &md5_bytes(&rival)),
+        &root_record_name(replica.head.number(), &md5_bytes(&rival)),
         None,
         &rival,
     );
-    assert_eq!(replica.head.number, origin.head.number);
+    assert_eq!(replica.head.number(), origin.head.number());
     assert_eq!(env.status(&origin).relation, Relation::Forked);
     assert!(matches!(env.push(&origin), Err(RemoteError::Diverged(_))));
     assert!(matches!(
@@ -1434,8 +1380,8 @@ fn a_concurrent_lower_numbered_record_makes_the_later_push_diverge() {
         "expected Diverged, got {result:?}"
     );
     assert_eq!(env.named(".zr").len(), 3);
-    assert_eq!(root_records(&env, a.head.number), 1);
-    assert_eq!(root_records(&env, b.head.number), 1);
+    assert_eq!(root_records(&env, a.head.number()), 1);
+    assert_eq!(root_records(&env, b.head.number()), 1);
 }
 
 #[test]
@@ -1446,7 +1392,7 @@ fn an_intermediate_record_on_the_same_lineage_does_not_diverge() {
     let mut b = env.clone_store("same-lineage-mid-b");
 
     b.write("b1.bin", content(33, 300_000));
-    let mid_number = b.head.number;
+    let mid_number = b.head.number();
     let mid_generation = b.head.generation;
     let mid_bytes = replica::read_root_bytes(&b.base).unwrap().unwrap();
     let mid_md5 = md5_bytes(&mid_bytes);
@@ -1471,7 +1417,7 @@ fn an_intermediate_record_on_the_same_lineage_does_not_diverge() {
     }
     let report = env.push(&b).unwrap();
     assert_eq!(env.fake.pending_faults(), 0);
-    assert_eq!(report.number, b.head.number);
+    assert_eq!(report.number, b.head.number());
     assert!(!report.up_to_date);
     assert_eq!(env.named(".zr").len(), 3);
 
@@ -1483,19 +1429,19 @@ fn an_intermediate_record_on_the_same_lineage_does_not_diverge() {
         .iter()
         .find(|file| {
             parse_root_record_name(&file.name)
-                .is_some_and(|(number, _)| number == origin.head.number)
+                .is_some_and(|(number, _)| number == origin.head.number())
         })
         .unwrap();
     let chain = HashMap::from([
-        (origin.head.number, origin.head.generation),
+        (origin.head.number(), origin.head.generation),
         (mid_number, mid_generation),
-        (b.head.number, b.head.generation),
+        (b.head.number(), b.head.generation),
     ]);
     let known = [
         KnownRecord {
             id: origin_record.id.clone(),
             authenticated: origin_record.md5().map(|md5| Authenticated {
-                number: origin.head.number,
+                number: origin.head.number(),
                 generation: origin.head.generation,
                 md5,
             }),
@@ -1514,8 +1460,8 @@ fn an_intermediate_record_on_the_same_lineage_does_not_diverge() {
             &env.remote(),
             &listing,
             &b.key,
-            origin.head.number,
-            b.head.number,
+            origin.head.number(),
+            b.head.number(),
             &chain,
             &known,
         )
@@ -1535,8 +1481,8 @@ fn an_intermediate_record_on_the_same_lineage_does_not_diverge() {
         &env.remote(),
         &listing_with_damaged,
         &b.key,
-        origin.head.number,
-        b.head.number,
+        origin.head.number(),
+        b.head.number(),
         &chain,
         &known,
     )
@@ -1560,8 +1506,8 @@ fn an_intermediate_record_on_the_same_lineage_does_not_diverge() {
         &remote,
         &listing_with_bogus,
         &b.key,
-        origin.head.number,
-        b.head.number,
+        origin.head.number(),
+        b.head.number(),
         &chain,
         &known,
     )
@@ -1587,9 +1533,9 @@ fn a_concurrent_rival_at_before_makes_the_later_push_diverge() {
     // while A stays on generation 1 and commits a rival generation 2.
     b.write("b1.txt", content(40, 10));
     env.push(&b).unwrap();
-    let before_number = b.head.number;
+    let before_number = b.head.number();
     a.write("a1.txt", content(41, 10));
-    assert_eq!(a.head.number, before_number);
+    assert_eq!(a.head.number(), before_number);
 
     // Prepare B's generation 3 with its pack already on the remote.
     b.write("b2.bin", content(42, 300_000));
@@ -1620,7 +1566,7 @@ fn a_concurrent_rival_at_before_makes_the_later_push_diverge() {
         matches!(pre_result, Err(RemoteError::Diverged(_))),
         "expected Diverged on pre-publish fork at before_number, got {pre_result:?}"
     );
-    assert_eq!(root_records(&env, b.head.number), 0);
+    assert_eq!(root_records(&env, b.head.number()), 0);
 
     // Case 2: rival at `before_number` is hidden until confirmation (snapshot
     // 3 lists + pre-publish 2 lists for roots and epoch folder). `confirm_root`
@@ -1642,7 +1588,7 @@ fn a_concurrent_rival_at_before_makes_the_later_push_diverge() {
         "expected Diverged on confirm fork at before_number, got {confirm_result:?}"
     );
     assert_eq!(root_records(&env, before_number), 2);
-    assert_eq!(root_records(&env, b.head.number), 1);
+    assert_eq!(root_records(&env, b.head.number()), 1);
 }
 
 #[test]
@@ -1739,8 +1685,7 @@ fn bootstrap_under_low_nofile_child() {
     let base = Path::new(store);
     std::fs::create_dir_all(base).expect("create replica store dir");
     let kdf_remote = remote_kdf(&remote).expect("fetch remote kdf");
-    let kdf: KdfParams = serde_json::from_slice(&kdf_remote.bytes).expect("parse kdf");
-    let key = try_derive_key(PASSPHRASE, &kdf).expect("derive key");
+    let key = unlock_remote(&kdf_remote.bytes, PASSPHRASE).expect("unlock the store key");
     let mut state = RemoteState::open(Path::new(state), folder).expect("open state");
     let report = bootstrap(&remote, base, "replica", &key, &kdf_remote, &mut state)
         .expect("bootstrap under low RLIMIT_NOFILE");
@@ -1753,7 +1698,7 @@ fn bootstrap_succeeds_with_more_packs_than_rlimit_nofile() {
     const SOFT_LIMIT: u64 = 72;
 
     let env = Env::new();
-    let mut origin = Store::create("nofile-origin", test_kdf(), &[("f000.txt", content(0, 32))]);
+    let mut origin = Store::create("nofile-origin", &[("f000.txt", content(0, 32))]);
     env.push(&origin).unwrap();
     for i in 1..PACKS {
         origin.write(&format!("f{i:03}.txt"), content(i as u8, 32));
@@ -1793,7 +1738,7 @@ fn bootstrap_succeeds_with_more_packs_than_rlimit_nofile() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let replica = Store::open(replica_dir, origin.key);
+    let replica = Store::open(replica_dir, &origin.key);
     assert_eq!(replica.contents(), origin.contents());
 }
 
@@ -1826,7 +1771,7 @@ fn unauthenticatable_top_root_record_is_skipped_and_reported() {
     let notes = capture(&mut |remote| {
         let report = status(remote, &origin.local(), &mut origin.state(&env.folder)).unwrap();
         assert_eq!(report.relation, Relation::Equal);
-        assert_eq!(report.remote, Some(origin.head.number));
+        assert_eq!(report.remote, Some(origin.head.number()));
         assert_eq!(report.damaged_roots, 1);
     });
     assert!(
@@ -1838,7 +1783,7 @@ fn unauthenticatable_top_root_record_is_skipped_and_reported() {
 
     // Verify still audits the valid head's closure and lists the junk record.
     let report = env.verify(&origin, false);
-    assert_eq!(report.number, Some(origin.head.number));
+    assert_eq!(report.number, Some(origin.head.number()));
     assert_eq!(report.generations, 1);
     assert!(
         report.problems.iter().any(
@@ -1856,14 +1801,14 @@ fn unauthenticatable_top_root_record_is_skipped_and_reported() {
     )
     .unwrap();
     assert_eq!(watched.relation, Relation::Equal);
-    assert_eq!(watched.remote, Some(origin.head.number));
+    assert_eq!(watched.remote, Some(origin.head.number()));
 
     // Push succeeds with a warning despite the u64::MAX junk record.
     origin.write("b.txt", content(51, 20));
     let notes = capture(&mut |remote| {
         let pushed = push(remote, &origin.local(), &mut origin.state(&env.folder)).unwrap();
         assert!(!pushed.up_to_date);
-        assert_eq!(pushed.number, origin.head.number);
+        assert_eq!(pushed.number, origin.head.number());
     });
     assert!(
         notes
@@ -1876,7 +1821,7 @@ fn unauthenticatable_top_root_record_is_skipped_and_reported() {
     let notes = capture(&mut |remote| {
         let pulled = pull(remote, &replica.local(), &mut replica.state(&env.folder)).unwrap();
         assert_eq!(pulled.outcome, PullOutcome::Advanced);
-        assert_eq!(pulled.number, origin.head.number);
+        assert_eq!(pulled.number, origin.head.number());
     });
     replica.reload();
     assert_eq!(replica.contents(), origin.contents());
@@ -1892,8 +1837,7 @@ fn unauthenticatable_top_root_record_is_skipped_and_reported() {
     let fresh_base = fresh_dir.path().join("store");
     std::fs::create_dir_all(&fresh_base).unwrap();
     let kdf_remote = remote_kdf(&env.remote()).unwrap();
-    let kdf: KdfParams = serde_json::from_slice(&kdf_remote.bytes).unwrap();
-    let key = try_derive_key(PASSPHRASE, &kdf).unwrap();
+    let key = unlock_remote(&kdf_remote.bytes, PASSPHRASE).unwrap();
     let mut fresh_state = RemoteState::open(&fresh_dir.path().join("state"), &env.folder).unwrap();
     let notes = capture(&mut |remote| {
         let report = bootstrap(
@@ -1906,10 +1850,10 @@ fn unauthenticatable_top_root_record_is_skipped_and_reported() {
         )
         .unwrap();
         assert_eq!(report.outcome, PullOutcome::Bootstrapped);
-        assert_eq!(report.number, origin.head.number);
+        assert_eq!(report.number, origin.head.number());
     });
     drop(fresh_state);
-    assert_eq!(Store::open(fresh_dir, key).contents(), origin.contents());
+    assert_eq!(Store::open(fresh_dir, &key).contents(), origin.contents());
     assert!(
         notes
             .iter()
@@ -1924,14 +1868,14 @@ fn unauthenticatable_top_root_record_is_skipped_and_reported() {
     let rival_bytes = replica::read_root_bytes(&replica.base).unwrap().unwrap();
     env.fake.insert(
         &roots_folder,
-        &root_record_name(replica.head.number, &md5_bytes(&rival_bytes)),
+        &root_record_name(replica.head.number(), &md5_bytes(&rival_bytes)),
         None,
         &rival_bytes,
     );
-    assert_eq!(origin.head.number, replica.head.number);
+    assert_eq!(origin.head.number(), replica.head.number());
     let forked_status = env.status(&origin);
     assert_eq!(forked_status.relation, Relation::Forked);
-    assert_eq!(forked_status.remote, Some(origin.head.number));
+    assert_eq!(forked_status.remote, Some(origin.head.number()));
     assert_eq!(forked_status.damaged_roots, 1);
     assert!(matches!(env.push(&origin), Err(RemoteError::Diverged(_))));
     assert!(matches!(
@@ -1955,7 +1899,7 @@ fn unauthenticatable_top_root_record_is_skipped_and_reported() {
     );
 
     // An md5-mismatched root record is also counted by status and listed by verify.
-    let bad_md5_name = root_record_name(origin.head.number + 1, &[0xbb; 16]);
+    let bad_md5_name = root_record_name(origin.head.number() + 1, &[0xbb; 16]);
     env.fake
         .insert(&roots_folder, &bad_md5_name, None, b"wrong-md5-bytes");
     assert_eq!(env.status(&origin).damaged_roots, 2);
@@ -1988,8 +1932,7 @@ fn bootstrap_with_wrong_passphrase_still_fails_with_auth_when_no_root_authentica
     let base = dir.path().join("store");
     std::fs::create_dir_all(&base).unwrap();
     let kdf_remote = remote_kdf(&env.remote()).unwrap();
-    let kdf: KdfParams = serde_json::from_slice(&kdf_remote.bytes).unwrap();
-    let wrong_key = try_derive_key("not the passphrase", &kdf).unwrap();
+    let wrong_key = StoreKey::random();
     let mut state = RemoteState::open(&dir.path().join("state"), &env.folder).unwrap();
     let notes: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let log = |message: &str| lock(&notes).push(message.to_string());
@@ -2063,7 +2006,7 @@ fn bootstrap_with_wrong_passphrase_still_fails_with_auth_when_no_root_authentica
         "{empty_verify:?}"
     );
     let healed = env.push(&origin).unwrap();
-    assert_eq!(healed.number, origin.head.number);
+    assert_eq!(healed.number, origin.head.number());
     assert_eq!(env.status(&origin).relation, Relation::Equal);
     assert_eq!(env.status(&origin).damaged_roots, 1);
 }
@@ -2178,8 +2121,7 @@ fn pull_and_bootstrap_refuse_early_on_low_free_space_and_account_for_resumed_byt
     let base = dir.path().join("store");
     std::fs::create_dir_all(&base).unwrap();
     let kdf_remote = remote_kdf(&env.remote()).unwrap();
-    let kdf: KdfParams = serde_json::from_slice(&kdf_remote.bytes).unwrap();
-    let key = try_derive_key(PASSPHRASE, &kdf).unwrap();
+    let key = unlock_remote(&kdf_remote.bytes, PASSPHRASE).unwrap();
     let mut state = RemoteState::open(&dir.path().join("state"), &env.folder).unwrap();
 
     let low = FreeBytesGuard::new(1024);
@@ -2283,7 +2225,7 @@ fn pull_and_bootstrap_refuse_early_on_low_free_space_and_account_for_resumed_byt
     drop(exact_fit);
     drop(state);
     assert_eq!(report.outcome, PullOutcome::Bootstrapped);
-    assert_eq!(Store::open(dir, key).contents(), origin.contents());
+    assert_eq!(Store::open(dir, &key).contents(), origin.contents());
 
     // 3. Pull refuses early before any pack download and succeeds once space is freed.
     let low_pull = FreeBytesGuard::new(512);
@@ -2325,11 +2267,7 @@ fn pull_and_bootstrap_refuse_early_on_low_free_space_and_account_for_resumed_byt
 #[test]
 fn compacted_lineage_push_pull_bootstrap_verify_and_behind_preflight() {
     let env = Env::new();
-    let mut replica_a = Store::create(
-        "compact-remote-a",
-        test_kdf(),
-        &[("shared.txt", content(1, 2048))],
-    );
+    let mut replica_a = Store::create("compact-remote-a", &[("shared.txt", content(1, 2048))]);
 
     // Push G_1..G_2 and bootstrap Replica B at G_2 so Replica B will be behind later.
     replica_a.write("shared.txt", content(2, 2048));
@@ -2338,7 +2276,7 @@ fn compacted_lineage_push_pull_bootstrap_verify_and_behind_preflight() {
     let mut replica_b = env
         .bootstrap_into(TestDir::new("compact-remote-b"), PASSPHRASE)
         .unwrap_or_else(|(_, error)| panic!("bootstrap replica_b failed: {error}"));
-    assert_eq!(replica_b.head.number, 2);
+    assert_eq!(replica_b.head.number(), 2);
 
     // Advance Replica A through G_3..G_5 and push G_5 to remote.
     for seed in 3..=5u8 {
@@ -2385,7 +2323,7 @@ fn compacted_lineage_push_pull_bootstrap_verify_and_behind_preflight() {
     // Behind Replica B (at G_2) pulls G_6 across the checkpoint using append-only remote packs!
     let pulled_b = env.pull(&mut replica_b).unwrap();
     assert_eq!(pulled_b.outcome, PullOutcome::Advanced);
-    assert_eq!(replica_b.head.number, 6);
+    assert_eq!(replica_b.head.number(), 6);
     assert_eq!(replica_b.contents(), replica_a.contents());
 
     // Advance Replica A to G_7 and push.
@@ -2396,7 +2334,7 @@ fn compacted_lineage_push_pull_bootstrap_verify_and_behind_preflight() {
     let replica_c = env
         .bootstrap_into(TestDir::new("compact-remote-c"), PASSPHRASE)
         .unwrap_or_else(|(_, error)| panic!("bootstrap replica_c failed: {error}"));
-    assert_eq!(replica_c.head.number, 7);
+    assert_eq!(replica_c.head.number(), 7);
     assert_eq!(replica_c.contents(), replica_a.contents());
     assert!(
         !crate::store::replica::object_exists(&replica_c.base, &replica_c.pin, &gen5_ref).unwrap(),

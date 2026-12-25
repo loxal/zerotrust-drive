@@ -989,7 +989,7 @@ pub(crate) fn event(min: Level, name: &'static str, fields: &[(&'static str, Fie
     }
 }
 
-/// Adds a sample to the named log2 histogram, e.g. `"v2.commit"`.
+/// Adds a sample to the named log2 histogram, e.g. `"store.commit"`.
 pub(crate) fn duration(name: &'static str, elapsed: Duration) {
     if let Some(telemetry) = global() {
         telemetry.duration(name, elapsed);

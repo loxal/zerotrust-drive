@@ -42,10 +42,9 @@ use crate::fs::ZeroTrustFs;
 use crate::remote::TestDir;
 use crate::remote::cli::Action;
 use crate::remote::cli::live::{Account, Live, check_mirror, empty_replica};
-use crate::remote::config::test_kdf;
 use crate::remote::gdrive::GoogleDrive;
 use crate::remote::sync::tests::{PASSPHRASE, Store, content};
-use crate::store;
+use crate::store::testing::load;
 
 const MIB: usize = 1 << 20;
 /// The store's chunk size: each edit below rewrites one chunk.
@@ -339,7 +338,7 @@ impl Bench {
         let dir = self.local.join(run);
         std::fs::create_dir_all(&dir).unwrap();
         let started = Instant::now();
-        let store = Store::create_in(TestDir(dir), test_kdf(), files);
+        let store = Store::create_in(TestDir(dir), files);
         let stage = self.local.join(format!("{run}-native"));
         let status = std::process::Command::new("cp")
             .arg("-cR")
@@ -678,7 +677,7 @@ fn bench_edits() {
                     edit(&ztfs, number, file_len);
                 }
                 let durable = Instant::now();
-                let generation = store::load(&store.base, &store.key).unwrap().1.number;
+                let generation = load(&store.base, &store.key).unwrap().1.number();
                 let outcome = replicator.finish(Duration::from_secs(3_600));
                 let took = durable.elapsed();
                 assert_eq!(outcome, Outcome::Synced(generation));

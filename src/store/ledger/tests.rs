@@ -1,35 +1,15 @@
 // SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
 
 use super::*;
-use crate::crypto::{
-    FORMAT_VERSION as KDF_FORMAT_VERSION, KdfParams, SALT_LEN, XNONCE_LEN, derive_key,
-    encrypt_bytes_owned_with_nonce, save_kdf,
-};
+use crate::crypto::{XNONCE_LEN, encrypt_bytes_owned_with_nonce};
 use crate::fault::FaultInjectionGuard;
-use crate::fs::{DirChild, DiskIndex, InodeEntry, InodeKind};
+use crate::store::testing::{
+    TEST_PASSPHRASE as PASSPHRASE, commit_index, index_with_files, load, prepare_store, recover,
+    test_key, with_objects, write_file_range,
+};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const PASSPHRASE: &str = "v2-ledger-test-passphrase";
 static TEST_ID: AtomicU64 = AtomicU64::new(0);
-
-fn kat_key() -> [u8; 32] {
-    std::array::from_fn(|i| 0x80 + i as u8)
-}
-
-fn kat_nonce() -> [u8; XNONCE_LEN] {
-    std::array::from_fn(|i| 0x40 + i as u8)
-}
-
-fn test_kdf() -> KdfParams {
-    KdfParams {
-        format_version: KDF_FORMAT_VERSION,
-        algorithm: "argon2id".to_string(),
-        salt: vec![19; SALT_LEN],
-        m_cost: 8,
-        t_cost: 1,
-        p_cost: 1,
-    }
-}
 
 fn test_dir(label: &str) -> PathBuf {
     let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
@@ -42,65 +22,30 @@ fn test_dir(label: &str) -> PathBuf {
     dir
 }
 
-fn setup_store(label: &str) -> (PathBuf, [u8; 32], RecoveryFingerprint) {
+fn setup_store(label: &str) -> (PathBuf, StoreKey) {
     let dir = test_dir(label);
-    let kdf = test_kdf();
-    save_kdf(&dir, &kdf).unwrap();
-    let (_, kdf_fp) = load_kdf_with_fingerprint(&dir).unwrap().unwrap();
-    let key = derive_key(PASSPHRASE, &kdf);
-    ensure_layout(&dir).unwrap();
-    (dir, key, kdf_fp)
+    let key = test_key();
+    prepare_store(&dir, &key);
+    (dir, key)
 }
 
-fn index_with_content(
-    dir: &Path,
-    key: &[u8; 32],
-    _pin: &NamespacePin,
-    name: &str,
-    data: &[u8],
-) -> DiskIndex {
-    let file_root = import_authenticated_file(dir, key, data).unwrap();
-    let root = InodeEntry {
-        name: String::new(),
-        kind: InodeKind::Directory,
-        disk_filename: String::new(),
-        size: 0,
-        perm: 0o755,
-        uid: 501,
-        gid: 20,
-        atime_secs: 1,
-        mtime_secs: 1,
-        ctime_secs: 1,
-        nlink: 2,
-        parent: 1,
-    };
-    let file = InodeEntry {
-        name: name.to_string(),
-        kind: InodeKind::File,
-        disk_filename: file_root,
-        size: data.len() as u64,
-        perm: 0o600,
-        uid: 501,
-        gid: 20,
-        atime_secs: 1,
-        mtime_secs: 1,
-        ctime_secs: 1,
-        nlink: 1,
-        parent: 1,
-    };
-    DiskIndex {
-        next_inode: 3,
-        next_file_id: 2,
-        inodes: HashMap::from([(1, root), (2, file)]),
-        children: HashMap::from([(
-            1,
-            vec![DirChild {
-                name: name.to_string(),
-                inode: 2,
-            }],
-        )]),
-        child_names: HashMap::new(),
-    }
+fn index_with_content(dir: &Path, key: &StoreKey, name: &str, data: &[u8]) -> FileIndex {
+    let (content, size) = write_file_range(dir, key, &FileContent::Zeros, 0, 0, data).unwrap();
+    index_with_files(&[(name, &content, size)])
+}
+
+fn audit(dir: &Path, key: &StoreKey) -> std::io::Result<Option<EvidenceLedgerTip>> {
+    with_objects(dir, key, audit_ledger)
+}
+
+fn fold_batch(dir: &Path, key: &StoreKey, current: &CommitState) -> std::io::Result<FoldOutcome> {
+    with_objects(dir, key, |objects| {
+        fold_completed_evidence(
+            objects,
+            current,
+            FoldMode::AutoBatch(AUTO_FOLD_BATCH_TRANSACTIONS),
+        )
+    })
 }
 
 fn copy_tree(src: &Path, dst: &Path) {
@@ -155,358 +100,252 @@ fn collect_normal_evidence_bytes(dir: &Path) -> BTreeMap<String, Vec<u8>> {
     found
 }
 
+/// The exact bytes of every record of the store that is not a tree node or an
+/// index page. A change here is a change of the store format.
 #[test]
-fn kat_uncompacted_generation_and_manifest_omit_optional_fields() {
-    let key = kat_key();
-    let nonce = kat_nonce();
-    let gen_id = [0x11; 16];
-    let generation = Generation {
-        format_version: FORMAT_VERSION,
-        number: 1,
-        lineage_id: [0x22; 16],
-        index: ObjectRef {
-            id: [0x33; 16],
-            digest: [0x44; 32],
-        },
-        previous: None,
-        origin: None,
-        checkpoint: None,
+fn record_encodings_are_stable() {
+    let store_id = test_key().store_id;
+    let lineage_id = [0x22; 16];
+    let object = |tag: u8| ObjectRef {
+        id: [tag; 16],
+        digest: [0xa0 | tag; 32],
     };
-    let gen_json = serde_json::to_vec(&generation).unwrap();
-    let gen_json_str = std::str::from_utf8(&gen_json).unwrap();
-    assert!(
-        !gen_json_str.contains("checkpoint"),
-        "uncompacted Generation JSON must omit checkpoint field: {gen_json_str}"
-    );
-    let gen_ct = encrypt_bytes_owned_with_nonce(
-        &key,
-        gen_json.clone(),
-        &object_aad(ObjectKind::Generation, &gen_id),
-        nonce,
-    )
-    .unwrap();
-    let gen_pt = decrypt_bytes_owned(
-        &key,
-        gen_ct.clone(),
-        &object_aad(ObjectKind::Generation, &gen_id),
-    )
-    .unwrap();
-    assert_eq!(gen_pt, gen_json);
-    let decoded_gen: Generation = serde_json::from_slice(&gen_pt).unwrap();
-    assert_eq!(decoded_gen, generation);
-
-    let tx_id = [0x55; 16];
-    let tx_hex = to_hex(&tx_id);
-    let manifest = WriteManifest {
-        manifest_version: MANIFEST_VERSION,
-        transaction_id: tx_id,
-        kdf_fingerprint: RecoveryFingerprint::Exact {
-            bytes: b"{\"kdf\":1}".to_vec(),
-        },
-        old_root: None,
-        new_root: ciphertext_bytes_fingerprint(&[0x77; 48]).unwrap(),
-        previous_generation: None,
-        origin_generation: None,
-        new_generation: ObjectRef {
-            id: gen_id,
-            digest: [0x66; 32],
-        },
-        generation_number: 1,
-        lineage_id: [0x22; 16],
-        root_ready_name: format!("{ROOT_READY_PREFIX}{tx_hex}.ready"),
-        manifest_ready_name: format!("{MANIFEST_READY_PREFIX}{tx_hex}.ready"),
-        checkpoint_origin: None,
-    };
-    let manifest_json = serde_json::to_vec(&manifest).unwrap();
-    let manifest_json_str = std::str::from_utf8(&manifest_json).unwrap();
-    assert!(
-        !manifest_json_str.contains("checkpoint_origin"),
-        "uncompacted WriteManifest JSON must omit checkpoint_origin: {manifest_json_str}"
-    );
-    let manifest_ct =
-        encrypt_bytes_owned_with_nonce(&key, manifest_json.clone(), MANIFEST_AAD, nonce).unwrap();
-    let decoded_manifest = decode_manifest_ciphertext(&key, manifest_ct).unwrap();
-    assert_eq!(decoded_manifest.transaction_id, tx_id);
-    assert!(decoded_manifest.checkpoint_origin.is_none());
-}
-
-#[test]
-fn kat_origin_checkpoint_and_ledger_wire_formats_are_stable() {
-    let key = kat_key();
-    let nonce = kat_nonce();
-    let kdf_fp = RecoveryFingerprint::Exact {
-        bytes: b"{\"kdf\":\"kat\"}".to_vec(),
-    };
-    let genesis = ObjectRef {
-        id: [0x01; 16],
-        digest: [0xa1; 32],
-    };
-    let prior_head = ObjectRef {
-        id: [0x05; 16],
-        digest: [0xa5; 32],
-    };
-    let ckpt_gen_id = [0x06; 16];
-    let ckpt_gen_ref = ObjectRef {
-        id: ckpt_gen_id,
-        digest: [0xa6; 32],
-    };
-    let ckpt = OriginCheckpoint {
+    let checkpoint = OriginCheckpoint {
         sequence: 1,
-        prior_head,
+        prior_head: object(5),
         prior_head_number: 5,
-        prior_origin: genesis,
+        prior_origin: object(1),
         prior_origin_number: 1,
-        genesis_origin: genesis,
+        genesis_origin: object(1),
     };
-    ckpt.validate(6, Some(ckpt_gen_ref)).unwrap();
-
-    // 1. OriginCheckpoint Generation wire round-trip + deterministic digest pin.
-    let ckpt_generation = Generation {
+    checkpoint.validate(6, Some(object(6))).unwrap();
+    let index = IndexRoot {
+        next_inode: 3,
+        levels: 0,
+        slots: vec![content::Slot {
+            slot: 0,
+            child: object(9),
+        }],
+    };
+    let first = Generation {
         format_version: FORMAT_VERSION,
-        number: 6,
-        lineage_id: [0x22; 16],
-        index: ObjectRef {
-            id: [0x09; 16],
-            digest: [0xa9; 32],
+        store_id,
+        link: GenerationLink {
+            number: 1,
+            lineage_id,
+            previous: None,
+            origin: None,
+            checkpoint: None,
         },
-        previous: None,
-        origin: None,
-        checkpoint: Some(ckpt.clone()),
+        index: index.clone(),
     };
-    let ckpt_gen_ct = encrypt_bytes_owned_with_nonce(
-        &key,
-        serde_json::to_vec(&ckpt_generation).unwrap(),
-        &object_aad(ObjectKind::Generation, &ckpt_gen_id),
-        nonce,
-    )
-    .unwrap();
-    let ckpt_gen_pt = decrypt_bytes_owned(
-        &key,
-        ckpt_gen_ct.clone(),
-        &object_aad(ObjectKind::Generation, &ckpt_gen_id),
-    )
-    .unwrap();
-    assert_eq!(
-        serde_json::from_slice::<Generation>(&ckpt_gen_pt).unwrap(),
-        ckpt_generation
-    );
+    let compacted = Generation {
+        link: GenerationLink {
+            number: 6,
+            checkpoint: Some(checkpoint.clone()),
+            ..first.link.clone()
+        },
+        ..first.clone()
+    };
 
-    // 2. Checkpoint-transition WriteManifest wire round-trip.
-    let tx_id = [0x31; 16];
-    let tx_hex = to_hex(&tx_id);
-    let ckpt_manifest = WriteManifest {
-        manifest_version: MANIFEST_VERSION,
-        transaction_id: tx_id,
-        kdf_fingerprint: kdf_fp.clone(),
-        old_root: Some(ciphertext_bytes_fingerprint(&[0x10; 48]).unwrap()),
-        new_root: ciphertext_bytes_fingerprint(&[0x20; 48]).unwrap(),
-        previous_generation: Some(prior_head),
-        origin_generation: Some(genesis),
-        new_generation: ckpt_gen_ref,
+    let transaction_id = [0x31; 16];
+    let hex = to_hex(&transaction_id);
+    let fingerprint = |byte: u8| ciphertext_bytes_fingerprint(&[byte; 48]).unwrap();
+    let manifest = WriteManifest {
+        format_version: FORMAT_VERSION,
+        transaction_id,
+        store_id,
+        old_root: Some(fingerprint(0x10)),
+        new_root: fingerprint(0x20),
+        previous_generation: Some(object(5)),
+        origin_generation: Some(object(1)),
+        new_generation: object(6),
         generation_number: 6,
-        lineage_id: [0x22; 16],
-        root_ready_name: format!("{ROOT_READY_PREFIX}{tx_hex}.ready"),
-        manifest_ready_name: format!("{MANIFEST_READY_PREFIX}{tx_hex}.ready"),
-        checkpoint_origin: Some(ckpt.clone()),
+        lineage_id,
+        root_ready_name: format!("{ROOT_READY_PREFIX}{hex}.ready"),
+        manifest_ready_name: format!("{MANIFEST_READY_PREFIX}{hex}.ready"),
+        checkpoint_origin: Some(checkpoint.clone()),
     };
-    validate_manifest(&ckpt_manifest).unwrap();
-    let ckpt_manifest_ct = encrypt_bytes_owned_with_nonce(
-        &key,
-        serde_json::to_vec(&ckpt_manifest).unwrap(),
-        MANIFEST_AAD,
-        nonce,
-    )
-    .unwrap();
-    let decoded_ckpt_manifest = decode_manifest_ciphertext(&key, ckpt_manifest_ct.clone()).unwrap();
-    assert_eq!(decoded_ckpt_manifest.checkpoint_origin, Some(ckpt.clone()));
 
-    // 3. EvidenceLedgerSegment wire round-trip.
-    let seg_id = [0x41; 16];
+    let segment_id = [0x41; 16];
+    let archived = |suffix: &str, tag: u8| ArchivedEvidenceFile {
+        name: format!("normal-{hex}-{suffix}"),
+        ciphertext_len: 300,
+        digest: [tag; 32],
+    };
     let segment = EvidenceLedgerSegment {
-        ledger_version: LEDGER_VERSION,
+        format_version: FORMAT_VERSION,
         sequence: 1,
-        segment_id: seg_id,
-        kdf_fingerprint: kdf_fp.clone(),
-        lineage_id: [0x22; 16],
+        segment_id,
+        store_id,
+        lineage_id,
         previous_segment: None,
-        prior_chain_digest: [0u8; 32],
+        prior_chain_digest: [0; 32],
         min_generation_number: 6,
         max_generation_number: 6,
         transactions: vec![FoldedTransactionRecord {
-            transaction_id: tx_id,
+            transaction_id,
             generation_number: 6,
-            previous_generation: Some(prior_head),
-            origin_generation: Some(genesis),
-            new_generation: ckpt_gen_ref,
+            previous_generation: Some(object(5)),
+            origin_generation: Some(object(1)),
+            new_generation: object(6),
             manifest_digest: [0xb1; 32],
             old_root_digest: Some([0xb2; 32]),
-            checkpoint_origin: Some(ckpt),
+            checkpoint_origin: Some(checkpoint),
             archived_files: vec![
-                ArchivedEvidenceFile {
-                    name: format!("normal-{tx_hex}-manifest.durable"),
-                    ciphertext_len: 300,
-                    digest: [0xb1; 32],
-                },
-                ArchivedEvidenceFile {
-                    name: format!("normal-{tx_hex}-manifest.retained"),
-                    ciphertext_len: 300,
-                    digest: [0xb1; 32],
-                },
-                ArchivedEvidenceFile {
-                    name: format!("normal-{tx_hex}-root.retained"),
-                    ciphertext_len: 120,
-                    digest: [0xb2; 32],
-                },
+                archived("manifest.durable", 0xb1),
+                archived("manifest.retained", 0xb1),
+                archived("root.retained", 0xb2),
             ],
         }],
     };
-    let seg_ct = encrypt_bytes_owned_with_nonce(
-        &key,
-        serde_json::to_vec(&segment).unwrap(),
-        &ledger_segment_aad(1, &seg_id),
-        nonce,
-    )
-    .unwrap();
-    let seg_digest = digest_bytes(&seg_ct);
-    assert_eq!(
-        decode_ledger_segment(&key, 1, &seg_id, seg_ct.clone()).unwrap(),
-        segment
-    );
-
-    // 4. EvidenceLedgerTip wire round-trip.
-    let seg_ref = LedgerSegmentRef {
+    let segment_ref = LedgerSegmentRef {
         sequence: 1,
-        id: seg_id,
-        digest: seg_digest,
-        ciphertext_len: seg_ct.len() as u64,
+        id: segment_id,
+        digest: [0x51; 32],
+        ciphertext_len: 1234,
     };
-    let chain_digest = compute_chain_digest(&[0u8; 32], &seg_digest);
     let tip = EvidenceLedgerTip {
-        ledger_version: LEDGER_VERSION,
+        format_version: FORMAT_VERSION,
         tip_sequence: 1,
-        kdf_fingerprint: kdf_fp.clone(),
-        lineage_id: [0x22; 16],
-        tip_segment: Some(seg_ref.clone()),
-        chain_digest,
+        store_id,
+        lineage_id,
+        tip_segment: Some(segment_ref.clone()),
+        chain_digest: compute_chain_digest(&[0; 32], &segment_ref.digest),
         total_folded_transactions: 1,
         folded_through_generation: 6,
-        active_origin: ckpt_gen_ref,
+        active_origin: object(6),
         active_origin_number: 6,
         retained_prior_window: None,
     };
-    let tip_ct = encrypt_bytes_owned_with_nonce(
-        &key,
-        serde_json::to_vec(&tip).unwrap(),
-        LEDGER_TIP_AAD,
-        nonce,
-    )
-    .unwrap();
-    assert_eq!(decode_ledger_tip(&key, tip_ct.clone()).unwrap(), tip);
-
-    // 5. LedgerWriteManifest wire round-trip.
-    let ltx_id = [0x61; 16];
-    let ltx_hex = to_hex(&ltx_id);
-    let lmanifest = LedgerWriteManifest {
-        manifest_version: LEDGER_MANIFEST_VERSION,
-        transaction_id: ltx_id,
-        kdf_fingerprint: kdf_fp,
-        lineage_id: [0x22; 16],
+    let ledger_manifest = LedgerWriteManifest {
+        format_version: FORMAT_VERSION,
+        transaction_id,
+        store_id,
+        lineage_id,
         old_tip: None,
-        new_tip: ciphertext_bytes_fingerprint(&tip_ct).unwrap(),
+        new_tip: fingerprint(0x30),
         new_tip_sequence: 1,
-        new_segment: Some(seg_ref),
-        tip_ready_name: format!("{LEDGER_TIP_READY_PREFIX}{ltx_hex}.ready"),
-        manifest_ready_name: format!("{LEDGER_MANIFEST_READY_PREFIX}{ltx_hex}.ready"),
+        new_segment: Some(segment_ref),
+        tip_ready_name: format!("{LEDGER_TIP_READY_PREFIX}{hex}.ready"),
+        manifest_ready_name: format!("{LEDGER_MANIFEST_READY_PREFIX}{hex}.ready"),
     };
-    let lmanifest_ct = encrypt_bytes_owned_with_nonce(
-        &key,
-        serde_json::to_vec(&lmanifest).unwrap(),
-        LEDGER_MANIFEST_AAD,
-        nonce,
-    )
-    .unwrap();
-    assert_eq!(
-        decode_ledger_manifest(&key, lmanifest_ct.clone()).unwrap(),
-        lmanifest
-    );
-
-    // 6. LedgerArchivedMarker wire round-trip.
     let marker = LedgerArchivedMarker {
-        ledger_version: LEDGER_VERSION,
+        format_version: FORMAT_VERSION,
         sequence: 1,
-        segment_id: seg_id,
-        segment_digest: seg_digest,
+        segment_id,
+        segment_digest: [0x51; 32],
         archived_file_count: 3,
     };
-    let marker_ct = encrypt_bytes_owned_with_nonce(
-        &key,
-        serde_json::to_vec(&marker).unwrap(),
-        &ledger_archived_marker_aad(1, &seg_id),
-        nonce,
-    )
-    .unwrap();
-    assert_eq!(
-        decode_archived_marker(&key, 1, &seg_id, marker_ct.clone()).unwrap(),
-        marker
-    );
 
-    // Pin deterministic digests of all 6 wire ciphertexts so any accidental format drift fails loudly.
-    let wire_digests = [
-        ("ckpt_gen", to_hex(&digest_bytes(&ckpt_gen_ct))),
-        ("ckpt_manifest", to_hex(&digest_bytes(&ckpt_manifest_ct))),
-        ("ledger_segment", to_hex(&seg_digest)),
-        ("ledger_tip", to_hex(&digest_bytes(&tip_ct))),
-        ("ledger_manifest", to_hex(&digest_bytes(&lmanifest_ct))),
-        ("ledger_archived", to_hex(&digest_bytes(&marker_ct))),
+    let key = test_key();
+    let nonce: [u8; XNONCE_LEN] = std::array::from_fn(|i| 0x40 + i as u8);
+    let seal = |plaintext: &[u8], aad: &[u8]| {
+        encrypt_bytes_owned_with_nonce(&key.data_key, plaintext.to_vec(), aad, nonce).unwrap()
+    };
+    let generation_id = [6; 16];
+    let records = [
+        (
+            "root",
+            wire::to_bytes(&RootPointer {
+                format_version: FORMAT_VERSION,
+                generation: object(6),
+            }),
+            ROOT_AAD.to_vec(),
+            "260cbaa3d51ac4ee682a4956a075e248238da520a310685a22cc9c460d8cd60d",
+        ),
+        (
+            "generation",
+            wire::to_bytes(&first),
+            ObjectKind::Generation.aad(&generation_id),
+            "70bd51a245891385205374f2ee43ee07c5ce5bb439832acedff7d779103420bc",
+        ),
+        (
+            "compacted generation",
+            wire::to_bytes(&compacted),
+            ObjectKind::Generation.aad(&[7; 16]),
+            "be71c99e5713993bbf3428c2f86b6aad3a7c476c12d6365b87f3800a956bf6b6",
+        ),
+        (
+            "manifest",
+            wire::to_bytes(&manifest),
+            MANIFEST_AAD.to_vec(),
+            "6c22c55e995c6ba09131bea8259f5b9198e9cc8248d255941e387f6f41a4bb63",
+        ),
+        (
+            "segment",
+            wire::to_bytes(&segment),
+            ledger_segment_aad(1, &segment_id),
+            "d5cf2703746104eb54c19ff179d0a9f297635c867f079c8b2fe6ee943da0952c",
+        ),
+        (
+            "tip",
+            wire::to_bytes(&tip),
+            LEDGER_TIP_AAD.to_vec(),
+            "53cf0e253d9c059937098c2844c34ee6a806598e618c3e09567398c77889264c",
+        ),
+        (
+            "ledger manifest",
+            wire::to_bytes(&ledger_manifest),
+            LEDGER_MANIFEST_AAD.to_vec(),
+            "8fe2d51e98162c6446ee34e1cee690ea25f63f93849d58e5aa964b660e457d06",
+        ),
+        (
+            "archived marker",
+            wire::to_bytes(&marker),
+            ledger_archived_marker_aad(1, &segment_id),
+            "8294e956cf104ac0d5c231dec42326c477a2ca8e79beb007057b405422ad2b5f",
+        ),
     ];
-    // Cross-domain AAD rejection: none of the 4 new ledger AADs can open any other artifact.
-    let all_aads: Vec<(&str, Vec<u8>)> = vec![
-        ("seg", ledger_segment_aad(1, &seg_id)),
-        ("archived", ledger_archived_marker_aad(1, &seg_id)),
-        ("tip", LEDGER_TIP_AAD.to_vec()),
-        ("lmanifest", LEDGER_MANIFEST_AAD.to_vec()),
-        ("root", ROOT_AAD.to_vec()),
-        ("manifest", MANIFEST_AAD.to_vec()),
-        ("gen_obj", object_aad(ObjectKind::Generation, &ckpt_gen_id)),
-    ];
-    let artifacts: Vec<(&str, &[u8])> = vec![
-        ("seg", &seg_ct),
-        ("archived", &marker_ct),
-        ("tip", &tip_ct),
-        ("lmanifest", &lmanifest_ct),
-        ("manifest", &ckpt_manifest_ct),
-        ("gen_obj", &ckpt_gen_ct),
-    ];
-    for (art_name, ct) in &artifacts {
-        for (aad_name, aad) in &all_aads {
-            let opened = decrypt_bytes_owned(&key, ct.to_vec(), aad).is_ok();
-            assert_eq!(
-                opened,
-                art_name == aad_name,
-                "artifact {art_name} under AAD {aad_name}: expected {}, got {opened}",
-                art_name == aad_name
-            );
+    let digests: Vec<_> = records
+        .iter()
+        .map(|(name, plaintext, aad, _)| (*name, to_hex(&digest_bytes(&seal(plaintext, aad)))))
+        .collect();
+    let expected: Vec<_> = records
+        .iter()
+        .map(|(name, _, _, digest)| (*name, (*digest).to_owned()))
+        .collect();
+    assert_eq!(digests, expected);
+
+    // No record can pass for another one.
+    for (name, plaintext, aad, _) in &records {
+        for (other, _, other_aad, _) in &records {
+            let opened = decrypt_bytes_owned(&key.data_key, seal(plaintext, aad), other_aad);
+            assert_eq!(opened.is_ok(), name == other, "{name} opened as {other}");
         }
     }
-    // Assert deterministic stability across re-encryption with the same key+nonce.
-    let repeat_tip_ct = encrypt_bytes_owned_with_nonce(
-        &key,
-        serde_json::to_vec(&tip).unwrap(),
-        LEDGER_TIP_AAD,
-        nonce,
-    )
-    .unwrap();
-    assert_eq!(to_hex(&digest_bytes(&repeat_tip_ct)), wire_digests[3].1);
+
+    // The readers accept these exact records.
+    let sealed = |index: usize| seal(&records[index].1, &records[index].2);
+    assert_eq!(decode_root(&key, sealed(0)).unwrap(), object(6));
     assert_eq!(
-        to_hex(&chain_digest),
-        to_hex(&compute_chain_digest(&[0u8; 32], &seg_digest))
+        wire::from_bytes::<Generation>(&records[1].1).unwrap(),
+        first
+    );
+    assert_eq!(
+        wire::from_bytes::<Generation>(&records[2].1).unwrap(),
+        compacted
+    );
+    assert_eq!(decode_manifest(&key, sealed(3)).unwrap(), manifest);
+    validate_manifest(&key, &manifest).unwrap();
+    assert_eq!(
+        decode_ledger_segment(&key, 1, &segment_id, sealed(4)).unwrap(),
+        segment
+    );
+    assert_eq!(decode_ledger_tip(&key, sealed(5)).unwrap(), tip);
+    assert_eq!(
+        decode_ledger_manifest(&key, sealed(6)).unwrap(),
+        ledger_manifest
+    );
+    assert_eq!(
+        decode_archived_marker(&key, 1, &segment_id, sealed(7)).unwrap(),
+        marker
     );
 }
 
 #[test]
 fn online_auto_fold_bounds_evidence_entries_below_cap_and_preserves_every_file() {
-    let (dir, key, kdf_fp) = setup_store("auto-fold-bounded");
-    let pin = NamespacePin::capture(&dir).unwrap();
+    let (dir, key) = setup_store("auto-fold-bounded");
     let _cap = evidence_entry_limit_override::Guard::set(12);
 
     let mut state: Option<CommitState> = None;
@@ -515,10 +354,8 @@ fn online_auto_fold_bounds_evidence_entries_below_cap_and_preserves_every_file()
 
     for i in 1..=10u64 {
         let payload = format!("commit-payload-{i}");
-        let idx = index_with_content(&dir, &key, &pin, "data.txt", payload.as_bytes());
-        let idx_json = serde_json::to_vec(&idx).unwrap();
-        let next =
-            commit_with_phase_pinned(&dir, &key, &idx_json, state.as_ref(), &kdf_fp, &pin).unwrap();
+        let idx = index_with_content(&dir, &key, "data.txt", payload.as_bytes());
+        let next = commit_index(&dir, &key, &idx, state.as_ref()).unwrap();
         let active_count = fs::read_dir(&evidence_dir).unwrap().count();
         assert!(
             active_count <= 12,
@@ -528,10 +365,9 @@ fn online_auto_fold_bounds_evidence_entries_below_cap_and_preserves_every_file()
     }
 
     // Mount recovery and audit MUST succeed under the same lowered cap 12!
-    let mut cache = ValidatedObjectCache::new();
-    assert!(!recover_with_namespace_pin(&dir, &key, &kdf_fp, &pin, &mut cache).unwrap());
+    assert!(!recover(&dir, &key).unwrap());
 
-    let tip = audit_ledger_with_pin(&dir, &key, &kdf_fp, &pin)
+    let tip = audit(&dir, &key)
         .unwrap()
         .expect("auto-fold must have created ledger tip");
     assert!(
@@ -577,32 +413,25 @@ fn online_auto_fold_bounds_evidence_entries_below_cap_and_preserves_every_file()
         assert!(checked_pairs >= 8);
     }
 
-    drop(pin);
     fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn evidence_only_compaction_rescues_over_cap_store() {
-    let (dir, key, kdf_fp) = setup_store("rescue-over-cap");
-    let pin = NamespacePin::capture(&dir).unwrap();
+    let (dir, key) = setup_store("rescue-over-cap");
 
     // Create 6 commits under production cap (no auto-fold -> 17 evidence entries).
     let mut state: Option<CommitState> = None;
     for i in 1..=6u64 {
         let payload = format!("rescue-{i}");
-        let idx = index_with_content(&dir, &key, &pin, "rescue.txt", payload.as_bytes());
-        let idx_json = serde_json::to_vec(&idx).unwrap();
-        state = Some(
-            commit_with_phase_pinned(&dir, &key, &idx_json, state.as_ref(), &kdf_fp, &pin).unwrap(),
-        );
+        let idx = index_with_content(&dir, &key, "rescue.txt", payload.as_bytes());
+        state = Some(commit_index(&dir, &key, &idx, state.as_ref()).unwrap());
     }
     let head_before = state.unwrap();
 
     // Lower cap to 8: normal mount recovery MUST fail with EFBIG.
     let _cap = evidence_entry_limit_override::Guard::set(8);
-    let err =
-        recover_with_namespace_pin(&dir, &key, &kdf_fp, &pin, &mut ValidatedObjectCache::new())
-            .unwrap_err();
+    let err = recover(&dir, &key).unwrap_err();
     assert_eq!(err.raw_os_error(), Some(libc::EFBIG));
 
     // Rescue with compact(evidence_only: true).
@@ -617,49 +446,28 @@ fn evidence_only_compaction_rescues_over_cap_store() {
     )
     .unwrap();
     assert!(!report.checkpoint_created);
-    assert_eq!(report.head_generation, head_before.number);
+    assert_eq!(report.head_generation, head_before.number());
     assert_eq!(report.folded_transactions, 6);
     assert_eq!(report.archived_files, 17);
     assert_eq!(report.segments_created, 1);
 
     // Now normal mount recovery succeeds under cap 8!
-    assert!(
-        !recover_with_namespace_pin(&dir, &key, &kdf_fp, &pin, &mut ValidatedObjectCache::new(),)
-            .unwrap()
-    );
-    let (_, head_after) = load_with_pin(&dir, &key, &pin).unwrap();
+    assert!(!recover(&dir, &key).unwrap());
+    let (_, head_after) = load(&dir, &key).unwrap();
     assert_eq!(head_after.generation, head_before.generation);
 
-    drop(pin);
     fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn ledger_tamper_cases_fail_closed() {
-    let (dir, key, kdf_fp) = setup_store("ledger-tamper");
-    let pin = NamespacePin::capture(&dir).unwrap();
+    let (dir, key) = setup_store("ledger-tamper");
 
     // Create two segments via two compactions (so we have seg 1 and seg 2).
-    let idx1 = index_with_content(&dir, &key, &pin, "f.txt", b"v1");
-    let s1 = commit_with_phase_pinned(
-        &dir,
-        &key,
-        &serde_json::to_vec(&idx1).unwrap(),
-        None,
-        &kdf_fp,
-        &pin,
-    )
-    .unwrap();
-    let idx2 = index_with_content(&dir, &key, &pin, "f.txt", b"v2");
-    let _s2 = commit_with_phase_pinned(
-        &dir,
-        &key,
-        &serde_json::to_vec(&idx2).unwrap(),
-        Some(&s1),
-        &kdf_fp,
-        &pin,
-    )
-    .unwrap();
+    let idx1 = index_with_content(&dir, &key, "f.txt", b"v1");
+    let s1 = commit_index(&dir, &key, &idx1, None).unwrap();
+    let idx2 = index_with_content(&dir, &key, "f.txt", b"v2");
+    let _s2 = commit_index(&dir, &key, &idx2, Some(&s1)).unwrap();
     compact(
         &dir,
         PASSPHRASE,
@@ -670,17 +478,9 @@ fn ledger_tamper_cases_fail_closed() {
         },
     )
     .unwrap();
-    let (_, head2) = load_with_pin(&dir, &key, &pin).unwrap();
-    let idx3 = index_with_content(&dir, &key, &pin, "f.txt", b"v3");
-    commit_with_phase_pinned(
-        &dir,
-        &key,
-        &serde_json::to_vec(&idx3).unwrap(),
-        Some(&head2),
-        &kdf_fp,
-        &pin,
-    )
-    .unwrap();
+    let (_, head2) = load(&dir, &key).unwrap();
+    let idx3 = index_with_content(&dir, &key, "f.txt", b"v3");
+    commit_index(&dir, &key, &idx3, Some(&head2)).unwrap();
     compact(
         &dir,
         PASSPHRASE,
@@ -691,9 +491,6 @@ fn ledger_tamper_cases_fail_closed() {
         },
     )
     .unwrap();
-
-    let ns = namespace_directory(&dir);
-    let ledger_dir = ns.join(LEDGER_DIRECTORY);
 
     // Case 1: corrupt `_tip.age`.
     {
@@ -704,8 +501,7 @@ fn ledger_tamper_cases_fail_closed() {
         let mut bytes = fs::read(&tip_path).unwrap();
         bytes[0] ^= 0xff;
         fs::write(&tip_path, bytes).unwrap();
-        let copy_pin = NamespacePin::capture(&copy).unwrap();
-        assert!(audit_ledger_with_pin(&copy, &key, &kdf_fp, &copy_pin).is_err());
+        assert!(audit(&copy, &key).is_err());
         fs::remove_dir_all(copy).unwrap();
     }
 
@@ -728,8 +524,7 @@ fn ledger_tamper_cases_fail_closed() {
         let mut bytes = fs::read(&seg_file).unwrap();
         bytes[0] ^= 0xff;
         fs::write(&seg_file, bytes).unwrap();
-        let copy_pin = NamespacePin::capture(&copy).unwrap();
-        assert!(audit_ledger_with_pin(&copy, &key, &kdf_fp, &copy_pin).is_err());
+        assert!(audit(&copy, &key).is_err());
         fs::remove_dir_all(copy).unwrap();
     }
 
@@ -750,8 +545,7 @@ fn ledger_tamper_cases_fail_closed() {
             })
             .unwrap();
         fs::remove_file(&seg1_marker).unwrap();
-        let copy_pin = NamespacePin::capture(&copy).unwrap();
-        assert!(audit_ledger_with_pin(&copy, &key, &kdf_fp, &copy_pin).is_err());
+        assert!(audit(&copy, &key).is_err());
         fs::remove_dir_all(copy).unwrap();
     }
 
@@ -762,8 +556,7 @@ fn ledger_tamper_cases_fail_closed() {
         let copy_ns = namespace_directory(&copy);
         let rogue = copy_ns.join(LEDGER_DIRECTORY).join("rogue.txt");
         fs::write(&rogue, b"unexpected").unwrap();
-        let copy_pin = NamespacePin::capture(&copy).unwrap();
-        assert!(audit_ledger_with_pin(&copy, &key, &kdf_fp, &copy_pin).is_err());
+        assert!(audit(&copy, &key).is_err());
         fs::remove_file(&rogue).unwrap();
 
         let rogue_arch = copy_ns
@@ -771,7 +564,7 @@ fn ledger_tamper_cases_fail_closed() {
             .join(LEDGER_ARCHIVE_DIRECTORY)
             .join("unexpected-dir");
         fs::create_dir(&rogue_arch).unwrap();
-        assert!(audit_ledger_with_pin(&copy, &key, &kdf_fp, &copy_pin).is_err());
+        assert!(audit(&copy, &key).is_err());
         fs::remove_dir_all(copy).unwrap();
     }
 
@@ -802,58 +595,29 @@ fn ledger_tamper_cases_fail_closed() {
                 .join(archived_file.file_name().unwrap()),
         )
         .unwrap();
-        let copy_pin = NamespacePin::capture(&copy).unwrap();
-        assert!(audit_ledger_with_pin(&copy, &key, &kdf_fp, &copy_pin).is_err());
+        assert!(audit(&copy, &key).is_err());
         fs::remove_dir_all(copy).unwrap();
     }
 
-    let _ = ledger_dir;
-    drop(pin);
     fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn every_online_auto_fold_checkpoint_recovers_cleanly() {
-    let (base, key, kdf_fp) = setup_store("fold-crash-base");
-    let base_pin = NamespacePin::capture(&base).unwrap();
+    let (base, key) = setup_store("fold-crash-base");
 
-    let idx1 = index_with_content(&base, &key, &base_pin, "doc.txt", b"gen1");
-    let s1 = commit_with_phase_pinned(
-        &base,
-        &key,
-        &serde_json::to_vec(&idx1).unwrap(),
-        None,
-        &kdf_fp,
-        &base_pin,
-    )
-    .unwrap();
-    let idx2 = index_with_content(&base, &key, &base_pin, "doc.txt", b"gen2");
-    let s2 = commit_with_phase_pinned(
-        &base,
-        &key,
-        &serde_json::to_vec(&idx2).unwrap(),
-        Some(&s1),
-        &kdf_fp,
-        &base_pin,
-    )
-    .unwrap();
+    let idx1 = index_with_content(&base, &key, "doc.txt", b"gen1");
+    let s1 = commit_index(&base, &key, &idx1, None).unwrap();
+    let idx2 = index_with_content(&base, &key, "doc.txt", b"gen2");
+    let s2 = commit_index(&base, &key, &idx2, Some(&s1)).unwrap();
     let expected_evidence = collect_normal_evidence_bytes(&base);
     let expected_root = fs::read(base.join(ROOT_FILE)).unwrap();
 
     // Record all checkpoints of a successful fold on a probe copy.
     let probe = test_dir("fold-crash-probe");
     copy_tree(&base, &probe);
-    let probe_pin = NamespacePin::capture(&probe).unwrap();
     let recorder = FaultInjectionGuard::record();
-    let out = fold_completed_evidence_with_pin(
-        &probe,
-        &key,
-        &kdf_fp,
-        &s2,
-        &probe_pin,
-        FoldMode::AutoBatch(AUTO_FOLD_BATCH_TRANSACTIONS),
-    )
-    .unwrap();
+    let out = fold_batch(&probe, &key, &s2).unwrap();
     assert_eq!(out.folded_transactions, 2);
     let checkpoints = recorder.checkpoints();
     drop(recorder);
@@ -868,17 +632,8 @@ fn every_online_auto_fold_checkpoint_recovers_cleanly() {
     for cp in 1..=checkpoints.len() {
         let trial = test_dir(&format!("fold-crash-{cp}"));
         copy_tree(&base, &trial);
-        let pin = NamespacePin::capture(&trial).unwrap();
         let guard = FaultInjectionGuard::fail_at(cp);
-        let err = fold_completed_evidence_with_pin(
-            &trial,
-            &key,
-            &kdf_fp,
-            &s2,
-            &pin,
-            FoldMode::AutoBatch(AUTO_FOLD_BATCH_TRANSACTIONS),
-        )
-        .unwrap_err();
+        let err = fold_batch(&trial, &key, &s2).unwrap_err();
         drop(guard);
         assert!(fault::is_injected_crash(&err), "checkpoint {cp}: {err}");
 
@@ -886,22 +641,14 @@ fn every_online_auto_fold_checkpoint_recovers_cleanly() {
         assert_eq!(fs::read(trial.join(ROOT_FILE)).unwrap(), expected_root);
 
         // Recovery MUST succeed and be idempotent.
-        let mut cache = ValidatedObjectCache::new();
-        recover_with_namespace_pin(&trial, &key, &kdf_fp, &pin, &mut cache).unwrap_or_else(|e| {
+        recover(&trial, &key).unwrap_or_else(|e| {
             panic!(
                 "recovery failed at fold checkpoint {cp} ({:?}): {e}",
                 checkpoints[cp - 1]
             )
         });
         assert!(
-            !recover_with_namespace_pin(
-                &trial,
-                &key,
-                &kdf_fp,
-                &pin,
-                &mut ValidatedObjectCache::new()
-            )
-            .unwrap(),
+            !recover(&trial, &key).unwrap(),
             "second recovery after checkpoint {cp} must be a no-op"
         );
 
@@ -911,39 +658,20 @@ fn every_online_auto_fold_checkpoint_recovers_cleanly() {
             expected_evidence,
             "evidence mismatch after fold crash at checkpoint {cp}"
         );
-        drop(pin);
         fs::remove_dir_all(trial).unwrap();
     }
 
-    drop(base_pin);
     fs::remove_dir_all(base).unwrap();
 }
 
 #[test]
 fn every_compaction_checkpoint_recovers_and_converges() {
-    let (base, key, kdf_fp) = setup_store("compact-crash-base");
-    let base_pin = NamespacePin::capture(&base).unwrap();
+    let (base, key) = setup_store("compact-crash-base");
 
-    let idx1 = index_with_content(&base, &key, &base_pin, "item.txt", b"first-version");
-    let s1 = commit_with_phase_pinned(
-        &base,
-        &key,
-        &serde_json::to_vec(&idx1).unwrap(),
-        None,
-        &kdf_fp,
-        &base_pin,
-    )
-    .unwrap();
-    let idx2 = index_with_content(&base, &key, &base_pin, "item.txt", b"second-version");
-    let _s2 = commit_with_phase_pinned(
-        &base,
-        &key,
-        &serde_json::to_vec(&idx2).unwrap(),
-        Some(&s1),
-        &kdf_fp,
-        &base_pin,
-    )
-    .unwrap();
+    let idx1 = index_with_content(&base, &key, "item.txt", &[1; 300]);
+    let s1 = commit_index(&base, &key, &idx1, None).unwrap();
+    let idx2 = index_with_content(&base, &key, "item.txt", &[2; 300]);
+    let _s2 = commit_index(&base, &key, &idx2, Some(&s1)).unwrap();
     let baseline_evidence = collect_normal_evidence_bytes(&base);
 
     let probe = test_dir("compact-crash-probe");
@@ -1011,20 +739,10 @@ fn every_compaction_checkpoint_recovers_and_converges() {
         assert_eq!(resumed.active_origin_generation, 3);
 
         // Remount recovery & audit must succeed cleanly.
-        let pin = NamespacePin::capture(&trial).unwrap();
-        assert!(
-            !recover_with_namespace_pin(
-                &trial,
-                &key,
-                &kdf_fp,
-                &pin,
-                &mut ValidatedObjectCache::new(),
-            )
-            .unwrap()
-        );
-        let (loaded_idx, loaded_state) = load_with_pin(&trial, &key, &pin).unwrap();
-        assert_eq!(loaded_state.number, 3);
-        assert!(loaded_state.checkpoint.is_some());
+        assert!(!recover(&trial, &key).unwrap());
+        let (loaded_idx, loaded_state) = load(&trial, &key).unwrap();
+        assert_eq!(loaded_state.number(), 3);
+        assert!(loaded_state.link.checkpoint.is_some());
         assert_eq!(loaded_idx, idx2);
 
         // All baseline evidence files must still exist byte-for-byte in ledger/archive/.
@@ -1051,10 +769,8 @@ fn every_compaction_checkpoint_recovers_and_converges() {
         assert!(!second.checkpoint_created);
         assert_eq!(second.head_generation, 3);
 
-        drop(pin);
         fs::remove_dir_all(trial).unwrap();
     }
 
-    drop(base_pin);
     fs::remove_dir_all(base).unwrap();
 }

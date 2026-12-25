@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
 
-//! Opt-in real-process crash tests for the v2 root-last protocol and offline GC.
+//! Opt-in real-process crash tests for the root-last protocol and offline GC.
 //!
 //! These tests prove behavior across a userspace process SIGKILL. They do not
 //! simulate power loss, torn writes, controller caches, or storage-provider
@@ -32,15 +32,13 @@
 //! live or quarantine name after every injected death.
 
 use super::*;
-use crate::crypto::{
-    FORMAT_VERSION as KDF_FORMAT_VERSION, KdfParams, RecoveryFingerprint, SALT_LEN, derive_key,
-};
 use crate::fault::{DurabilityCheckpoint, DurabilityEvent, FaultInjectionGuard};
-use crate::fs::{
-    DirChild, DiskIndex, InodeEntry, InodeKind, ZeroTrustFs, ensure_no_head_siblings,
-    validate_disk_index, validate_reachable_files,
+use crate::fs::{ZeroTrustFs, ensure_no_head_siblings};
+use crate::store::testing::{
+    TEST_PASSPHRASE as PASSPHRASE, commit_index, index_with_file, load, prepare_store,
+    read_file_range, recover, test_key, with_objects,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 #[cfg(target_os = "macos")]
 use std::ffi::CString;
 use std::ffi::OsStr;
@@ -66,15 +64,15 @@ const CHILD_BASELINE_ENV: &str = "ZDRIVE_PROCESS_CRASH_CHILD_BASELINE";
 const CHILD_PLAN_ID_ENV: &str = "ZDRIVE_PROCESS_CRASH_CHILD_PLAN_ID";
 const CHILD_CANDIDATE_ENV: &str = "ZDRIVE_PROCESS_CRASH_CHILD_CANDIDATE";
 const CHILD_TEST_NAME: &str = "store::process_crash_tests::subprocess_crash_child";
-const PASSPHRASE: &str = "v2-process-crash-passphrase";
 const CONFLICT_SIBLING_NAME: &str = "_root (conflicted copy).age";
 const CONFLICT_SIBLING_BYTES: &[u8] =
     b"recognized provider root-sibling evidence must survive fail-closed recovery";
 const FILE_NAME: &str = "generation.txt";
-const NEW_CONTENT: &[u8] = b"complete authenticated new generation";
 const ORPHAN_CONTENT: &[u8] = b"authenticated unreachable object retained across real SIGKILL";
 const PASSIVE_EVIDENCE_NAME: &str = "provider-evidence.keep";
 const PASSIVE_EVIDENCE_BYTES: &[u8] = b"never discard unrelated provider evidence";
+/// Durability steps of one commit by `normal_write_commit`.
+const NORMAL_CHECKPOINTS: usize = 42;
 const CHILD_TIMEOUT: Duration = Duration::from_secs(30);
 const COPY_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_COPY_ENTRIES: usize = 250_000;
@@ -84,92 +82,36 @@ const MAX_COPY_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 static TEST_ID: AtomicU64 = AtomicU64::new(0);
 
-fn test_kdf() -> KdfParams {
-    KdfParams {
-        format_version: KDF_FORMAT_VERSION,
-        algorithm: "argon2id".to_string(),
-        salt: vec![23; SALT_LEN],
-        m_cost: 8,
-        t_cost: 1,
-        p_cost: 1,
+/// A tree node with two chunks, each written by its own call.
+fn new_content_parts() -> [(u64, Vec<u8>); 2] {
+    [(0, vec![0x5a; 300]), (CHUNK_SIZE as u64, vec![0xa5; 300])]
+}
+
+fn new_content() -> Vec<u8> {
+    let mut content = vec![0; CHUNK_SIZE + 300];
+    for (offset, bytes) in new_content_parts() {
+        content[offset as usize..][..bytes.len()].copy_from_slice(&bytes);
     }
+    content
 }
 
-fn kdf_bytes() -> Vec<u8> {
-    serde_json::to_vec_pretty(&test_kdf()).expect("serialize process crash test KDF")
-}
-
-fn test_key() -> [u8; 32] {
-    derive_key(PASSPHRASE, &test_kdf())
-}
-
-fn kdf_fingerprint() -> RecoveryFingerprint {
-    RecoveryFingerprint::Exact { bytes: kdf_bytes() }
-}
-
-fn index_with_empty_file(name: &str) -> DiskIndex {
-    let root = InodeEntry {
-        name: String::new(),
-        kind: InodeKind::Directory,
-        disk_filename: String::new(),
-        size: 0,
-        perm: 0o755,
-        uid: 501,
-        gid: 20,
-        atime_secs: 1,
-        mtime_secs: 1,
-        ctime_secs: 1,
-        nlink: 2,
-        parent: 1,
-    };
-    let file = InodeEntry {
-        name: name.to_string(),
-        kind: InodeKind::File,
-        disk_filename: String::new(),
-        size: 0,
-        perm: 0o600,
-        uid: 501,
-        gid: 20,
-        atime_secs: 1,
-        mtime_secs: 1,
-        ctime_secs: 1,
-        nlink: 1,
-        parent: 1,
-    };
-    DiskIndex {
-        next_inode: 3,
-        next_file_id: 1,
-        inodes: HashMap::from([(1, root), (2, file)]),
-        children: HashMap::from([(
-            1,
-            vec![DirChild {
-                name: name.to_string(),
-                inode: 2,
-            }],
-        )]),
-        child_names: HashMap::new(),
-    }
-}
-
-fn commit_index(
-    directory: &Path,
-    key: &[u8; 32],
-    index: &DiskIndex,
-    previous: Option<&CommitState>,
-) -> std::io::Result<CommitState> {
-    let json = serde_json::to_vec(index).expect("serialize process crash test index");
-    commit(directory, key, &json, previous, &kdf_fingerprint())
+fn validate_every_file(store: &Path, index: &FileIndex) -> io::Result<()> {
+    with_objects(store, &test_key(), |objects| {
+        validate_files(objects, index, &mut Validation::default())
+    })
 }
 
 fn normal_write_commit(directory: &Path) -> std::io::Result<()> {
     // Exercise the same bounded dirty-chunk overlay and root-last flush that a
-    // mounted FUSE write/fsync uses. Calling the lower-level v2 primitives here
+    // mounted FUSE write/fsync uses. Calling the lower-level primitives here
     // would leave the overlay's acknowledgment and state-swap behavior outside
     // the real-process crash matrix.
     let mut ztfs = ZeroTrustFs::new(PASSPHRASE, directory.to_path_buf());
     ztfs.stop_debounce_thread_for_test();
     ztfs.open_inode(2)?;
-    ztfs.write_inode_content(2, 0, NEW_CONTENT)?;
+    for (offset, bytes) in new_content_parts() {
+        ztfs.write_inode_content(2, offset, &bytes)?;
+    }
     ztfs.fsync_inode(2)?;
     ztfs.release_inode(2)
 }
@@ -695,15 +637,21 @@ fn copy_directory_durable(source: &Path, destination: &Path) {
 
 fn create_baseline(path: &Path) {
     fs::create_dir(path).expect("create process crash baseline");
-    write_durable(&path.join("_kdf.json"), &kdf_bytes());
-    commit_index(path, &test_key(), &index_with_empty_file(FILE_NAME), None)
+    prepare_store(path, &test_key());
+    commit_index(path, &test_key(), &index_with_file(FILE_NAME), None)
         .expect("commit process crash baseline");
 }
 
 fn create_gc_baseline(path: &Path) -> (String, String) {
     create_baseline(path);
-    let orphan = write_object(path, &test_key(), ObjectKind::Data, ORPHAN_CONTENT)
-        .expect("write immutable orphan fixture");
+    let orphan = with_objects(path, &test_key(), |objects| {
+        objects.write(
+            ObjectKind::Data,
+            ORPHAN_CONTENT,
+            ObjectDurability::Immediate,
+        )
+    })
+    .expect("write immutable orphan fixture");
     write_durable(&path.join(PASSIVE_EVIDENCE_NAME), PASSIVE_EVIDENCE_BYTES);
     let candidate = object_name(&orphan.id);
     let preview = gc_preview(path, PASSPHRASE).expect("preview orphan fixture");
@@ -958,7 +906,7 @@ fn verify_conflict_evidence(store: &Path) {
     let root_before = fs::read(store.join(ROOT_FILE))
         .expect("read canonical root before fail-closed conflict recovery");
     let had_pending_manifest = store.join(WRITE_MANIFEST).exists();
-    match recover(store, &test_key(), &kdf_fingerprint()) {
+    match recover(store, &test_key()) {
         Err(error) => assert!(
             error.to_string().contains("cloud-conflict"),
             "recovery failed for an unexpected reason: {error}"
@@ -985,32 +933,29 @@ fn verify_conflict_evidence(store: &Path) {
 fn verify_complete_new_generation(store: &Path, baseline: &Path) {
     let key = test_key();
     let (index, state) = load(store, &key).expect("load authenticated new generation");
-    validate_disk_index(&index).expect("validate complete new-generation index structure");
-    validate_reachable_files(store, &key, &index)
+    validate_every_file(store, &index)
         .expect("validate every file and immutable object reachable from the new generation");
     let (_old_index, old_state) =
         load(baseline, &key).expect("load authenticated baseline generation");
-    assert_eq!(state.number, 2, "new root did not expose generation two");
-    assert_eq!(state.parent, Some(old_state.generation));
-    assert_eq!(state.origin, Some(old_state.generation));
-    assert_eq!(state.lineage_id, old_state.lineage_id);
-    let entry = &index.inodes[&2];
+    assert_eq!(state.number(), 2, "new root did not expose generation two");
+    assert_eq!(state.link.previous, Some(old_state.generation));
+    assert_eq!(state.link.origin, Some(old_state.generation));
+    assert_eq!(state.link.lineage_id, old_state.link.lineage_id);
+    let entry = index.get(2).expect("find the written file");
     assert_eq!(entry.name, FILE_NAME);
-    assert_eq!(index.children[&1][0].name, FILE_NAME);
-    assert_eq!(entry.size, NEW_CONTENT.len() as u64);
-    validate_reachable_file(store, &key, &entry.disk_filename, entry.size)
-        .expect("validate every immutable object in new file generation");
+    assert_eq!(index.child(1, FILE_NAME), Some(2));
+    assert_eq!(entry.size, new_content().len() as u64);
     assert_eq!(
         read_file_range(
             store,
             &key,
-            &entry.disk_filename,
+            &entry.content,
             entry.size,
             0,
             entry.size as usize,
         )
         .expect("read complete authenticated new file generation"),
-        NEW_CONTENT
+        new_content()
     );
 }
 
@@ -1027,11 +972,10 @@ fn verify_crash_visible_generation(store: &Path, baseline: &Path) -> bool {
             load(store, &test_key()).expect("authenticate crash-visible old generation");
         assert_eq!(
             index,
-            index_with_empty_file(FILE_NAME),
+            index_with_file(FILE_NAME),
             "byte-identical old root selected unexpected metadata"
         );
-        validate_disk_index(&index).expect("validate crash-visible old index structure");
-        validate_reachable_files(store, &test_key(), &index)
+        validate_every_file(store, &index)
             .expect("validate every object reachable from the crash-visible old generation");
         false
     } else {
@@ -1053,16 +997,16 @@ fn child_checkpoint_from_env() -> (usize, DurabilityCheckpoint) {
 fn verify_commit_after_crash(store: &Path, baseline: &Path) {
     let key = test_key();
     verify_crash_visible_generation(store, baseline);
-    recover(store, &key, &kdf_fingerprint()).expect("recover commit after process SIGKILL");
+    recover(store, &key).expect("recover commit after process SIGKILL");
     verify_crash_visible_generation(store, baseline);
 }
 
 fn verify_recovery_after_crash(store: &Path, baseline: &Path) {
     let key = test_key();
     verify_crash_visible_generation(store, baseline);
-    recover(store, &key, &kdf_fingerprint()).expect("resume recovery after process SIGKILL");
+    recover(store, &key).expect("resume recovery after process SIGKILL");
     assert!(
-        !recover(store, &key, &kdf_fingerprint()).expect("verify idempotent completed recovery"),
+        !recover(store, &key).expect("verify idempotent completed recovery"),
         "recovery left a canonical write manifest behind"
     );
     verify_complete_new_generation(store, baseline);
@@ -1077,8 +1021,7 @@ fn child_operation_values() -> (String, String) {
 
 fn assert_gc_store_authenticates(store: &Path) {
     let (index, _) = load(store, &test_key()).expect("load authenticated GC store root");
-    validate_disk_index(&index).expect("validate GC store index");
-    validate_reachable_files(store, &test_key(), &index)
+    validate_every_file(store, &index)
         .expect("validate every object reachable from the GC store root");
 }
 
@@ -1169,8 +1112,7 @@ fn subprocess_crash_child() {
         "kill-recovery" => {
             let (checkpoint, expected) = child_checkpoint_from_env();
             let _guard = FaultInjectionGuard::kill_at(checkpoint, expected);
-            recover(&store, &test_key(), &kdf_fingerprint())
-                .expect("checkpoint must SIGKILL before recovery returns");
+            recover(&store, &test_key()).expect("checkpoint must SIGKILL before recovery returns");
             panic!("configured recovery checkpoint was not reached");
         }
         "kill-gc-quarantine" => {
@@ -1268,7 +1210,7 @@ fn trace_normal_write(
 ) -> Vec<DurabilityCheckpoint> {
     matrix.copy(baseline, trace);
     let recorder = FaultInjectionGuard::record();
-    normal_write_commit(trace).expect("trace complete normal v2 write");
+    normal_write_commit(trace).expect("trace complete normal write");
     let checkpoints = recorder.checkpoints();
     drop(recorder);
     if retention == CrashMatrixRetention::RemoveLocalFixtures {
@@ -1288,7 +1230,7 @@ fn prepare_pending_recovery(
         .iter()
         .position(|checkpoint| {
             checkpoint.event == DurabilityEvent::Rename
-                && checkpoint.context == "publish authenticated v2 manifest"
+                && checkpoint.context == "publish authenticated manifest"
         })
         .expect("normal write trace includes manifest publication")
         + 1;
@@ -1313,7 +1255,7 @@ fn trace_recovery(
     matrix.copy(pending, trace);
     let recorder = FaultInjectionGuard::record();
     assert!(
-        recover(trace, &test_key(), &kdf_fingerprint()).expect("trace complete v2 recovery"),
+        recover(trace, &test_key()).expect("trace complete recovery"),
         "pending recovery trace did no recovery work"
     );
     let checkpoints = recorder.checkpoints();
@@ -1362,7 +1304,7 @@ fn assert_checkpoint_count(label: &str, checkpoints: &[DurabilityCheckpoint], ex
     assert_eq!(
         checkpoints.len(),
         expected,
-        "{label} durability inventory changed; audit every added or removed syscall checkpoint before updating the expected count"
+        "{label} durability inventory changed; audit every added or removed syscall checkpoint before updating the expected count: {checkpoints:#?}"
     );
 }
 
@@ -1381,33 +1323,33 @@ fn run_process_crash_matrix(
     let normal_checkpoints =
         trace_normal_write(&matrix, &baseline, &suite.join("normal-trace"), retention);
     assert_normal_checkpoint_coverage(&normal_checkpoints);
-    // Deferred data/tree/file-root writes replace three per-object DirectorySyncs
-    // with one pre-generation objects-directory barrier (46 - 3 + 1 = 44).
-    assert_checkpoint_count("normal write", &normal_checkpoints, 44);
+    // Two data chunks, a tree node, an index page and the generation are written
+    // and synced one by one. One sync of the objects directory covers all five.
+    assert_checkpoint_count("normal write", &normal_checkpoints, NORMAL_CHECKPOINTS);
     checkpoint_with_context(
         &normal_checkpoints,
         DurabilityEvent::DirectorySync,
-        "sync deferred v2 objects before generation commit",
+        "sync deferred objects before commit",
     );
     checkpoint_with_context(
         &normal_checkpoints,
         DurabilityEvent::Rename,
-        "publish authenticated v2 manifest",
+        "publish authenticated manifest",
     );
     checkpoint_with_context(
         &normal_checkpoints,
         DurabilityEvent::DirectorySync,
-        "persist authenticated v2 write manifest",
+        "persist authenticated write manifest",
     );
     checkpoint_with_context(
         &normal_checkpoints,
         DurabilityEvent::Rename,
-        "atomically exchange authenticated v2 root",
+        "atomically exchange authenticated root",
     );
     checkpoint_with_context(
         &normal_checkpoints,
         DurabilityEvent::DirectorySync,
-        "persist authenticated v2 root publication",
+        "persist authenticated root publication",
     );
     eprintln!(
         "SIGKILL normal-write matrix: {} durability checkpoints",
@@ -1439,11 +1381,11 @@ fn run_process_crash_matrix(
     assert_recovery_checkpoint_coverage(&recovery_checkpoints);
     assert_checkpoint_count("normal-write recovery", &recovery_checkpoints, 18);
     for context in [
-        "authenticate v2 write intent",
-        "validate pending v2 manifest lineages",
-        "validate old v2 generation",
-        "validate new v2 generation",
-        "finish v2 recovery",
+        "authenticate write intent",
+        "validate pending manifest lineages",
+        "validate old generation",
+        "validate new generation",
+        "finish recovery",
     ] {
         checkpoint_with_context(&recovery_checkpoints, DurabilityEvent::Recovery, context);
     }
@@ -1478,8 +1420,8 @@ fn verify_materialized_process_crash_matrix(suite: &Path) {
         .expect("materialized iCloud baseline has no provider conflict sibling");
     let (baseline_index, _) =
         load(&baseline, &test_key()).expect("authenticate materialized iCloud baseline");
-    assert_eq!(baseline_index, index_with_empty_file(FILE_NAME));
-    validate_reachable_files(&baseline, &test_key(), &baseline_index)
+    assert_eq!(baseline_index, index_with_file(FILE_NAME));
+    validate_every_file(&baseline, &baseline_index)
         .expect("authenticate every materialized iCloud baseline object");
 
     let mut cases = vec![
@@ -1487,7 +1429,9 @@ fn verify_materialized_process_crash_matrix(suite: &Path) {
         suite.join("recovery-pending"),
         suite.join("recovery-trace"),
     ];
-    cases.extend((1..=46).map(|checkpoint| suite.join(format!("normal-{checkpoint:03}"))));
+    cases.extend(
+        (1..=NORMAL_CHECKPOINTS).map(|checkpoint| suite.join(format!("normal-{checkpoint:03}"))),
+    );
     cases.extend((1..=18).map(|checkpoint| suite.join(format!("recovery-{checkpoint:03}"))));
     for case in cases {
         ensure_no_head_siblings(&case).unwrap_or_else(|error| {
@@ -1498,7 +1442,7 @@ fn verify_materialized_process_crash_matrix(suite: &Path) {
         });
         verify_crash_visible_generation(&case, &baseline);
     }
-    let mut conflict_cases: Vec<_> = (1..=46)
+    let mut conflict_cases: Vec<_> = (1..=NORMAL_CHECKPOINTS)
         .map(|checkpoint| suite.join(format!("normal-conflict-{checkpoint:03}")))
         .collect();
     conflict_cases.extend(
@@ -1514,7 +1458,7 @@ fn verify_materialized_process_crash_matrix(suite: &Path) {
 fn conflicted_crash_state_authenticates_without_unlinking_evidence() {
     let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
     let suite = PathBuf::from(format!(
-        "target/test-v2-retained-conflict-{}-{id}",
+        "target/test-store-retained-conflict-{}-{id}",
         std::process::id()
     ));
     let _ = fs::remove_dir_all(&suite);
@@ -1541,7 +1485,7 @@ fn descriptor_rooted_crash_copy_is_byte_exact_and_rejects_symlinks() {
     const PAYLOAD: &[u8] = b"descriptor-rooted byte-exact fixture";
     let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
     let suite = PathBuf::from(format!(
-        "target/test-v2-descriptor-copy-{}-{id}",
+        "target/test-store-descriptor-copy-{}-{id}",
         std::process::id()
     ));
     let _ = fs::remove_dir_all(&suite);
@@ -1729,7 +1673,7 @@ fn prepare_partial_gc_quarantine(
     let stop = checkpoint_with_context(
         checkpoints,
         DurabilityEvent::Rename,
-        "move unreachable immutable v2 object into quarantine",
+        "move unreachable immutable object into quarantine",
     );
     let injector = FaultInjectionGuard::fail_at(stop);
     assert!(
@@ -1749,7 +1693,7 @@ fn prepare_partial_gc_restore(
     let stop = checkpoint_with_context(
         checkpoints,
         DurabilityEvent::Rename,
-        "restore immutable v2 object from GC quarantine",
+        "restore immutable object from GC quarantine",
     );
     let injector = FaultInjectionGuard::fail_at(stop);
     assert!(
@@ -1806,7 +1750,7 @@ fn run_gc_process_crash_matrix(suite: &Path) {
     assert_recovery_checkpoint_coverage_for(
         "GC quarantine recovery",
         &quarantine_recovery_checkpoints,
-        "resume already quarantined immutable v2 object",
+        "resume already quarantined immutable object",
     );
     assert_checkpoint_count(
         "GC quarantine recovery",
@@ -1885,7 +1829,7 @@ fn run_gc_process_crash_matrix(suite: &Path) {
     assert_recovery_checkpoint_coverage_for(
         "GC restore recovery",
         &restore_recovery_checkpoints,
-        "resume already restored immutable v2 object",
+        "resume already restored immutable object",
     );
     assert_checkpoint_count("GC restore recovery", &restore_recovery_checkpoints, 8);
     eprintln!(

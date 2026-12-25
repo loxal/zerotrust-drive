@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
 
-//! Provider-neutral interface for encrypted v2 store replication.
+//! Provider-neutral interface for encrypted store replication.
 //!
 //! `sync`, `lease`, and `mount` talk only to [`RemoteProvider`] so additional
 //! backends (such as Yandex Disk REST alongside Google Drive) can reuse the
@@ -121,7 +121,7 @@ pub(crate) struct ProviderCapabilities {
     pub(crate) soft_delete: bool,
 }
 
-/// Cloud storage operations needed to replicate an encrypted v2 store.
+/// Cloud storage operations needed to replicate an encrypted store.
 ///
 /// Implementations must be `Send + Sync` so replication can list folders,
 /// upload packs, and download packs concurrently across scoped worker threads.
@@ -803,7 +803,7 @@ pub(crate) mod tests {
         let mut origin = Store::origin("provider-mem-origin");
         let first = sync::push(&remote, &origin.local(), &mut origin.state(&folder)).unwrap();
         assert!(!first.up_to_date);
-        assert_eq!(first.number, origin.head.number);
+        assert_eq!(first.number, origin.head.number());
         assert!(
             provider
                 .child_names(&folder)
@@ -829,13 +829,13 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(bootstrapped.outcome, PullOutcome::Bootstrapped);
         drop(replica_state);
-        let mut replica = Store::open(replica_dir, origin.key);
+        let mut replica = Store::open(replica_dir, &origin.key);
         assert_eq!(replica.contents(), origin.contents());
 
         // Second edit + push, then watch + pull + verify --full on replica.
         origin.write("b.txt", content(7, 32 * 1024));
         let second = sync::push(&remote, &origin.local(), &mut origin.state(&folder)).unwrap();
-        assert_eq!(second.number, origin.head.number);
+        assert_eq!(second.number, origin.head.number());
 
         let watched = sync::watch(&remote, &replica.local(), &mut replica.state(&folder)).unwrap();
         assert_eq!(watched.relation, Relation::RemoteAhead);
@@ -908,7 +908,7 @@ pub(crate) mod tests {
             .unwrap()
             .roots
             .clone();
-        let bad_name = root_record_name(origin.head.number + 1, &[0xcd; 16]);
+        let bad_name = root_record_name(origin.head.number() + 1, &[0xcd; 16]);
         provider.insert_raw(&roots_folder, &bad_name, b"corrupted-root-bytes");
 
         // Status skips the corrupted root (caught by download-time md5 check) and stays Equal.
@@ -919,7 +919,7 @@ pub(crate) mod tests {
         // Full verify reports the damaged root while confirming all objects of the valid head.
         let verified =
             sync::verify(&remote, &origin.local(), &origin.state(&folder), true).unwrap();
-        assert_eq!(verified.number, Some(origin.head.number));
+        assert_eq!(verified.number, Some(origin.head.number()));
         assert_eq!(verified.problems.len(), 1);
         assert!(verified.problems[0].contains(&bad_name), "{verified:?}");
 
@@ -941,7 +941,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         drop(replica_state);
-        let mut replica = Store::open(replica_dir, origin.key);
+        let mut replica = Store::open(replica_dir, &origin.key);
         assert_eq!(replica.contents(), origin.contents());
 
         origin.write("c.txt", content(11, 4096));
