@@ -9,6 +9,8 @@ rust-version = "1.88"
 
 [dependencies]
 fuser = "0.19"
+# AES-256-GCM, HKDF and SHA-256 for the store. rustls uses the same library.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "alloc"] }
 # AEAD: XChaCha20-Poly1305 (24-byte nonce).
 chacha20poly1305 = "0.11"
 # Memory-hard passphrase KDF (Argon2id).

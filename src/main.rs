@@ -12,12 +12,16 @@ mod plain;
 mod prompt;
 mod refusal;
 mod remote;
+#[allow(dead_code)]
+mod sealed;
 mod service;
 mod setup;
 mod shutdown;
 #[allow(dead_code)]
 mod storage;
 mod store;
+#[allow(dead_code)]
+mod store4;
 mod telemetry;
 mod upgrade;
 
