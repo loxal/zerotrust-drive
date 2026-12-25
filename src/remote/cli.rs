@@ -22,7 +22,7 @@ use super::config::{
 use super::gc::{
     self, DEFAULT_REPACK_MAX_BYTES, DEFAULT_REPACK_MIN_DEAD_PERCENT, GcOptions, GcReport, LocalHint,
 };
-use super::gdrive::{self, GoogleDrive, http_agent};
+use super::gdrive::{self, GoogleDrive, http_agent_for};
 use super::oauth::{self, Consent, Endpoints, OAuthClient, RefreshTokenSource};
 use super::provider::RemoteProvider;
 use super::state::RemoteState;
@@ -30,6 +30,7 @@ use super::sync::{
     self, LocalStore, PullOutcome, PullReport, PushReport, Relation, Remote, StatusReport,
     VerifyReport,
 };
+use super::tls::{self, TlsPolicy};
 use super::yandex::{
     self, StaticTokenSource, YANDEX_APP_ROOT, YANDEX_AUTH_URL, YANDEX_TOKEN_URL, YandexDisk,
     YandexOAuthClient, YandexRefreshTokenSource,
@@ -51,6 +52,9 @@ pub(crate) enum RemoteCommand {
     Verify(VerifyArgs),
     /// Inspect and reclaim unreachable remote packs (dry-run preview by default)
     Gc(GcArgs),
+    /// Show or change whether a remote may fall back to a classical key
+    /// exchange; needs no sign-in and no passphrase
+    Tls(TlsArgs),
     /// Forget a remote on this computer: delete its configuration,
     /// credential and sync state. Local stores, plain folders and
     /// everything on Drive stay
@@ -73,6 +77,34 @@ impl ProviderArg {
             Self::Yandex => RemoteProviderKind::YandexDisk,
         }
     }
+}
+
+/// The key exchange setting of one remote.
+#[derive(Args, Clone, Copy, Debug, Default)]
+pub(crate) struct TlsFlag {
+    /// Allow a classical TLS key exchange with servers that lack the
+    /// post-quantum X25519MLKEM768, such as Yandex; without this zdrive
+    /// refuses them. X25519MLKEM768 stays the first choice. Someone who
+    /// records a classical connection today could decrypt it with a future
+    /// quantum computer. Saved for the remote; `=false` turns it off again
+    #[arg(
+        long,
+        value_name = "BOOL",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true"
+    )]
+    pub(crate) allow_classical_tls: Option<bool>,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct TlsArgs {
+    /// Remote name given to `zdrive remote auth`
+    #[arg(long)]
+    pub(crate) remote: String,
+
+    #[command(flatten)]
+    pub(crate) tls: TlsFlag,
 }
 
 #[derive(Args, Debug, Default)]
@@ -156,6 +188,9 @@ pub(crate) struct AuthArgs {
     /// asking; required without a terminal
     #[arg(long)]
     pub(crate) yes: bool,
+
+    #[command(flatten)]
+    pub(crate) tls: TlsFlag,
 }
 
 #[derive(Args, Debug)]
@@ -295,6 +330,10 @@ pub(crate) fn run(command: RemoteCommand) -> i32 {
             store_command(args.store, Action::Verify { full: args.full }, None)
         }
         RemoteCommand::Gc(args) => gc_command(args, None),
+        RemoteCommand::Tls(args) => tls_command(args).map(|lines| Summary {
+            lines,
+            healthy: true,
+        }),
         RemoteCommand::Remove(args) => super::remove::remove(args).map(|lines| Summary {
             lines,
             healthy: true,
@@ -474,6 +513,93 @@ pub(crate) struct Authorized {
     pub(crate) store: Option<RemoteStore>,
 }
 
+/// Shows the key exchange setting of a configured remote, or changes it.
+fn tls_command(args: TlsArgs) -> Result<Vec<String>, String> {
+    let paths = Paths::from_env().map_err(|error| error.to_string())?;
+    let name = RemoteName::parse(&args.remote).map_err(|error| error.to_string())?;
+    apply_tls(&paths, &name, args.tls.allow_classical_tls).map_err(|error| error.to_string())
+}
+
+/// Saves `wanted`, if given, in the remote's configuration and describes the
+/// result. The credential is neither needed nor touched.
+pub(crate) fn apply_tls(
+    paths: &Paths,
+    name: &RemoteName,
+    wanted: Option<bool>,
+) -> Result<Vec<String>, RemoteError> {
+    let mut config = RemoteConfig::load(paths, name)?;
+    let changed = wanted.is_some_and(|wanted| wanted != config.allow_classical_tls);
+    if changed {
+        config.allow_classical_tls = !config.allow_classical_tls;
+        config.save(paths)?;
+        tls::forget_recorded(paths, name)?;
+    }
+    let mut lines = tls::describe(config.allow_classical_tls, &tls::recorded(paths, name));
+    lines[0] = format!("remote {name}: {}", lines[0]);
+    if changed {
+        if config.allow_classical_tls {
+            lines.push(CLASSICAL_RISK.to_string());
+        }
+        lines.push("a running drive or sync keeps the old setting until it restarts".to_string());
+        lines.extend(
+            super::remove::services_using(paths, name)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|service| {
+                    format!("restart service {service}: zdrive service install --name {service}")
+                }),
+        );
+    }
+    Ok(lines)
+}
+
+const CLASSICAL_RISK: &str = "a connection without X25519MLKEM768 that someone records today could be decrypted by a future quantum computer";
+
+/// The sign-in command this process runs, with the opt-out added.
+pub(crate) fn sign_in_with_opt_out(args: impl IntoIterator<Item = std::ffi::OsString>) -> String {
+    std::iter::once("zdrive".to_string())
+        .chain(
+            args.into_iter()
+                .skip(1)
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .filter(|arg| !arg.starts_with("--allow-classical-tls"))
+                .map(|arg| crate::service::shell_word(&arg)),
+        )
+        .chain(std::iter::once("--allow-classical-tls".to_string()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The policy of one sign-in: the flag, or else what the remote has saved.
+/// Without the opt-out, a server among `urls` that lacks the required key
+/// exchange ends the sign-in here, before anyone consents or types a secret.
+fn sign_in_policy(
+    flag: TlsFlag,
+    existing: Option<&RemoteConfig>,
+    urls: &[&str],
+) -> Result<TlsPolicy, String> {
+    let allow_classical = flag
+        .allow_classical_tls
+        .unwrap_or_else(|| existing.is_some_and(|config| config.allow_classical_tls));
+    let policy = TlsPolicy::new(allow_classical, sign_in_with_opt_out(std::env::args_os()));
+    if !allow_classical {
+        tls::preflight(&http_agent_for(&policy), urls).map_err(|error| error.to_string())?;
+    }
+    Ok(policy)
+}
+
+/// Starts the connection record of a remote that was just authorized, and
+/// describes its key exchange.
+fn sign_in_tls(paths: &Paths, name: &RemoteName, policy: &TlsPolicy) -> Vec<String> {
+    let _ = tls::forget_recorded(paths, name);
+    policy.record_at(paths, name);
+    let mut lines = tls::describe(policy.allow_classical(), &policy.seen());
+    if policy.allow_classical() {
+        lines.push(CLASSICAL_RISK.to_string());
+    }
+    lines
+}
+
 /// One `remote auth` run.
 fn auth(args: AuthArgs) -> Result<Vec<String>, String> {
     let name = args.remote.clone();
@@ -607,6 +733,7 @@ pub(crate) fn authorize(
         ));
     }
 
+    let policy = sign_in_policy(args.tls, existing.as_ref(), &[oauth::TOKEN_URL])?;
     let mut terminal = TerminalReader::open();
     let passphrase = match mode {
         RemoteMode::Encrypted => Some(match preset_passphrase {
@@ -634,7 +761,7 @@ pub(crate) fn authorize(
         .filter(|account| !account.is_empty());
     let login_hint =
         wanted_account.or_else(|| existing.as_ref().map(|config| config.account.as_str()));
-    let agent = http_agent();
+    let agent = http_agent_for(&policy);
     let endpoints = Endpoints::google();
     let mut stderr = std::io::stderr();
     let authorization = match flow {
@@ -673,11 +800,14 @@ pub(crate) fn authorize(
     }
     .map_err(|error| error.to_string())?;
     let refresh_token = authorization.refresh_token;
-    let drive = GoogleDrive::new(Box::new(RefreshTokenSource::new(
-        client,
-        refresh_token.clone(),
-        &endpoints,
-    )));
+    let drive = GoogleDrive::new(
+        Box::new(RefreshTokenSource::new(
+            client,
+            refresh_token.clone(),
+            &endpoints,
+        )),
+        &policy,
+    );
     let account = drive.about().map_err(|error| error.to_string())?;
     if let Some(wanted) = wanted_account
         && !wanted.eq_ignore_ascii_case(&account.email)
@@ -736,7 +866,7 @@ pub(crate) fn authorize(
             config.folder_hint
         ));
     }
-    let config = match &passphrase {
+    let mut config = match &passphrase {
         Some(passphrase) => {
             let token =
                 SealedToken::seal(&name, passphrase, &refresh_token, KdfParams::new_random())
@@ -753,6 +883,7 @@ pub(crate) fn authorize(
             }
         }
     };
+    config.allow_classical_tls = policy.allow_classical();
     config.save(&paths).map_err(|error| error.to_string())?;
 
     let mut lines = vec![
@@ -771,6 +902,7 @@ pub(crate) fn authorize(
     if let (Some(limit), Some(usage)) = (account.limit, account.usage) {
         lines.push(format!("storage: {} used of {}", size(usage), size(limit)));
     }
+    lines.extend(sign_in_tls(&paths, &name, &policy));
     Ok(Authorized { lines, store })
 }
 
@@ -1059,6 +1191,12 @@ fn authorize_yandex(
     .map_err(|error| error.to_string())?;
     let effective_app_folder = folder_path.starts_with(YANDEX_APP_ROOT);
 
+    let mut hosts = vec![yandex::YANDEX_API];
+    if client_file.is_some() {
+        hosts.push(YANDEX_TOKEN_URL);
+    }
+    let policy = sign_in_policy(args.tls, existing, &hosts)?;
+
     let mut terminal = TerminalReader::open();
     let passphrase = match preset_passphrase {
         Some(passphrase) => passphrase,
@@ -1080,7 +1218,7 @@ fn authorize_yandex(
         } else {
             SCOPE_YANDEX_DISK
         };
-        let agent = http_agent();
+        let agent = http_agent_for(&policy);
         let headless = oauth::prefers_device_flow(|var| std::env::var_os(var));
         let consent = if args.no_browser || headless {
             let reader = terminal.as_mut().ok_or(
@@ -1110,7 +1248,7 @@ fn authorize_yandex(
             (
                 Issuer::yandex_byo(&file, effective_app_folder),
                 token,
-                YandexDisk::new(Box::new(source)),
+                YandexDisk::new(Box::new(source), &policy),
             )
         } else {
             let source =
@@ -1118,7 +1256,7 @@ fn authorize_yandex(
             (
                 Issuer::yandex_token(effective_app_folder),
                 token,
-                YandexDisk::new(Box::new(source)),
+                YandexDisk::new(Box::new(source), &policy),
             )
         }
     } else {
@@ -1127,7 +1265,7 @@ fn authorize_yandex(
         (
             Issuer::yandex_token(effective_app_folder),
             token,
-            YandexDisk::new(Box::new(source)),
+            YandexDisk::new(Box::new(source), &policy),
         )
     };
 
@@ -1168,7 +1306,7 @@ fn authorize_yandex(
 
     let sealed = SealedToken::seal(name, &passphrase, &secret_token, KdfParams::new_random())
         .map_err(|error| error.to_string())?;
-    let config = RemoteConfig::yandex_encrypted(
+    let mut config = RemoteConfig::yandex_encrypted(
         name,
         &account.email,
         &folder.id,
@@ -1176,6 +1314,7 @@ fn authorize_yandex(
         &issuer,
         sealed,
     );
+    config.allow_classical_tls = policy.allow_classical();
     config.save(paths).map_err(|error| error.to_string())?;
 
     let mut lines = vec![
@@ -1189,6 +1328,7 @@ fn authorize_yandex(
     if let (Some(limit), Some(usage)) = (account.limit, account.usage) {
         lines.push(format!("storage: {} used of {}", size(usage), size(limit)));
     }
+    lines.extend(sign_in_tls(paths, name, &policy));
     Ok(Authorized {
         lines,
         store: Some(store),
@@ -1243,7 +1383,8 @@ pub(crate) fn store_command(
         Some(passphrase) => passphrase,
         None => read_passphrase(passphrase_file.as_deref(), terminal.as_mut(), false)?,
     };
-    let provider = open_provider(&paths, &config, &name, Some(&passphrase))
+    let policy = config.tls_policy(&paths, &name);
+    let provider = open_provider(&paths, &config, &name, Some(&passphrase), &policy)
         .map_err(|error| error.to_string())?;
     let remote = Remote {
         provider: provider.as_ref(),
@@ -1266,6 +1407,11 @@ pub(crate) fn store_command(
         0,
         format!("remote {name}: {} -> {display}", config.folder_hint),
     );
+    if action == Action::Status {
+        summary
+            .lines
+            .extend(tls::describe(policy.allow_classical(), &policy.seen()));
+    }
     Ok(summary)
 }
 
@@ -1278,13 +1424,17 @@ pub(crate) fn open_drive(
     config: &RemoteConfig,
     name: &RemoteName,
     passphrase: Option<&str>,
+    policy: &TlsPolicy,
 ) -> Result<GoogleDrive, RemoteError> {
     let refresh_token = config.refresh_token(paths, name, passphrase)?;
-    Ok(GoogleDrive::new(Box::new(RefreshTokenSource::new(
-        client,
-        refresh_token,
-        &Endpoints::google(),
-    ))))
+    Ok(GoogleDrive::new(
+        Box::new(RefreshTokenSource::new(
+            client,
+            refresh_token,
+            &Endpoints::google(),
+        )),
+        policy,
+    ))
 }
 
 /// Opens the configured encrypted-remote provider (`GoogleDrive` or
@@ -1294,11 +1444,12 @@ pub(crate) fn open_provider(
     config: &RemoteConfig,
     name: &RemoteName,
     passphrase: Option<&str>,
+    policy: &TlsPolicy,
 ) -> Result<Box<dyn RemoteProvider>, RemoteError> {
     match config.provider {
         RemoteProviderKind::GoogleDrive => {
             let client = oauth::client_for(&config.issuer())?;
-            let drive = open_drive(client, paths, config, name, passphrase)?;
+            let drive = open_drive(client, paths, config, name, passphrase, policy)?;
             Ok(Box::new(drive))
         }
         RemoteProviderKind::YandexDisk => {
@@ -1319,7 +1470,7 @@ pub(crate) fn open_provider(
                     )));
                 }
             };
-            Ok(Box::new(YandexDisk::new(source)))
+            Ok(Box::new(YandexDisk::new(source, policy)))
         }
     }
 }
@@ -1667,7 +1818,8 @@ pub(crate) fn gc_command(
         Some(passphrase) => passphrase,
         None => read_passphrase(args.passphrase_file.as_deref(), terminal.as_mut(), false)?,
     };
-    let provider = open_provider(&paths, &config, &name, Some(&passphrase))
+    let policy = config.tls_policy(&paths, &name);
+    let provider = open_provider(&paths, &config, &name, Some(&passphrase), &policy)
         .map_err(|error| error.to_string())?;
     let remote = Remote {
         provider: provider.as_ref(),

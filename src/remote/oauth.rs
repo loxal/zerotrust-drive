@@ -474,7 +474,10 @@ fn post_form(
         .header("Content-Type", "application/x-www-form-urlencoded")
         .header("Accept", "application/json")
         .send(body.as_bytes())
-        .map_err(|error| RemoteError::Network(format!("{what}: {error}")))?;
+        .map_err(|error| {
+            super::tls::refused(&error)
+                .unwrap_or_else(|| RemoteError::Network(format!("{what}: {error}")))
+        })?;
     let status = response.status().as_u16();
     let bytes = response
         .body_mut()

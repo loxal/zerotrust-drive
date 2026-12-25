@@ -782,6 +782,56 @@ fn watch_stops_at_once_on_a_refused_folder() {
 }
 
 #[test]
+fn a_refused_key_exchange_ends_the_watch_until_the_saved_settings_opt_out() {
+    use crate::remote::config::{ClientKind, Issuer, RemoteConfig, RemoteName};
+    use crate::remote::tls;
+    use crate::remote::tls_tests::{Supports, TlsServer, refusal_text, test_paths};
+
+    let env = Env::new();
+    let replica = env.replica("watch-tls");
+    replica.write("a.txt", b"a");
+    let server = TlsServer::start(Supports::ClassicalGroups, Some(env.fake.base_url()));
+    let dir = TestDir::new("plain-watch-tls");
+    let paths = test_paths(&dir);
+    let name = RemoteName::parse("photos").unwrap();
+    let issuer = Issuer::bundled(ClientKind::BundledDesktop);
+    RemoteConfig::plain(&name, "a@example.com", &env.folder, "Plain", &issuer)
+        .save(&paths)
+        .unwrap();
+    // Every start of a service reads the settings again.
+    let start = || {
+        let policy = RemoteConfig::load(&paths, &name)
+            .unwrap()
+            .tls_policy(&paths, &name)
+            .trusting(server.root());
+        let cycles = Cell::new(0);
+        let result = watch(
+            &server.drive(&env.fake, &policy),
+            &replica.options,
+            Duration::from_millis(10),
+            &|| cycles.get() >= 3,
+            &mut |_| cycles.set(cycles.get() + 1),
+        );
+        (result, cycles.get())
+    };
+
+    let (result, cycles) = start();
+    let error = result.unwrap_err();
+    assert_eq!(error.class, Some(crate::refusal::Class::PostQuantum));
+    assert_eq!(error.message, refusal_text("HandshakeFailure", "photos"));
+    assert_eq!((cycles, server.connections()), (1, 1));
+
+    crate::remote::cli::apply_tls(&paths, &name, Some(true)).unwrap();
+    start().0.unwrap();
+    assert_converged(&env.fake, &env.drive, &replica);
+    let recorded = tls::recorded(&paths, &name);
+    assert_eq!(
+        (recorded[0].group.as_str(), recorded[0].version.as_str()),
+        ("X25519", "TLS 1.3")
+    );
+}
+
+#[test]
 fn two_replicas_converge_in_both_directions() {
     let env = Env::new();
     let a = env.replica("two-a");

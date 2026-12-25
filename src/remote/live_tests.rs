@@ -64,11 +64,14 @@ impl Account {
         let refresh_token = config
             .refresh_token(&paths, &name, Some(&passphrase))
             .unwrap();
-        let drive = GoogleDrive::new(Box::new(RefreshTokenSource::new(
-            client.clone(),
-            refresh_token.clone(),
-            &Endpoints::google(),
-        )));
+        let drive = GoogleDrive::new(
+            Box::new(RefreshTokenSource::new(
+                client.clone(),
+                refresh_token.clone(),
+                &Endpoints::google(),
+            )),
+            &TlsPolicy::required(),
+        );
         Self {
             config,
             client,
@@ -79,11 +82,14 @@ impl Account {
 
     /// A second client for the same account, for a thread that owns one.
     pub(crate) fn client(&self) -> GoogleDrive {
-        GoogleDrive::new(Box::new(RefreshTokenSource::new(
-            self.client.clone(),
-            self.refresh_token.clone(),
-            &Endpoints::google(),
-        )))
+        GoogleDrive::new(
+            Box::new(RefreshTokenSource::new(
+                self.client.clone(),
+                self.refresh_token.clone(),
+                &Endpoints::google(),
+            )),
+            &TlsPolicy::required(),
+        )
     }
 }
 
@@ -118,11 +124,14 @@ impl Live {
 
     /// A second client for the same account, for a component that owns one.
     pub(crate) fn client(&self) -> GoogleDrive {
-        GoogleDrive::new(Box::new(RefreshTokenSource::new(
-            self.client.clone(),
-            self.refresh_token.clone(),
-            &Endpoints::google(),
-        )))
+        GoogleDrive::new(
+            Box::new(RefreshTokenSource::new(
+                self.client.clone(),
+                self.refresh_token.clone(),
+                &Endpoints::google(),
+            )),
+            &TlsPolicy::required(),
+        )
     }
 
     fn remote(&self) -> Remote<'_> {

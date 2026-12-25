@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::format::{valid_gdrive_id, valid_yandex_path};
+use super::tls::TlsPolicy;
 use super::{
     RemoteError, ensure_private_dir, hex, read_private_file, unhex_vec, write_private_file,
 };
@@ -212,6 +213,13 @@ impl Paths {
         self.config
             .join("remotes")
             .join(format!("{}.token", name.as_str()))
+    }
+
+    /// What this remote's last connections negotiated, for display only.
+    pub(crate) fn remote_tls(&self, name: &RemoteName) -> PathBuf {
+        self.state
+            .join("tls")
+            .join(format!("{}.json", name.as_str()))
     }
 
     pub(crate) fn remote_state(&self, name: &RemoteName) -> PathBuf {
@@ -436,6 +444,11 @@ pub(crate) struct RemoteConfig {
     /// id) rather than one folder zdrive created. Written only when true.
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) mirror: bool,
+    /// `--allow-classical-tls`: fall back to a classical key exchange with a
+    /// server that has no X25519MLKEM768. Written only when true, so the file
+    /// of every other remote stays readable by older versions.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) allow_classical_tls: bool,
     /// The refresh token sealed under the store passphrase (encrypted mode).
     /// Plain remotes keep theirs in [`Paths::remote_token`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -543,8 +556,14 @@ impl RemoteConfig {
             scope: issuer.scope.clone(),
             mode,
             mirror: false,
+            allow_classical_tls: false,
             token,
         }
+    }
+
+    /// The key exchange setting of this remote's connections.
+    pub(crate) fn tls_policy(&self, paths: &Paths, name: &RemoteName) -> TlsPolicy {
+        TlsPolicy::for_remote(paths, name, self.allow_classical_tls)
     }
 
     pub(crate) fn issuer(&self) -> Issuer {
@@ -1114,6 +1133,35 @@ mod tests {
             let refused = config.save(&paths).unwrap_err().to_string();
             assert!(refused.contains(expected), "{expected}: {refused}");
         }
+    }
+
+    #[test]
+    fn only_the_classical_tls_opt_out_changes_the_file() {
+        let root = TestDir::new("config-tls");
+        let paths = paths(root.path());
+        let name = RemoteName::parse("gd").unwrap();
+        sample(&name).save(&paths).unwrap();
+        let path = paths.remote_config(&name);
+        let before = std::fs::read(&path).unwrap();
+        assert!(json_of(&path).get("allow_classical_tls").is_none());
+
+        // A file without the key, such as every older one, means "required"
+        // and is saved without it again.
+        let mut config = RemoteConfig::load(&paths, &name).unwrap();
+        assert!(!config.tls_policy(&paths, &name).allow_classical());
+        config.save(&paths).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        config.allow_classical_tls = true;
+        config.save(&paths).unwrap();
+        assert_eq!(json_of(&path)["allow_classical_tls"], true);
+        assert_eq!(json_of(&path)["version"], 2);
+        let mut loaded = RemoteConfig::load(&paths, &name).unwrap();
+        assert!(loaded.tls_policy(&paths, &name).allow_classical());
+
+        loaded.allow_classical_tls = false;
+        loaded.save(&paths).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     #[test]

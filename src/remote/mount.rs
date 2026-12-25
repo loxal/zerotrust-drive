@@ -138,11 +138,13 @@ pub(crate) fn prepare(
     let passphrase = cli::read_passphrase(passphrase_file, terminal, kind == StoreKind::Absent)
         .map_err(|error| Failure::refused(Class::Custody, error))?;
     // Every way a credential fails to open is a configuration problem.
-    let provider =
-        cli::open_provider(&paths, &config, &name, Some(&passphrase)).map_err(|error| Failure {
+    let policy = config.tls_policy(&paths, &name);
+    let provider = cli::open_provider(&paths, &config, &name, Some(&passphrase), &policy).map_err(
+        |error| Failure {
             class: refusal::remote_class(&error).or(Some(Class::Remote)),
             message: error.to_string(),
-        })?;
+        },
+    )?;
     let state_dir = cli::replica_state(&paths, &name, canonical)?;
     prepare_with(
         Startup {
@@ -766,7 +768,11 @@ impl Worker {
                                 return self.halt(outcome);
                             }
                         },
-                        Err(error @ (RemoteError::Auth(_) | RemoteError::Format(_))) => {
+                        Err(
+                            error @ (RemoteError::Auth(_)
+                            | RemoteError::Format(_)
+                            | RemoteError::PostQuantum(_)),
+                        ) => {
                             return self.halt(Outcome::Failed(error.to_string()));
                         }
                         // The next watch or push retries.
@@ -901,6 +907,7 @@ impl Worker {
             ))),
             RemoteError::Auth(_)
             | RemoteError::Format(_)
+            | RemoteError::PostQuantum(_)
             | RemoteError::Integrity(_)
             | RemoteError::NotFound(_) => Step::Halt(Outcome::Failed(error.to_string())),
         }

@@ -323,22 +323,91 @@ prints the address and reads the redirected address back. A remote configured wi
 client keeps it on later `remote auth` runs, and every token refresh uses the client that issued
 the token.
 
+#### Post-quantum connections
+
+Since 0.30.0 every HTTPS connection zdrive makes requires a post-quantum key exchange: it offers
+only `X25519MLKEM768` over TLS 1.3. This applies to encrypted, plain and mirror remotes, sign-in,
+token refresh and `remote remove`. A server without it is refused during the handshake, before any
+request is sent. The error names the command that opts the remote out:
+
+    zdrive remote tls --remote NAME --allow-classical-tls         # allow a classical fallback
+    zdrive remote tls --remote NAME --allow-classical-tls=false   # require post-quantum again
+    zdrive remote tls --remote NAME                               # show the setting
+
+For a remote that does not exist yet, give `--allow-classical-tls` to `zdrive remote auth` (or
+`zdrive setup`) instead. The flag is saved with the remote, so background services and later
+sign-ins keep it. Changing it needs no sign-in and no passphrase; a running drive or sync has to be
+restarted, and the command names the services that use the remote. With the flag zdrive still
+offers `X25519MLKEM768` first, but accepts a classical group or TLS 1.2 when the server chooses it.
+
+A refusal is not retried. A background service that meets one stops, like any
+[failure that cannot heal by itself](#auto-start), until the remote is opted out and
+`zdrive service install --name NAME` starts it again. A drive that is already mounted stops
+syncing and keeps your writes on this computer.
+
+**Google Drive works without the flag. Yandex Disk needs it:** on 2026-12-25 `www.googleapis.com`
+and `oauth2.googleapis.com` negotiated `X25519MLKEM768`, while `cloud-api.yandex.net`,
+`oauth.yandex.com`, `webdav.yandex.ru` and `downloader.disk.yandex.ru` refused it. A Yandex remote
+from an earlier version stops syncing after the update until you opt it out. If you see the error
+for Google, a device on your network probably intercepts HTTPS. The flag does not help there,
+because zdrive does not trust such a device's certificate.
+
+What this protects, and what it does not:
+
+- Someone who records the connection today cannot decrypt it later with a quantum computer alone:
+  they would have to break both X25519 and ML-KEM-768. That covers sign-in tokens, the contents
+  of requests and, for plain and mirror remotes, your files on their way to and from Google.
+- The files of an encrypted store do not depend on it. They are encrypted with 256-bit symmetric
+  keys before they leave the computer. With `--allow-classical-tls` a recorded connection could
+  later reveal the tokens and requests, but still only the ciphertext of the files.
+- It does not make the connection's authentication post-quantum. The certificates of all providers
+  still use classical signatures, so an attacker who already had a quantum computer while you
+  connect could impersonate the server.
+- It does not cover the sign-in page in your browser. What that connection uses is up to the
+  browser and the provider.
+
+`zdrive doctor`, `zdrive remote tls` and, for encrypted remotes, `zdrive remote status` show the
+setting and what the last connection with each host negotiated:
+
+    remote gdrive: TLS key exchange: post-quantum required (X25519MLKEM768 over TLS 1.3)
+    last negotiated: X25519MLKEM768 over TLS 1.3 with www.googleapis.com (2026-12-25 19:04 UTC)
+
+zdrive notes the group when it computes the shared secret of a connection with it, and reports it
+only after the handshake, including the certificate check, has completed. The line is therefore
+evidence for that one connection, not for later ones, and says nothing about the certificate's
+algorithm.
+
+The larger key shares add about 2.3 KB to each new connection. In 400 alternating handshakes per
+group with `www.googleapis.com` on an M3 Max, the median was 24.0 ms against 23.9 ms with `X25519`,
+and 0.90 ms against 0.83 ms of CPU time, less than the variation between connections.
+
+An older zdrive reads the settings file of every remote that is not opted out. It refuses to read
+one with the flag, so run `zdrive remote tls --remote NAME --allow-classical-tls=false` before you
+go back to an earlier version.
+
 #### Yandex Disk REST API remote
 
 Since 0.25.0 `zdrive` also replicates encrypted stores directly to Yandex Disk through its REST
-API (`https://cloud-api.yandex.net/v1/disk`, never WebDAV), sharing the same `aws-lc-rs`
-hybrid-PQC TLS stack, append-only pack/root layout, and listing-based fork detection as Google
-Drive:
+API (`https://cloud-api.yandex.net/v1/disk`, never WebDAV), sharing the same append-only pack/root
+layout and listing-based fork detection as Google Drive. Yandex does not support the
+[post-quantum key exchange](#post-quantum-connections) that zdrive requires by default, so its
+remotes need `--allow-classical-tls`:
 
     # Authorize with a Yandex OAuth token stored in a private 0600 file
     # (ZDRIVE_YANDEX_TOKEN or a terminal prompt also works):
-    zdrive remote auth --remote yandex --provider yandex --token-file ~/.config/zerotrust-drive/yandex.token
+    zdrive remote auth --remote yandex --provider yandex --allow-classical-tls \
+        --token-file ~/.config/zerotrust-drive/yandex.token
 
     # Or authorize with your own Yandex OAuth client JSON ({"client_id": "...", "client_secret": "..."}):
-    zdrive remote auth --remote yandex --provider yandex --client-file ~/.config/zerotrust-drive/yandex-oauth.json
+    zdrive remote auth --remote yandex --provider yandex --allow-classical-tls \
+        --client-file ~/.config/zerotrust-drive/yandex-oauth.json
 
     # Store inside the Yandex Disk app folder (app:/) instead of full Disk (disk:/):
-    zdrive remote auth --remote yandex --provider yandex --app-folder --folder-path ZeroTrust-Drive
+    zdrive remote auth --remote yandex --provider yandex --allow-classical-tls \
+        --app-folder --folder-path ZeroTrust-Drive
+
+    # A remote that an earlier version authorized; no new sign-in:
+    zdrive remote tls --remote yandex --allow-classical-tls
 
 The credential is sealed with XChaCha20-Poly1305 under an Argon2id key derived from the store
 passphrase in `~/.config/zerotrust-drive/remotes/<name>.json` (mode `0600`). Once authorized,
@@ -429,7 +498,8 @@ finished moments ago, so run `--apply` only while no computer is pushing or has 
     zdrive remote remove gdrive --revoke   # also end the Google sign-in
 
 `remote remove` deletes only this computer's records of the remote: its configuration, its sealed
-Google credential and its sync state (or, for a plain remote, its index and lock). The local
+Google credential, its sync state (or, for a plain remote, its index and lock) and the note of its
+last connections. The local
 store or folder, a plain folder's local trash and everything on Drive stay; the summary prints the
 Drive folder's address so you can move it to the Drive bin yourself. It refuses while a service
 definition uses the remote, naming each one, and while a sync or mount holds the replica. It asks
@@ -681,7 +751,8 @@ instance is refused.
 
 A failure that cannot heal by itself stops the service instead of restarting it forever: a wrong
 passphrase, a missing remote or service definition, a refused or binned Drive folder, a revoked
-Google sign-in or an invalid mount point. The drive records the cause under
+Google sign-in, a server without the required
+[post-quantum key exchange](#post-quantum-connections) or an invalid mount point. The drive records the cause under
 `~/.local/state/zerotrust-drive/services/<name>.refusal.json` and exits with status 78
 (`EX_CONFIG`) on Linux, which the unit excludes with `RestartPreventExitStatus=78`, or 0 on macOS,
 where the LaunchAgent restarts only after an unsuccessful exit. `zdrive service status <name>` and
@@ -736,8 +807,9 @@ at 64 MiB (256 MiB at `full`).
 | `full` | also a snapshot every 10 seconds, every operation slower than 250 ms, every Drive request with its status and retries, sync step events, and crash messages with paths removed |
 
 Snapshots carry FUSE operation counts, latency histograms and error codes, store commit and fsync
-times, upload and download volumes, retries and rate limits, and the process's memory, CPU time and
-number of open files. Records never contain file or folder names, paths inside the drive, file
+times, upload and download volumes, retries and rate limits, post-quantum and classical TLS
+handshakes, and the process's memory, CPU time and number of open files. Events name the key
+exchange group and TLS version that were negotiated, never the host. Records never contain file or folder names, paths inside the drive, file
 contents, passphrases, tokens, OAuth client secrets or your email address. A test drives the store,
 sync and crash paths at `full` with canary names, paths and contents and searches every recorded
 byte for them.

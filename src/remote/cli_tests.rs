@@ -6,6 +6,7 @@ use super::*;
 use crate::remote::TestDir;
 use crate::remote::keys::KeyStatus;
 use crate::remote::sync::tests::{Env, PASSPHRASE, Store, content, only_pack};
+use crate::remote::tls_tests::{Supports, TlsServer, test_paths};
 
 fn parse(arguments: &[&str]) -> Result<crate::Cli, clap::Error> {
     crate::Cli::try_parse_from(std::iter::once("zerotrust-drive").chain(arguments.iter().copied()))
@@ -969,4 +970,163 @@ fn remote_gc_cli_runs_with_and_without_encrypted_dir_and_refuses_plain_remote() 
     );
     plain_cfg.save(&paths).unwrap();
     assert_eq!(plain_cfg.mode, RemoteMode::Plain);
+}
+
+fn saved_plain_remote(paths: &Paths, name: &RemoteName) -> RemoteConfig {
+    let config = RemoteConfig::plain(
+        name,
+        "tester@example.com",
+        "plain_folder_id",
+        "My Drive/Plain",
+        &Issuer::bundled(ClientKind::BundledDesktop),
+    );
+    config.save(paths).unwrap();
+    config
+}
+
+#[test]
+fn the_classical_tls_flag_parses_with_and_without_a_value() {
+    for (flag, expected) in [
+        (None, None),
+        (Some("--allow-classical-tls"), Some(true)),
+        (Some("--allow-classical-tls=true"), Some(true)),
+        (Some("--allow-classical-tls=false"), Some(false)),
+    ] {
+        let with = |arguments: &[&'static str]| [arguments, flag.as_slice()].concat();
+        match remote_command(&with(&["remote", "tls", "--remote", "ya"])) {
+            RemoteCommand::Tls(args) => assert_eq!(args.tls.allow_classical_tls, expected),
+            other => panic!("{other:?}"),
+        }
+        match remote_command(&with(&["remote", "auth", "--remote", "ya"])) {
+            RemoteCommand::Auth(args) => assert_eq!(args.tls.allow_classical_tls, expected),
+            other => panic!("{other:?}"),
+        }
+        parse(&with(&["setup"])).unwrap();
+    }
+    // A separate word is not the value, so the flag cannot swallow one.
+    let separate = [
+        "remote",
+        "tls",
+        "--remote",
+        "ya",
+        "--allow-classical-tls",
+        "false",
+    ];
+    assert!(parse(&separate).is_err());
+}
+
+#[test]
+fn the_tls_setting_changes_without_a_sign_in() {
+    let dir = TestDir::new("cli-tls");
+    let paths = test_paths(&dir);
+    let name = RemoteName::parse("ya").unwrap();
+    assert!(apply_tls(&paths, &name, None).is_err());
+    saved_plain_remote(&paths, &name);
+    config::save_plain_token(&paths, &name, "1//refresh").unwrap();
+    crate::service::definition::Definition {
+        name: "ya-service".to_string(),
+        instance: crate::service::definition::Instance::Plain {
+            remote: "ya".to_string(),
+            local_dir: dir.path().join("photos"),
+        },
+        final_push_wait_secs: crate::service::definition::DEFAULT_FINAL_PUSH_WAIT_SECS,
+    }
+    .save(&paths)
+    .unwrap();
+    let record = paths.remote_tls(&name);
+    let recorded =
+        r#"{"connections":[{"host":"h.example","group":"X25519","version":"TLS 1.2","at":0}]}"#;
+    let record_one = || crate::remote::write_private_file(&record, recorded.as_bytes()).unwrap();
+    crate::remote::ensure_private_dir(record.parent().unwrap()).unwrap();
+    record_one();
+
+    let required =
+        "remote ya: TLS key exchange: post-quantum required (X25519MLKEM768 over TLS 1.3)";
+    let negotiated = "last negotiated: X25519 over TLS 1.2 with h.example (1970-01-01 00:00 UTC)";
+    let restart = [
+        "a running drive or sync keeps the old setting until it restarts",
+        "restart service ya-service: zdrive service install --name ya-service",
+    ];
+    for unchanged in [None, Some(false)] {
+        assert_eq!(
+            apply_tls(&paths, &name, unchanged).unwrap(),
+            [required, negotiated]
+        );
+    }
+
+    let on = apply_tls(&paths, &name, Some(true)).unwrap();
+    assert_eq!(
+        on[0],
+        "remote ya: TLS key exchange: post-quantum preferred, classical allowed (--allow-classical-tls)"
+    );
+    assert_eq!(on[1], CLASSICAL_RISK);
+    assert_eq!(on[2..], restart);
+    assert!(!record.exists(), "the record belongs to the old setting");
+    assert!(
+        RemoteConfig::load(&paths, &name)
+            .unwrap()
+            .allow_classical_tls
+    );
+
+    record_one();
+    let off = apply_tls(&paths, &name, Some(false)).unwrap();
+    assert_eq!(off, [&[required][..], &restart].concat());
+    let config = RemoteConfig::load(&paths, &name).unwrap();
+    assert!(!config.allow_classical_tls);
+    assert_eq!(
+        config.refresh_token(&paths, &name, None).unwrap(),
+        "1//refresh"
+    );
+}
+
+#[test]
+fn a_sign_in_takes_the_flag_first_and_the_saved_setting_second() {
+    let dir = TestDir::new("cli-tls-sign-in");
+    let paths = test_paths(&dir);
+    let mut existing = saved_plain_remote(&paths, &RemoteName::parse("ya").unwrap());
+    let flag = |allow_classical_tls| TlsFlag {
+        allow_classical_tls,
+    };
+    let server = TlsServer::start(Supports::ClassicalGroups, None);
+    let url = server.url();
+    let policy = |flag, existing: Option<&RemoteConfig>| {
+        sign_in_policy(flag, existing, &[&url]).map(|policy| policy.allow_classical())
+    };
+
+    // The first sign-in, before any settings exist.
+    let refused = policy(flag(None), None).unwrap_err();
+    assert!(
+        refused.starts_with("127.0.0.1 refused the post-quantum key exchange")
+            && refused.ends_with("--allow-classical-tls`"),
+        "{refused}"
+    );
+    assert_eq!(policy(flag(Some(true)), None), Ok(true));
+    assert!(policy(flag(None), Some(&existing)).is_err());
+    assert_eq!(
+        server.connections(),
+        2,
+        "an opted-out sign-in needs no check"
+    );
+
+    existing.allow_classical_tls = true;
+    assert_eq!(policy(flag(None), Some(&existing)), Ok(true));
+    assert!(policy(flag(Some(false)), Some(&existing)).is_err());
+}
+
+#[test]
+fn the_refusal_repeats_the_sign_in_command_with_the_flag() {
+    let command = |words: &[&str]| sign_in_with_opt_out(words.iter().map(std::ffi::OsString::from));
+    assert_eq!(
+        command(&[
+            "/opt/bin/zdrive",
+            "remote",
+            "auth",
+            "--remote",
+            "ya",
+            "--allow-classical-tls=false",
+            "--folder-name",
+            "My Disk",
+        ]),
+        "zdrive remote auth --remote ya --folder-name 'My Disk' --allow-classical-tls"
+    );
 }

@@ -27,6 +27,9 @@ pub(crate) mod provider;
 pub(crate) mod remove;
 pub(crate) mod state;
 pub(crate) mod sync;
+pub(crate) mod tls;
+#[cfg(test)]
+pub(crate) mod tls_tests;
 pub(crate) mod yandex;
 #[cfg(test)]
 pub(crate) mod yandex_fake;
@@ -58,6 +61,9 @@ pub(crate) enum RemoteError {
     /// The remote folder uses a format this version does not read. The
     /// message says what to do.
     Format(String),
+    /// The server refused the post-quantum key exchange that this remote
+    /// requires. The message says how to opt the remote out.
+    PostQuantum(String),
     /// A local filesystem or store failure.
     Local(String),
 }
@@ -74,7 +80,7 @@ impl fmt::Display for RemoteError {
             Self::Network(message) => write!(formatter, "remote unavailable: {message}"),
             Self::Protocol(message) => write!(formatter, "remote protocol error: {message}"),
             Self::Denied(message) => write!(formatter, "remote access denied: {message}"),
-            Self::Format(message) => formatter.write_str(message),
+            Self::Format(message) | Self::PostQuantum(message) => formatter.write_str(message),
             Self::Local(message) => write!(formatter, "local store error: {message}"),
         }
     }

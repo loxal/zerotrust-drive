@@ -189,11 +189,18 @@ fn open(
     let local_dir = sync_folder(paths, name, dir)?;
     let client = oauth::client_for(&config.issuer())
         .map_err(|error| Failure::refused(Class::Remote, error.to_string()))?;
-    let drive =
-        remote_cli::open_drive(client, paths, &config, name, None).map_err(|error| Failure {
-            class: refusal::remote_class(&error).or(Some(Class::Remote)),
-            message: error.to_string(),
-        })?;
+    let drive = remote_cli::open_drive(
+        client,
+        paths,
+        &config,
+        name,
+        None,
+        &config.tls_policy(paths, name),
+    )
+    .map_err(|error| Failure {
+        class: refusal::remote_class(&error).or(Some(Class::Remote)),
+        message: error.to_string(),
+    })?;
     let options = options(paths, name, &config, local_dir);
     Ok((drive, options, config))
 }
@@ -261,8 +268,15 @@ pub(crate) fn mirror_size(paths: &Paths, name: &RemoteName) -> Result<super::MyD
         ));
     }
     let client = oauth::client_for(&config.issuer()).map_err(|error| error.to_string())?;
-    let drive = remote_cli::open_drive(client, paths, &config, name, None)
-        .map_err(|error| error.to_string())?;
+    let drive = remote_cli::open_drive(
+        client,
+        paths,
+        &config,
+        name,
+        None,
+        &config.tls_policy(paths, name),
+    )
+    .map_err(|error| error.to_string())?;
     super::my_drive_size(&drive, &config.folder_id).map_err(|error| error.to_string())
 }
 

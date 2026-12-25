@@ -1004,6 +1004,7 @@ fn clone_error(error: &RemoteError) -> RemoteError {
         RemoteError::Protocol(message) => RemoteError::Protocol(message.clone()),
         RemoteError::Denied(message) => RemoteError::Denied(message.clone()),
         RemoteError::Format(message) => RemoteError::Format(message.clone()),
+        RemoteError::PostQuantum(message) => RemoteError::PostQuantum(message.clone()),
         RemoteError::Local(message) => RemoteError::Local(message.clone()),
     }
 }
@@ -1189,6 +1190,7 @@ fn error_kind(error: &RemoteError) -> &'static str {
         RemoteError::Protocol(_) => "protocol",
         RemoteError::Denied(_) => "denied",
         RemoteError::Format(_) => "format",
+        RemoteError::PostQuantum(_) => "post_quantum",
         RemoteError::Local(_) => "local",
     }
 }

@@ -28,6 +28,8 @@ ZDRIVE_RUN_LIVE_FUSE_TESTS=1 cargo test --locked --test live_fuse -- --ignored -
 # Live Google Drive tests and the Drive-for-desktop benchmark (local only, need a configured
 # remote; see the module docs of src/remote/live_tests.rs and src/remote/bench_tests.rs):
 ZDRIVE_RUN_GDRIVE_TESTS=1 ZDRIVE_GDRIVE_REMOTE=NAME cargo test --locked remote::cli::live -- --ignored --test-threads=1
+# What the provider hosts negotiate, and what the post-quantum handshake costs (network, no sign-in):
+cargo test --release --locked tls_tests -- --ignored --nocapture --test-threads=1
 ```
 
 The justfile must never interpolate a passphrase: the binary reads the inherited
@@ -67,11 +69,12 @@ environment or prompts on `/dev/tty`.
 | `src/rekey.rs` | Passphrase re-keying (keeps the drive salt; new passphrase → new key) |
 | `src/remote/mod.rs` | Native cloud REST API replication of v2 stores: typed `RemoteError`, private config/state file helpers |
 | `src/remote/provider.rs` | Provider-neutral `RemoteProvider` trait, `RemoteFile`, `ProviderCapabilities`, `RetryPolicy`, and `UploadCheckpoint` |
-| `src/remote/cli.rs` | `zdrive remote auth\|push\|pull\|status\|verify\|gc` (Google Drive and Yandex Disk); never falls back to the demo passphrase |
+| `src/remote/cli.rs` | `zdrive remote auth\|tls\|push\|pull\|status\|verify\|gc` (Google Drive and Yandex Disk); never falls back to the demo passphrase |
 | `src/remote/remove.rs` | `zdrive remote remove`: forget a remote on this computer, optional `--revoke` (Google Drive; ends the grant for every install of the account) |
 | `src/remote/oauth.rs` | Installed-app OAuth: loopback redirect, PKCE S256, `state` check, `--no-browser` paste-back, device flow, bundled `drive.file` clients (build-time `ZDRIVE_GOOGLE_*` env; full scope only for a mirror, never through the device flow) or BYO full scope, token refresh with the issuing client |
 | `src/remote/config.rs` | `~/.config/zerotrust-drive/remotes/<name>.json`; `provider` (`google-drive` default, or `yandex-disk`); token sealed under an Argon2id key from the store passphrase |
-| `src/remote/gdrive.rs` | Blocking `ureq` Drive v3 client (aws-lc-rs hybrid-PQC TLS): GCRA pacer, jittered backoff, pre-generated ids, resumable uploads, md5 checks |
+| `src/remote/tls.rs` | TLS policy of every HTTPS request: X25519MLKEM768 over TLS 1.3 only, `--allow-classical-tls` per remote, permanent refusal, record of the negotiated group and version |
+| `src/remote/gdrive.rs` | Blocking `ureq` Drive v3 client: GCRA pacer, jittered backoff, pre-generated ids, resumable uploads, md5 checks |
 | `src/remote/yandex.rs` | Blocking `ureq` Yandex Disk REST v1 client implementing `RemoteProvider`: `OAuth` auth, `overwrite=false` uploads with 409 conflict mapping and 202 confirmation, paginated listings, Range downloads, permanent delete for leases |
 | `src/remote/format.rs` | Remote layout: marker, `_kdf.json` copy, append-only `packs/*.zpk`, `roots/*.zr`, `leases/`, lazy authenticated `epochs/*.ze` |
 | `src/remote/gc.rs` | Fail-closed, epoch-fenced remote GC (`zdrive remote gc`): dry-run preview, whole-pack reclamation, `--prune-pre-checkpoint`, optional bounded `--repack`, and `--permanent` deletion |
