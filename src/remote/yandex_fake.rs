@@ -52,6 +52,28 @@ pub(crate) enum YandexFault {
     Delay(Duration),
 }
 
+/// One page request, as seen by a hook set with
+/// [`FakeYandexDisk::on_list_page`].
+pub(crate) struct ListPage {
+    pub(crate) path: String,
+    pub(crate) offset: usize,
+    /// Names in the folder before the page is answered.
+    pub(crate) names: Vec<String>,
+}
+
+/// What such a hook changes before that page is answered.
+#[derive(Clone, Debug)]
+pub(crate) enum ListEdit {
+    Put(String, Vec<u8>),
+    Remove(String),
+    /// Answer with no items, but still with the folder's `total`.
+    EmptyPage,
+    OmitEmbedded,
+    OmitTotal,
+}
+
+type ListHook = Box<dyn FnMut(&ListPage) -> Vec<ListEdit> + Send>;
+
 #[derive(Clone, Debug)]
 struct Item {
     path: String,
@@ -89,6 +111,7 @@ struct State {
     transfer_received_auth: bool,
     redirect_downloads: bool,
     async_delete_polls: usize,
+    list_hook: Option<ListHook>,
 }
 
 impl Default for State {
@@ -120,6 +143,7 @@ impl Default for State {
             transfer_received_auth: false,
             redirect_downloads: false,
             async_delete_polls: 0,
+            list_hook: None,
         }
     }
 }
@@ -138,6 +162,20 @@ impl State {
         let id = format!("{prefix}-{}", self.next_ticket);
         self.next_ticket += 1;
         id
+    }
+
+    fn put_file(&mut self, path: &str, bytes: &[u8]) {
+        let name = path.rsplit('/').next().unwrap_or(path).to_string();
+        self.items.insert(
+            path.to_string(),
+            Item {
+                path: path.to_string(),
+                name,
+                is_folder: false,
+                content: bytes.to_vec(),
+                pending_gets: 0,
+            },
+        );
     }
 }
 
@@ -254,17 +292,16 @@ impl FakeYandexDisk {
     /// Inserts or overwrites a raw file directly in the fake server store
     /// (for testing forks, corruption, or external peers).
     pub(crate) fn put_raw(&self, path: &str, bytes: &[u8]) {
-        let name = path.rsplit('/').next().unwrap_or(path).to_string();
-        self.lock().items.insert(
-            path.to_string(),
-            Item {
-                path: path.to_string(),
-                name,
-                is_folder: false,
-                content: bytes.to_vec(),
-                pending_gets: 0,
-            },
-        );
+        self.lock().put_file(path, bytes);
+    }
+
+    /// Runs `hook` before every listing page, so a folder can change between
+    /// the pages of one listing.
+    pub(crate) fn on_list_page(
+        &self,
+        hook: impl FnMut(&ListPage) -> Vec<ListEdit> + Send + 'static,
+    ) {
+        self.lock().list_hook = Some(Box::new(hook));
     }
 
     pub(crate) fn child_names(&self, parent: &str) -> Vec<String> {
@@ -446,6 +483,32 @@ fn direct_children<'a>(items: &'a BTreeMap<String, Item>, parent: &str) -> Vec<&
         .values()
         .filter(|item| item.pending_gets == 0 && parent_path(&item.path).as_deref() == Some(parent))
         .collect()
+}
+
+fn edit_list_page(state: &mut State, path: &str, offset: usize) -> Vec<ListEdit> {
+    let Some(mut hook) = state.list_hook.take() else {
+        return Vec::new();
+    };
+    let names = direct_children(&state.items, path)
+        .into_iter()
+        .map(|item| item.name.clone())
+        .collect();
+    let edits = hook(&ListPage {
+        path: path.to_string(),
+        offset,
+        names,
+    });
+    state.list_hook = Some(hook);
+    for edit in &edits {
+        match edit {
+            ListEdit::Put(path, bytes) => state.put_file(path, bytes),
+            ListEdit::Remove(path) => {
+                state.items.remove(path);
+            }
+            ListEdit::EmptyPage | ListEdit::OmitEmbedded | ListEdit::OmitTotal => {}
+        }
+    }
+    edits
 }
 
 fn item_json(item: &Item) -> Value {
@@ -1027,6 +1090,11 @@ fn handle(mut stream: TcpStream, state: Arc<Mutex<State>>, base_url: &str) {
             return;
         };
         let mut guard = state.lock().unwrap();
+        let edits = if op == YandexOp::List {
+            edit_list_page(&mut guard, &path, offset)
+        } else {
+            Vec::new()
+        };
         let Some(item) = guard.items.get_mut(&path) else {
             send_error(&mut stream, 404, "DiskNotFoundError", None);
             return;
@@ -1038,7 +1106,13 @@ fn handle(mut stream: TcpStream, state: Arc<Mutex<State>>, base_url: &str) {
         }
         let mut response = item_json(item);
         if item.is_folder && limit > 0 {
-            let children = direct_children(&guard.items, &path);
+            let mut children = direct_children(&guard.items, &path);
+            // Without a sort the order is unspecified, here different on
+            // every other request.
+            let sorted = req.query.get("sort").map(String::as_str) == Some("name");
+            if !sorted && guard.counts.get(&YandexOp::List).copied().unwrap_or(0) % 2 == 1 {
+                children.reverse();
+            }
             let total = children.len();
             let page: Vec<Value> = children
                 .into_iter()
@@ -1046,12 +1120,27 @@ fn handle(mut stream: TcpStream, state: Arc<Mutex<State>>, base_url: &str) {
                 .take(limit)
                 .map(item_json)
                 .collect();
-            response["_embedded"] = json!({
+            let mut embedded = json!({
                 "items": page,
                 "limit": limit,
                 "offset": offset,
                 "total": total,
             });
+            for edit in &edits {
+                match edit {
+                    ListEdit::EmptyPage => embedded["items"] = json!([]),
+                    ListEdit::OmitTotal => {
+                        embedded.as_object_mut().unwrap().remove("total");
+                    }
+                    ListEdit::Put(..) | ListEdit::Remove(_) | ListEdit::OmitEmbedded => {}
+                }
+            }
+            let omitted = edits
+                .iter()
+                .any(|edit| matches!(edit, ListEdit::OmitEmbedded));
+            if !omitted {
+                response["_embedded"] = embedded;
+            }
         }
         send_json(&mut stream, 200, &response);
         return;
@@ -1110,6 +1199,240 @@ mod tests {
             },
             || fake.lock().corrupt_pack = Some(pack.id.clone()),
         );
+    }
+
+    const LISTED: &str = "disk:/listed";
+
+    /// A folder with `item-0` to `item-4`, listed two entries at a time.
+    fn paged_folder() -> (FakeYandexDisk, YandexDisk) {
+        let fake = FakeYandexDisk::start();
+        let client = fake.client().with_page_limit(2);
+        client.resolve_folder_path(LISTED).unwrap();
+        for idx in 0..5 {
+            fake.put_raw(&format!("{LISTED}/item-{idx}"), b"item");
+        }
+        (fake, client)
+    }
+
+    fn listed_names(client: &YandexDisk) -> Result<Vec<String>, RemoteError> {
+        Ok(client
+            .list(LISTED)?
+            .into_iter()
+            .map(|file| file.name)
+            .collect())
+    }
+
+    #[test]
+    fn yandex_listing_is_complete_when_the_folder_changes_between_pages() {
+        let put = |name: &str| ListEdit::Put(format!("{LISTED}/{name}"), b"new".to_vec());
+        let remove = |name: &str| ListEdit::Remove(format!("{LISTED}/{name}"));
+        for edits in [
+            vec![remove("item-0")],
+            vec![remove("item-0"), remove("item-1")],
+            vec![put("a-new")],
+            vec![remove("item-0"), put("item-1b")],
+            vec![remove("item-1"), put("a-new")],
+            vec![remove("item-4")],
+            vec![put("z-new")],
+        ] {
+            let (fake, client) = paged_folder();
+            let mut pending = Some(edits.clone());
+            fake.on_list_page(move |page| {
+                if page.offset == 0 {
+                    return Vec::new();
+                }
+                pending.take().unwrap_or_default()
+            });
+            let names = listed_names(&client).unwrap();
+            let mut unique = names.clone();
+            unique.sort();
+            unique.dedup();
+            assert_eq!(unique.len(), names.len(), "{edits:?}: {names:?}");
+            for kept in (0..5).map(|idx| format!("item-{idx}")) {
+                let path = format!("{LISTED}/{kept}");
+                let removed = edits
+                    .iter()
+                    .any(|edit| matches!(edit, ListEdit::Remove(gone) if *gone == path));
+                assert!(removed || names.contains(&kept), "{edits:?}: {names:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn yandex_listing_never_ends_before_the_reported_total() {
+        for answer in [ListEdit::EmptyPage, ListEdit::OmitEmbedded] {
+            let (fake, client) = paged_folder();
+            let mut pending = Some(answer.clone());
+            fake.on_list_page(move |page| {
+                if page.offset == 0 {
+                    return Vec::new();
+                }
+                pending.take().into_iter().collect()
+            });
+            assert_eq!(listed_names(&client).unwrap().len(), 5, "{answer:?}");
+
+            fake.on_list_page(move |page| {
+                if page.offset == 0 {
+                    return Vec::new();
+                }
+                vec![answer.clone()]
+            });
+            let error = listed_names(&client).unwrap_err();
+            assert!(error.to_string().contains("kept changing"), "{error}");
+        }
+    }
+
+    #[test]
+    fn yandex_listing_without_a_total_reads_to_the_end() {
+        for files in [0, 1, 2, 3, 4, 5] {
+            let (fake, client) = paged_folder();
+            for idx in files..5 {
+                client.delete(&format!("{LISTED}/item-{idx}")).unwrap();
+            }
+            fake.on_list_page(|_| vec![ListEdit::OmitTotal]);
+            assert_eq!(listed_names(&client).unwrap().len(), files);
+        }
+        // A short page is not the end when more follows.
+        let (fake, client) = paged_folder();
+        let mut pages = 0;
+        fake.on_list_page(move |page| {
+            pages += 1;
+            if pages == 2 {
+                return vec![
+                    ListEdit::OmitTotal,
+                    ListEdit::Remove(format!("{LISTED}/{}", page.names[0])),
+                ];
+            }
+            vec![ListEdit::OmitTotal]
+        });
+        assert_eq!(listed_names(&client).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn yandex_listing_of_a_folder_that_never_settles_fails() {
+        let (fake, client) = paged_folder();
+        let mut turn = 0;
+        fake.on_list_page(move |page| {
+            if page.offset == 0 {
+                return Vec::new();
+            }
+            turn += 1;
+            vec![ListEdit::Put(
+                format!("{LISTED}/a-{:04}", 9999 - turn),
+                b"new".to_vec(),
+            )]
+        });
+        let before = fake.count(YandexOp::List);
+        let error = listed_names(&client).unwrap_err();
+        assert!(error.to_string().contains("kept changing"), "{error}");
+        assert!(fake.count(YandexOp::List) - before <= 10);
+    }
+
+    #[test]
+    fn yandex_listing_of_one_page_costs_one_request() {
+        let fake = FakeYandexDisk::start();
+        let client = fake.client();
+        client.resolve_folder_path(LISTED).unwrap();
+        for files in [0, 5] {
+            for idx in 0..files {
+                fake.put_raw(&format!("{LISTED}/item-{idx}"), b"item");
+            }
+            let before = fake.count(YandexOp::List);
+            assert_eq!(listed_names(&client).unwrap().len(), files);
+            assert_eq!(fake.count(YandexOp::List) - before, 1);
+        }
+    }
+
+    /// Runs a first push while another computer writes its marker and
+    /// `_kdf.json` over ours before we list the folder.
+    fn push_with_rival_setup(
+        rival_kdf: &[u8],
+        rival_version: Option<&str>,
+        label: &str,
+    ) -> (Result<(), RemoteError>, usize) {
+        let fake = FakeYandexDisk::start();
+        let folder = "disk:/ZeroTrust Drive";
+        let client = fake.client();
+        client.resolve_folder_path(folder).unwrap();
+        let remote = Remote {
+            provider: &client,
+            folder_id: folder,
+            log: &quiet,
+        };
+        let origin = Store::origin(label);
+        let mut marker = crate::remote::format::Marker::new(
+            &format!("{folder}/packs"),
+            &format!("{folder}/roots"),
+            &format!("{folder}/leases"),
+            &format!("{folder}/_kdf.json"),
+            &crate::remote::md5_bytes(rival_kdf),
+        );
+        if let Some(version) = rival_version {
+            marker.created_by = version.to_string();
+        }
+        let marker = marker.encode();
+        let rival_kdf = rival_kdf.to_vec();
+        fake.on_list_page(move |page| {
+            let set_up = ["zdrive-remote.json", "_kdf.json"]
+                .iter()
+                .all(|name| page.names.iter().any(|listed| listed == name));
+            if page.path != folder || !set_up {
+                return Vec::new();
+            }
+            vec![
+                ListEdit::Put(format!("{folder}/zdrive-remote.json"), marker.clone()),
+                ListEdit::Put(format!("{folder}/_kdf.json"), rival_kdf.clone()),
+            ]
+        });
+        let result = sync::push(&remote, &origin.local(), &mut origin.state(folder)).map(|_| ());
+        (result, fake.child_names(&format!("{folder}/packs")).len())
+    }
+
+    #[test]
+    fn yandex_first_setup_stops_when_another_store_was_created_at_once() {
+        let mut kdf = test_kdf();
+        kdf.salt[0] ^= 1;
+        let rival = Store::create("yandex-race-rival", kdf, &[]).kdf_bytes;
+        let (result, packs) = push_with_rival_setup(&rival, None, "yandex-race-other");
+        assert!(
+            matches!(result, Err(RemoteError::Diverged(_))),
+            "{result:?}"
+        );
+        assert_eq!(packs, 0);
+
+        let same = Store::origin("yandex-race-kdf").kdf_bytes;
+        for version in [None, Some("zerotrust-drive 0.26.0")] {
+            let (result, packs) = push_with_rival_setup(&same, version, "yandex-race-same");
+            assert!(result.is_ok(), "{version:?}: {result:?}");
+            assert!(packs > 0);
+        }
+    }
+
+    #[test]
+    fn yandex_lease_whose_creation_was_interrupted_is_renewed() {
+        let fake = FakeYandexDisk::start();
+        let folder = "disk:/ZeroTrust Drive";
+        let leases = format!("{folder}/leases");
+        let client = fake.client();
+        client.resolve_folder_path(&leases).unwrap();
+        let origin = Store::origin("yandex-lease-interrupted");
+        let mut state = origin.state(folder);
+        lease::acquire(&client, &leases, &mut state, 5_000).unwrap();
+        // The process ended before it recorded that the upload succeeded.
+        let saved = state.record.lease.as_mut().unwrap();
+        saved.created = false;
+        saved.file_id = client.reserve_ids(1).unwrap().remove(0);
+        let own = state.record.lease.as_ref();
+        assert_eq!(
+            lease::fresh_peers(&client, &leases, own, 5_030).unwrap(),
+            []
+        );
+
+        lease::acquire(&client, &leases, &mut state, 5_060).unwrap();
+        let peers = lease::fresh_peers(&client, &leases, None, 5_060).unwrap();
+        assert_eq!(peers.iter().map(|peer| peer.age).collect::<Vec<_>>(), [0]);
+        lease::release(&client, state.record.lease.as_ref().unwrap(), 5_070).unwrap();
+        assert!(fake.child_names(&leases).is_empty());
     }
 
     #[test]

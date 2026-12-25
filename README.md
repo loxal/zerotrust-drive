@@ -492,6 +492,19 @@ copies so lagging replicas can still fast-forward; pass `--prune-pre-checkpoint`
 packs into new verified packs before deleting the old ones, and `--permanent` on Google Drive to
 bypass the 30-day Drive bin (Yandex Disk deletes are always permanent).
 
+A provider's listing can lag behind a recent upload, and packs whose root record it omits would
+look unused. `remote gc` therefore also looks up the root records that replicas on this computer
+have synced or left half-uploaded under the same remote name, and refuses to delete anything when
+
+- the newest root record is older than a generation one of those replicas has synced or an earlier
+  GC has seen, or
+- the remote holds packs but no root record, as after an interrupted first push.
+
+In both cases push from the computer that holds the newest generation and run it again. If the
+message names the sync state of a replica you have given up, remove that directory. An unreadable
+sync state stops `remote gc` too and is named. No check can see a push that another computer
+finished moments ago, so run `--apply` only while no computer is pushing or has just pushed.
+
 #### Removing a remote
 
     zdrive remote remove gdrive            # forget the remote on this computer
@@ -584,8 +597,10 @@ this Mac, four rounds each, the median fell from 35.4 s to 6.0 s. Requests were 
 - Leases depend on clocks and on Drive listings, which may lag; they are skipped offline. Two
   computers mounted offline can therefore diverge. The second to push is refused and keeps its
   history; nothing is merged automatically. Use one active mount.
-- If two computers create the remote store at the same moment, the store whose marker has the
-  smaller id wins and the other is refused.
+- If two computers create the remote store at the same moment, on Google Drive the store whose
+  marker has the smaller id wins and the other is refused. On Yandex Disk both write the same
+  files; a computer that finds the other's store there stops before it uploads any data and says
+  how to continue. This narrows the race but does not close it: create a store from one computer.
 - v1 stores are refused; run `--migrate-v2` first.
 
 ### Plain mode
@@ -680,7 +695,7 @@ complete local copy, nothing is streamed on demand, and changes on either side r
 **The files are not encrypted** - they are your existing Drive files, which Google can read. On
 Ubuntu:
 
-    sudo apt install ./zerotrust-drive_0.26.0_amd64.deb      # or _arm64.deb
+    sudo apt install ./zerotrust-drive_0.27.0_amd64.deb      # or _arm64.deb
     zdrive setup --mirror --account you@gmail.com
 
 Setup explains the plan and asks before it changes anything. It signs in with full Drive access:
@@ -890,14 +905,14 @@ Ubuntu 22.04 and newer, and other distributions with glibc 2.34 or newer. On Deb
 download the `.deb` from the [releases page](https://github.com/loxal/zerotrust-drive/releases)
 and install it with apt, which also pulls in `fuse3`:
 
-    sudo apt install ./zerotrust-drive_0.26.0_amd64.deb    # or zerotrust-drive_0.26.0_arm64.deb
+    sudo apt install ./zerotrust-drive_0.27.0_amd64.deb    # or zerotrust-drive_0.27.0_arm64.deb
     zdrive --version
 
 On other distributions, install `fuse3` with the package manager (it provides `fusermount3`,
 which mounts the drive for a regular user) and unpack the tarball instead:
 
-    tar -xzf zdrive-0.26.0-linux-x86_64.tar.gz             # or zdrive-0.26.0-linux-aarch64.tar.gz
-    sudo install -m 0755 zdrive-0.26.0-linux-x86_64/zdrive /usr/local/bin/zdrive
+    tar -xzf zdrive-0.27.0-linux-x86_64.tar.gz             # or zdrive-0.27.0-linux-aarch64.tar.gz
+    sudo install -m 0755 zdrive-0.27.0-linux-x86_64/zdrive /usr/local/bin/zdrive
 
 Each release also lists `SHA256SUMS`; check the downloads with
 `sha256sum --check --ignore-missing SHA256SUMS`. Building from source (see
@@ -975,7 +990,8 @@ Optional flags for `--compact-v2`:
   advancing `_root.age` or publishing an origin checkpoint (also rescues a store that exceeded
   250,000 active evidence entries on an older binary).
 - `--allow-behind-remote`: allow compacting past generations not yet confirmed pushed to a locally
-  tracked remote.
+  tracked remote. Prefer `zdrive remote push NAME` first: compaction and local GC can remove the only
+  objects that can repair an interrupted push.
 
 Multi-device remote users should upgrade `zdrive` on all replicas before running `--compact-v2`,
 because older binaries intentionally fail closed on origin-checkpoint generations and

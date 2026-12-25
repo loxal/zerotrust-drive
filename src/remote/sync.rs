@@ -47,7 +47,7 @@ use super::gc::{self, EpochSessionCache, RemoteEpochs};
 use super::provider::{RemoteFile, RemoteProvider, UploadCheckpoint};
 use super::state::{
     CompensatedDamaged, KnownLayout, PackCache, PendingLayout, PendingPushFence, PendingRoot,
-    RemoteState, SyncedHead,
+    RemoteState, StateRecord, SyncedHead,
 };
 use super::{RemoteError, ensure_private_dir, hex, md5_bytes, md5_file, unhex, write_private_file};
 use crate::telemetry::{self, Field, Level};
@@ -153,6 +153,21 @@ impl Layout {
             && listing.iter().any(|file| {
                 file.id == self.kdf_file && !file.is_folder() && file.md5() == Some(self.kdf_md5)
             })
+    }
+
+    /// Whether `listing` shows other bytes under this layout's marker or
+    /// `_kdf.json` id. Files it omits or lists without an md5 do not count.
+    fn overwritten_in(&self, listing: &[RemoteFile]) -> bool {
+        [
+            (&self.marker, self.marker_md5),
+            (&self.kdf_file, self.kdf_md5),
+        ]
+        .into_iter()
+        .any(|(id, written)| {
+            listing
+                .iter()
+                .any(|file| file.id == *id && file.md5().is_some_and(|md5| md5 != written))
+        })
     }
 
     fn holds_kdf(&self, kdf_bytes: &[u8]) -> bool {
@@ -476,6 +491,19 @@ fn init_layout(
     let listing = remote.provider.list(remote.folder_id)?;
     let layout = match chosen_marker(&listing) {
         Some(chosen) if chosen.id < ours.marker => read_layout(remote, &listing)?.unwrap_or(ours),
+        // Where a file id is its path, that initializer wrote the same files.
+        _ if ours.overwritten_in(&listing) => match read_layout(remote, &listing) {
+            Ok(Some(layout)) if layout.kdf_md5 == ours.kdf_md5 => layout,
+            Ok(_) | Err(RemoteError::Integrity(_)) => {
+                return Err(RemoteError::Diverged(
+                    "another computer created a store in this remote folder at the same time; \
+                     nothing was uploaded into it. Use another folder for this store, or join \
+                     the other one by pulling it into an empty directory with its passphrase"
+                        .to_string(),
+                ));
+            }
+            Err(error) => return Err(error),
+        },
         _ => ours,
     };
     remember_layout(state, Some(&layout))?;
@@ -518,8 +546,8 @@ struct RemoteHead {
 /// generation this replica authenticated before needs no download: its
 /// listed md5 must still equal the md5 in its name.
 #[derive(Clone, Debug)]
-struct KnownRecord {
-    id: String,
+pub(crate) struct KnownRecord {
+    pub(crate) id: String,
     authenticated: Option<Authenticated>,
 }
 
@@ -544,9 +572,13 @@ impl KnownRecord {
     }
 }
 
-fn known_records(state: &RemoteState) -> Vec<KnownRecord> {
+pub(crate) fn known_records(
+    remote: &Remote<'_>,
+    layout: &Layout,
+    state: &StateRecord,
+) -> Result<Vec<KnownRecord>, RemoteError> {
     let mut known = Vec::new();
-    if let Some(synced) = &state.record.synced {
+    if let Some(synced) = &state.synced {
         let md5 = synced.record_md5.as_deref().and_then(unhex::<16>);
         known.push(KnownRecord {
             id: synced.record.clone(),
@@ -559,13 +591,38 @@ fn known_records(state: &RemoteState) -> Vec<KnownRecord> {
             ),
         });
     }
-    if let Some(pending) = &state.record.pending_root {
+    if let Some(pending) = &state.pending_root {
         known.push(KnownRecord {
-            id: pending.file_id.clone(),
+            id: remote
+                .provider
+                .created_id(&layout.roots, &pending.name, &pending.file_id)?,
             authenticated: None,
         });
     }
-    known
+    Ok(known)
+}
+
+/// Adds the `known` root records that a lagging listing of `roots/` omits
+/// but that still exist there.
+pub(crate) fn add_unlisted_roots(
+    remote: &Remote<'_>,
+    layout: &Layout,
+    files: &mut Vec<RemoteFile>,
+    known: &[KnownRecord],
+) -> Result<(), RemoteError> {
+    for record in known {
+        if files.iter().any(|file| file.id == record.id) {
+            continue;
+        }
+        match remote.provider.get(&record.id) {
+            Ok(file) if !file.trashed && file.parents.contains(&layout.roots) => {
+                files.push(file);
+            }
+            Ok(_) | Err(RemoteError::NotFound(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 /// Inverse of [`object_hex`].
@@ -653,18 +710,7 @@ fn remote_head(
     known: &[KnownRecord],
     on_none_authenticated: Option<fn(String) -> RemoteError>,
 ) -> Result<RemoteRoots, RemoteError> {
-    for record in known {
-        if files.iter().any(|file| file.id == record.id) {
-            continue;
-        }
-        match remote.provider.get(&record.id) {
-            Ok(file) if !file.trashed && file.parents.contains(&layout.roots) => {
-                files.push(file);
-            }
-            Ok(_) | Err(RemoteError::NotFound(_)) => {}
-            Err(error) => return Err(error),
-        }
-    }
+    add_unlisted_roots(remote, layout, &mut files, known)?;
     files.sort_by(|left, right| (&left.name, &left.id).cmp(&(&right.name, &right.id)));
     let list_md5 = remote.provider.capabilities().list_md5;
     let mut damaged = Vec::new();
@@ -1004,6 +1050,8 @@ fn object_hex(reference: &ObjectRef) -> String {
     format!("{}{}", hex(reference.id()), hex(reference.digest()))
 }
 
+/// Records the head the remote holds. A push fence stays: only a push can
+/// tell whether a remote GC overtook the root it names.
 fn record_synced(
     state: &mut RemoteState,
     display: &str,
@@ -1011,6 +1059,18 @@ fn record_synced(
     generation: &ObjectRef,
     record: &RemoteFile,
 ) -> Result<(), RemoteError> {
+    set_synced(state, display, number, generation, record);
+    state.record.pending_root = None;
+    state.save()
+}
+
+fn set_synced(
+    state: &mut RemoteState,
+    display: &str,
+    number: u64,
+    generation: &ObjectRef,
+    record: &RemoteFile,
+) {
     let unix_seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
@@ -1023,17 +1083,18 @@ fn record_synced(
         encrypted_dir: display.to_string(),
         unix_seconds,
     });
-    state.record.pending_root = None;
-    state.save()?;
-    state.clear_push_fence()
 }
 
 /// The local head's number when the remote last held exactly it, so there
-/// is nothing to upload; answers without the network.
+/// is nothing to upload; answers without the network. An open push fence
+/// means a root is unconfirmed, and only a push can tell.
 pub(crate) fn synced_head(
     local: &LocalStore<'_>,
     state: &RemoteState,
 ) -> Result<Option<u64>, RemoteError> {
+    if state.load_push_fence()?.is_some() {
+        return Ok(None);
+    }
     let head = local.head()?.state;
     Ok(state
         .record
@@ -1291,16 +1352,28 @@ fn push_unrecorded(
     require_intact_epochs(&epochs)?;
     let planned_epoch = epochs.current;
 
+    let oldest_root = roots
+        .iter()
+        .filter_map(|file| parse_root_record_name(&file.name))
+        .map(|(number, _)| number)
+        .min();
     let before = remote_head(
         remote,
         &layout,
         roots,
         local.key,
-        &known_records(state),
+        &known_records(remote, &layout, &state.record)?,
         None,
     )?
     .head;
     let mut walker = ClosureWalker::new(local.base, local.key, local.pin);
+    // A remote GC ran after an earlier push of this replica planned its
+    // packs, and may have deleted some of them. The unconfirmed root can be
+    // `before` or an ancestor of it.
+    let earlier_fence = state.load_push_fence()?;
+    let overtaken_fence = earlier_fence
+        .as_ref()
+        .filter(|fence| fence.planned_epoch < planned_epoch);
     let mut stale_fence_repair_record: Option<RemoteFile> = None;
     let base = match &before {
         None => ChainBase::Origin,
@@ -1310,13 +1383,10 @@ fn push_unrecorded(
                 // Crash-recovery check: if a prior push crashed between
                 // `publish_root` and `confirm_root` while GC advanced the
                 // epoch, do NOT treat this head as up-to-date — force an
-                // Origin closure check to re-upload any pack GC deleted.
-                let stale_fence = state.load_push_fence()?.is_some_and(|fence| {
-                    fence.planned_epoch < planned_epoch
-                        && (fence.root_file_id == found.record.id
-                            || fence.root_name == found.record.name)
-                });
-                if stale_fence {
+                // Origin closure check to re-upload any pack GC deleted. The
+                // unconfirmed root can also be below this one: whoever pushed
+                // on top of it took its objects for uploaded.
+                if overtaken_fence.is_some() {
                     remote.note(
                         "repairing an unconfirmed root published across a remote GC epoch bump",
                     );
@@ -1333,6 +1403,7 @@ fn push_unrecorded(
                         &found.generation,
                         &found.record,
                     )?;
+                    state.clear_push_fence()?;
                     return Ok(PushReport {
                         number: found.number,
                         previous: Some(found.number),
@@ -1416,19 +1487,25 @@ fn push_unrecorded(
     let mut reuploaded = 0usize;
     let walk: Vec<GenerationInfo> = match base {
         ChainBase::Ancestor { number, reference }
-            if damaged_already_compensated(
-                pack_cache.compensated_damaged.as_ref(),
-                &index.damaged,
-                number,
-                &reference,
-            ) =>
+            if overtaken_fence.is_none()
+                && damaged_already_compensated(
+                    pack_cache.compensated_damaged.as_ref(),
+                    &index.damaged,
+                    number,
+                    &reference,
+                ) =>
         {
             if replica::object_exists(local.base, local.pin, &reference)? {
                 walker.mark_complete(reference)?;
             }
             generations.clone()
         }
-        ChainBase::Ancestor { .. } => {
+        ChainBase::Ancestor { number, .. } => {
+            if overtaken_fence.is_some() {
+                remote.note(
+                    "a remote GC overtook an earlier unconfirmed push; checking every object",
+                );
+            }
             took_origin_repair = true;
             let needed_before_origin_chain = needed.list.len();
             let all = match walker.chain(
@@ -1444,7 +1521,12 @@ fn push_unrecorded(
                 }
             };
             reuploaded += needed.list.len() - needed_before_origin_chain;
-            all
+            // `all` stops at a checkpoint, which can be newer than `before`.
+            if all.first().is_some_and(|first| first.number > number) {
+                generations.clone()
+            } else {
+                all
+            }
         }
         ChainBase::Origin => generations.clone(),
     };
@@ -1457,7 +1539,25 @@ fn push_unrecorded(
             reuploaded += needed.list.len() - needed_before;
         }
     }
-    if reuploaded > 0 {
+    if (took_origin_repair || stale_fence_repair_record.is_some())
+        && let Some(lowest) = walk.first()
+    {
+        let needed_before = needed.list.len();
+        let oldest_root = oldest_root.map_or(before_number, |number| number.min(before_number));
+        repair_older_history(
+            remote,
+            local,
+            &mut walker,
+            lowest,
+            oldest_root,
+            &index,
+            &mut needed.visit(),
+        )?;
+        if took_origin_repair {
+            reuploaded += needed.list.len() - needed_before;
+        }
+    }
+    if reuploaded > 0 && !index.damaged.is_empty() {
         remote.note("re-uploading the objects of damaged remote packs");
     }
     drop(walker);
@@ -1519,7 +1619,7 @@ fn push_unrecorded(
         chain.insert(found.number, found.generation);
     }
 
-    let mut known = known_records(state);
+    let mut known = known_records(remote, &layout, &state.record)?;
     known.extend(before.as_ref().map(KnownRecord::of));
     #[cfg(test)]
     fire_before_pre_publish_hook();
@@ -1558,9 +1658,32 @@ fn push_unrecorded(
         &chain,
         &known,
     )?;
-    let record = match stale_fence_repair_record {
-        Some(existing) => existing,
-        None => publish_root(remote, &layout, state, &head, record_id, planned_epoch)?,
+    // Publishing replaces `pending_root`, which may be the only local record
+    // of `before`. A remote GC must still find it if this push then fails.
+    if let Some(found) = &before
+        && state
+            .record
+            .synced
+            .as_ref()
+            .is_none_or(|synced| synced.number < found.number)
+    {
+        set_synced(
+            state,
+            local.display,
+            found.number,
+            &found.generation,
+            &found.record,
+        );
+        state.save()?;
+    }
+    let (record, on_epoch_change) = match stale_fence_repair_record {
+        Some(existing) => (existing, OnEpochChange::KeepRoot),
+        None => (
+            publish_root(remote, &layout, state, &head, record_id, planned_epoch)?,
+            OnEpochChange::Retract {
+                keep_fence: earlier_fence.is_some(),
+            },
+        ),
     };
     #[cfg(test)]
     fire_after_publish_before_confirm_hook();
@@ -1575,6 +1698,7 @@ fn push_unrecorded(
         &known,
         &record,
         planned_epoch,
+        on_epoch_change,
         &pre_epochs.folders,
         &mut epoch_cache,
     )?;
@@ -1585,6 +1709,7 @@ fn push_unrecorded(
         &head.state.generation,
         &record,
     )?;
+    state.clear_push_fence()?;
     let walked_from_origin = matches!(base, ChainBase::Origin) || took_origin_repair;
     let updated_compensated = if walked_from_origin {
         if index.damaged.is_empty() {
@@ -1903,8 +2028,8 @@ fn seal_pack(
 /// Creates the root record under an id saved beforehand, so an ambiguous
 /// failure is retried as the same file rather than a duplicate. `fresh` is
 /// a generated id to use when no matching record is pending. Leaves both
-/// `pending_root` and `push-fence.json` persisted until [`confirm_root`] and
-/// [`record_synced`] finish.
+/// `pending_root` and `push-fence.json` persisted until the push is confirmed
+/// and recorded.
 fn publish_root(
     remote: &Remote<'_>,
     layout: &Layout,
@@ -1949,6 +2074,86 @@ fn publish_root(
         ))?;
     }
     Ok(record)
+}
+
+/// Extends a repair to the history below `lowest`, through every checkpoint
+/// that is newer than `oldest_root`: a remote GC keeps that history while an
+/// older root exists, and replicas at such a root pull through it. Local GC
+/// may have removed parts of it here, so the first incomplete generation ends
+/// the walk.
+fn repair_older_history(
+    remote: &Remote<'_>,
+    local: &LocalStore<'_>,
+    walker: &mut ClosureWalker<'_>,
+    lowest: &GenerationInfo,
+    oldest_root: u64,
+    index: &RemoteIndex,
+    visit: &mut dyn FnMut(ObjectRef, u64) -> std::io::Result<()>,
+) -> Result<(), RemoteError> {
+    let parent = |info: &GenerationInfo| match (info.previous, &info.checkpoint) {
+        (Some(previous), _) => Some((previous, info.number - 1, info.origin)),
+        (None, Some(checkpoint)) if oldest_root < info.number => Some((
+            checkpoint.prior_head,
+            checkpoint.prior_head_number,
+            checkpoint.prior_origin,
+        )),
+        _ => None,
+    };
+    let mut next = parent(lowest);
+    while let Some((reference, number, origin)) = next {
+        let mut missing = Vec::new();
+        let mut collect = |reference: ObjectRef, _: u64| {
+            if index.contains(&reference) {
+                return Ok(());
+            }
+            if !replica::object_exists(local.base, local.pin, &reference)? {
+                return Err(std::io::ErrorKind::NotFound.into());
+            }
+            missing.push(reference);
+            Ok(())
+        };
+        let walked = collect(reference, 0)
+            .and_then(|()| walker.generation_info(reference))
+            .and_then(|info| {
+                if (info.number, info.lineage_id, info.origin)
+                    != (number, lowest.lineage_id, origin)
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "replicated v2 generation lineage has an inconsistent parent",
+                    ));
+                }
+                walker.generation(&info, &mut collect)?;
+                Ok(info)
+            });
+        match walked {
+            Ok(info) => {
+                for reference in missing {
+                    visit(reference, 0)?;
+                }
+                next = parent(&info);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                remote.note(&format!(
+                    "generation {number} is no longer complete on this computer; its remote \
+                     objects and those of older generations were not checked"
+                ));
+                break;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+/// What `confirm_root` does with the root when a remote GC ran meanwhile.
+#[derive(Clone, Copy)]
+enum OnEpochChange {
+    /// The root was there before this push, which only repairs its objects.
+    KeepRoot,
+    /// This push created the root. `keep_fence` when an earlier push left one:
+    /// the root below may be incomplete too.
+    Retract { keep_fence: bool },
 }
 
 fn concurrent_publication(number: u64) -> RemoteError {
@@ -2046,7 +2251,7 @@ fn check_intermediate_roots(
 /// at the same or a higher number, or in `[before, head.number)` on a different
 /// lineage, is a fork; an absent one is listing lag, confirmed by id. If a
 /// remote GC advanced the epoch concurrently across `publish_root`, retracts
-/// the just-published root record and returns a retryable conflict.
+/// the root record if this push created it and returns a retryable conflict.
 #[allow(clippy::too_many_arguments)]
 fn confirm_root(
     remote: &Remote<'_>,
@@ -2059,6 +2264,7 @@ fn confirm_root(
     known: &[KnownRecord],
     record: &RemoteFile,
     planned_epoch: u64,
+    on_epoch_change: OnEpochChange,
     known_epoch_folders: &[RemoteFile],
     epoch_cache: &mut EpochSessionCache,
 ) -> Result<(), RemoteError> {
@@ -2107,11 +2313,22 @@ fn confirm_root(
     check_intermediate_roots(remote, &listing, key, before, head.number, chain, known)?;
     require_intact_epochs(&post_epochs)?;
     if post_epochs.current != planned_epoch {
+        let keep_fence = match on_epoch_change {
+            OnEpochChange::KeepRoot => {
+                return Err(RemoteError::Conflict(format!(
+                    "remote GC advanced the epoch from {planned_epoch} to {} while repairing generation {}; retry push to repair",
+                    post_epochs.current, head.number
+                )));
+            }
+            OnEpochChange::Retract { keep_fence } => keep_fence,
+        };
         match remote.provider.delete(&record.id) {
             Ok(()) | Err(RemoteError::NotFound(_)) => {
                 state.record.pending_root = None;
                 state.save()?;
-                state.clear_push_fence()?;
+                if !keep_fence {
+                    state.clear_push_fence()?;
+                }
                 return Err(RemoteError::Conflict(format!(
                     "remote GC advanced the epoch from {planned_epoch} to {} while publishing generation {}; retracted the new root record - retry push",
                     post_epochs.current, head.number
@@ -2194,7 +2411,7 @@ fn pull_unrecorded(
         &layout,
         roots,
         local.key,
-        &known_records(state),
+        &known_records(remote, &layout, &state.record)?,
         None,
     )?
     .head
@@ -3349,7 +3566,7 @@ pub(crate) fn status(
         &layout,
         roots,
         local.key,
-        &known_records(state),
+        &known_records(remote, &layout, &state.record)?,
         None,
     )?;
     report.damaged_roots = roots.damaged.len();
@@ -3428,7 +3645,7 @@ pub(crate) fn watch(
         &layout,
         roots,
         local.key,
-        &known_records(state),
+        &known_records(remote, &layout, &state.record)?,
         None,
     )?
     .head
@@ -3517,7 +3734,7 @@ pub(crate) fn verify(
         ));
     }
     // An audit authenticates every record again.
-    let known: Vec<KnownRecord> = known_records(state)
+    let known: Vec<KnownRecord> = known_records(remote, &layout, &state.record)?
         .into_iter()
         .map(|record| KnownRecord {
             authenticated: None,

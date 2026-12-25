@@ -59,17 +59,22 @@ pub(crate) fn fresh_peers_in_listing<P: RemoteProvider + ?Sized>(
     own: Option<&LeaseRecord>,
     now: u64,
 ) -> Result<Vec<Peer>, RemoteError> {
-    let own = own.map(|lease| lease.file_id.as_str());
     if provider.capabilities().properties {
         return Ok(listing
             .iter()
-            .filter(|file| Some(file.id.as_str()) != own)
+            .filter(|file| own.is_none_or(|lease| file.id != lease.file_id))
             .filter_map(|file| peer(file, now))
             .collect());
     }
+    // Without properties a file's id is its path, so a lease whose creation
+    // was interrupted is still saved under a placeholder id.
+    let own = own.map(|lease| format!("{}.json", lease.replica));
     let mut peers = Vec::new();
     for file in listing {
-        if file.is_folder() || !file.name.ends_with(".json") || Some(file.id.as_str()) == own {
+        if file.is_folder()
+            || !file.name.ends_with(".json")
+            || own.as_ref().is_some_and(|name| file.name == *name)
+        {
             continue;
         }
         let bytes = match provider.download_bytes(file, MAX_SMALL_FILE) {
@@ -202,13 +207,16 @@ pub(crate) fn acquire<P: RemoteProvider + ?Sized>(
             BTreeMap::new(),
         )
     };
-    let created = provider.upload_small(
-        folder,
-        &format!("{}.json", lease.replica),
-        &lease.file_id,
-        &body,
-        &props,
-    )?;
+    let name = format!("{}.json", lease.replica);
+    let created = match provider.upload_small(folder, &name, &lease.file_id, &body, &props) {
+        // An interrupted create left this replica's lease with an older
+        // heartbeat; without properties only a new file renews it.
+        Err(RemoteError::Conflict(_)) if !uses_props => {
+            let file_id = provider.created_id(folder, &name, &lease.file_id)?;
+            replace_lease_file(provider, &LeaseRecord { file_id, ..lease }, ACTIVE, now)?
+        }
+        other => other?,
+    };
     if let Some(saved) = state.record.lease.as_mut() {
         saved.file_id = created.id;
         saved.created = true;

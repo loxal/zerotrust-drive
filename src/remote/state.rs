@@ -172,6 +172,20 @@ pub(crate) struct StateRecord {
 }
 
 impl StateRecord {
+    /// The state saved in `dir` for the remote folder `folder_id`, if any.
+    /// It is replaced atomically, so reading it needs no lock.
+    pub(crate) fn read(dir: &Path, folder_id: &str) -> Result<Option<Self>, RemoteError> {
+        let path = dir.join(STATE_FILE);
+        let Some(bytes) = read_private_file(&path, MAX_STATE_FILE)? else {
+            return Ok(None);
+        };
+        let invalid = |error: String| RemoteError::Local(format!("{}: {error}", path.display()));
+        let record: Self =
+            serde_json::from_slice(&bytes).map_err(|error| invalid(error.to_string()))?;
+        record.validate().map_err(invalid)?;
+        Ok((record.folder_id == folder_id).then_some(record))
+    }
+
     fn new(folder_id: &str) -> Self {
         Self {
             format: STATE_FORMAT.to_string(),
@@ -370,22 +384,9 @@ impl RemoteState {
         }
         ensure_private_dir(dir)?;
         let lock = lock_exclusive(&dir.join(LOCK_FILE))?;
-        let state_path = dir.join(STATE_FILE);
-        let loaded = match read_private_file(&state_path, MAX_STATE_FILE)? {
-            None => None,
-            Some(bytes) => {
-                let record: StateRecord = serde_json::from_slice(&bytes).map_err(|error| {
-                    RemoteError::Local(format!("{}: {error}", state_path.display()))
-                })?;
-                record.validate().map_err(|error| {
-                    RemoteError::Local(format!("{}: {error}", state_path.display()))
-                })?;
-                Some(record)
-            }
-        };
-        let record = match loaded {
-            Some(record) if record.folder_id == folder_id => record,
-            _ => {
+        let record = match StateRecord::read(dir, folder_id)? {
+            Some(record) => record,
+            None => {
                 for name in [HEADERS_DIR, OUTGOING_DIR, INCOMING_DIR] {
                     remove_tree(&dir.join(name))?;
                 }
@@ -404,6 +405,10 @@ impl RemoteState {
         };
         state.save()?;
         Ok(state)
+    }
+
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
     }
 
     pub(crate) fn save(&self) -> Result<(), RemoteError> {
@@ -450,16 +455,7 @@ impl RemoteState {
     /// Loads the persisted in-flight push epoch fence, if any. Fails closed
     /// on malformed content so crash-recovery checks are never silently dropped.
     pub(crate) fn load_push_fence(&self) -> Result<Option<PendingPushFence>, RemoteError> {
-        let path = self.dir.join(PUSH_FENCE_FILE);
-        let Some(bytes) = read_private_file(&path, MAX_PUSH_FENCE_FILE)? else {
-            return Ok(None);
-        };
-        let fence: PendingPushFence = serde_json::from_slice(&bytes)
-            .map_err(|error| RemoteError::Local(format!("{}: {error}", path.display())))?;
-        fence
-            .validate()
-            .map_err(|error| RemoteError::Local(format!("{}: {error}", path.display())))?;
-        Ok(Some(fence))
+        read_push_fence(&self.dir)
     }
 
     pub(crate) fn save_push_fence(&self, fence: &PendingPushFence) -> Result<(), RemoteError> {
@@ -699,11 +695,32 @@ fn lock_exclusive_with(
     }
 }
 
+fn read_push_fence(dir: &Path) -> Result<Option<PendingPushFence>, RemoteError> {
+    let path = dir.join(PUSH_FENCE_FILE);
+    let Some(bytes) = read_private_file(&path, MAX_PUSH_FENCE_FILE)? else {
+        return Ok(None);
+    };
+    let fence: PendingPushFence = serde_json::from_slice(&bytes)
+        .map_err(|error| RemoteError::Local(format!("{}: {error}", path.display())))?;
+    fence
+        .validate()
+        .map_err(|error| RemoteError::Local(format!("{}: {error}", path.display())))?;
+    Ok(Some(fence))
+}
+
+/// What this computer last synced of a store with one remote.
+#[derive(Debug)]
+pub(crate) struct TrackedHead {
+    pub(crate) remote: String,
+    pub(crate) synced: SyncedHead,
+    /// A push left its fence, so the remote may still need local objects
+    /// that `synced` takes for uploaded.
+    pub(crate) unconfirmed_push: bool,
+}
+
 /// Read-only enumeration of locally tracked remote sync heads whose
 /// `encrypted_dir` matches `canonical_store`. Performs zero network calls.
-pub(crate) fn synced_heads_for_store(
-    canonical_store: &Path,
-) -> Result<Vec<(String, SyncedHead)>, String> {
+pub(crate) fn synced_heads_for_store(canonical_store: &Path) -> Result<Vec<TrackedHead>, String> {
     let Ok(paths) = super::config::Paths::from_env() else {
         return Ok(Vec::new());
     };
@@ -713,54 +730,63 @@ pub(crate) fn synced_heads_for_store(
 pub(crate) fn synced_heads_for_store_in(
     remotes_root: &Path,
     canonical_store: &Path,
-) -> Result<Vec<(String, SyncedHead)>, String> {
-    let entries = match std::fs::read_dir(remotes_root) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => {
-            return Err(format!(
-                "read remote state directory {}: {error}",
-                remotes_root.display()
-            ));
-        }
+) -> Result<Vec<TrackedHead>, String> {
+    let list = |dir: &Path| -> Result<Vec<std::fs::DirEntry>, String> {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries.collect::<std::io::Result<Vec<_>>>(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => Err(error),
+        };
+        entries.map_err(|error| format!("read remote state directory {}: {error}", dir.display()))
     };
     let mut matches = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|error| {
-            format!(
-                "read remote state entry under {}: {error}",
-                remotes_root.display()
-            )
-        })?;
-        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+    for remote in list(remotes_root)? {
+        let Some(name) = remote.file_name().to_str().map(str::to_string) else {
             continue;
         };
-        let state_path = entry.path().join(STATE_FILE);
-        let bytes = match read_private_file(&state_path, MAX_STATE_FILE) {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => continue,
-            Err(error) => {
-                return Err(format!(
-                    "read remote state {}: {error}",
-                    state_path.display()
-                ));
+        if !remote.path().is_dir() {
+            continue;
+        }
+        for replica in list(&remote.path())? {
+            // One directory per replica, next to the remote's `gc/`.
+            let replica_dir = replica.file_name().to_str().and_then(unhex::<8>).is_some();
+            if !replica_dir || !replica.path().is_dir() {
+                continue;
             }
-        };
-        let record: StateRecord = serde_json::from_slice(&bytes)
-            .map_err(|error| format!("parse remote state {}: {error}", state_path.display()))?;
-        record
-            .validate()
-            .map_err(|error| format!("validate remote state {}: {error}", state_path.display()))?;
-        if let Some(synced) = record.synced {
-            let recorded_path = Path::new(&synced.encrypted_dir);
-            let same_store = recorded_path == canonical_store
-                || std::fs::canonicalize(recorded_path).ok().as_deref() == Some(canonical_store);
-            if same_store {
-                matches.push((name, synced));
+            let state_path = replica.path().join(STATE_FILE);
+            let bytes = match read_private_file(&state_path, MAX_STATE_FILE) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => continue,
+                Err(error) => {
+                    return Err(format!(
+                        "read remote state {}: {error}",
+                        state_path.display()
+                    ));
+                }
+            };
+            let record: StateRecord = serde_json::from_slice(&bytes)
+                .map_err(|error| format!("parse remote state {}: {error}", state_path.display()))?;
+            record.validate().map_err(|error| {
+                format!("validate remote state {}: {error}", state_path.display())
+            })?;
+            if let Some(synced) = record.synced {
+                let recorded_path = Path::new(&synced.encrypted_dir);
+                let same_store = recorded_path == canonical_store
+                    || std::fs::canonicalize(recorded_path).ok().as_deref()
+                        == Some(canonical_store);
+                if same_store {
+                    let fence = read_push_fence(&replica.path())
+                        .map_err(|error| format!("read remote push fence {error}"))?;
+                    matches.push(TrackedHead {
+                        remote: name.clone(),
+                        synced,
+                        unconfirmed_push: fence.is_some(),
+                    });
+                }
             }
         }
     }
-    matches.sort_by(|left, right| left.0.cmp(&right.0));
+    matches.sort_by(|left, right| left.remote.cmp(&right.remote));
     Ok(matches)
 }
 

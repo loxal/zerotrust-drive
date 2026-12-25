@@ -913,12 +913,12 @@ fn remote_gc_cli_runs_with_and_without_encrypted_dir_and_refuses_plain_remote() 
     run_command(&env, Action::Push, &origin.base, &origin_state).unwrap();
 
     // Dry-run WITHOUT --encrypted-dir (pure remote metadata walk).
-    let gc_dir = origin.dir.path().join("gc");
+    let remote_dir = origin.dir.path();
     let preview_no_local = execute_gc(
         "test",
         &env.remote(),
         None,
-        &gc_dir,
+        remote_dir,
         PASSPHRASE,
         GcOptions::default(),
     )
@@ -937,7 +937,7 @@ fn remote_gc_cli_runs_with_and_without_encrypted_dir_and_refuses_plain_remote() 
         "test",
         &env.remote(),
         Some((&origin.base, "store", &origin_state)),
-        &gc_dir,
+        remote_dir,
         PASSPHRASE,
         GcOptions::default(),
     )

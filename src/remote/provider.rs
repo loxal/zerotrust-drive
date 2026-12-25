@@ -135,7 +135,13 @@ pub(crate) trait RemoteProvider: Send + Sync {
     /// Fetches metadata for a single remote file or folder by id.
     fn get(&self, id: &str) -> Result<RemoteFile, RemoteError>;
 
-    /// Lists non-trashed direct children of `parent`.
+    /// Lists non-trashed direct children of `parent`, each once.
+    ///
+    /// Every child the backend reports throughout the call is returned: a
+    /// listing cut short, or shifted by a change between two pages, is an
+    /// error, never a shorter list. A backend may still report a recent
+    /// create late, so callers that act on an absence must check the ids
+    /// they know with [`Self::get`].
     fn list(&self, parent: &str) -> Result<Vec<RemoteFile>, RemoteError>;
 
     /// Pre-allocates `count` opaque ids for idempotent creates when
@@ -152,6 +158,18 @@ pub(crate) trait RemoteProvider: Send + Sync {
             ids.push(super::hex(&random));
         }
         Ok(ids)
+    }
+
+    /// The id under which a create as `name` in `parent` with the reserved id
+    /// `reserved` is found, including one whose outcome was lost.
+    /// Path-based backends must derive it from `parent` and `name`.
+    fn created_id(
+        &self,
+        _parent: &str,
+        _name: &str,
+        reserved: &str,
+    ) -> Result<String, RemoteError> {
+        Ok(reserved.to_string())
     }
 
     /// Creates a subfolder named `name` inside `parent`, using `id` when
@@ -262,6 +280,10 @@ impl<P: RemoteProvider + ?Sized> RemoteProvider for Box<P> {
 
     fn reserve_ids(&self, count: usize) -> Result<Vec<String>, RemoteError> {
         (**self).reserve_ids(count)
+    }
+
+    fn created_id(&self, parent: &str, name: &str, reserved: &str) -> Result<String, RemoteError> {
+        (**self).created_id(parent, name, reserved)
     }
 
     fn create_folder(&self, parent: &str, name: &str, id: &str) -> Result<RemoteFile, RemoteError> {

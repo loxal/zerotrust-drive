@@ -2575,9 +2575,15 @@ fn audit_ledger_inner(
 pub(crate) fn check_behind_remotes(
     current_number: u64,
     keep_generations: u64,
-    synced_remotes: &[(String, crate::remote::state::SyncedHead)],
+    synced_remotes: &[crate::remote::state::TrackedHead],
 ) -> Result<(), String> {
-    for (remote_name, synced) in synced_remotes {
+    for head in synced_remotes {
+        let (remote_name, synced) = (&head.remote, &head.synced);
+        if head.unconfirmed_push {
+            return Err(format!(
+                "the last push to remote '{remote_name}' was not confirmed and may need older generations to repair it; run 'zdrive remote push {remote_name}' first (or pass --allow-behind-remote)"
+            ));
+        }
         if synced.number < current_number {
             let needed_keep = current_number - synced.number + 1;
             if keep_generations < needed_keep {

@@ -11,7 +11,7 @@
 //! object is moved into Disk, every upload confirms the resource's size and
 //! MD5 via `GET /v1/disk/resources` before returning.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -40,6 +40,8 @@ pub(crate) const YANDEX_TOKEN_URL: &str = "https://oauth.yandex.com/token";
 pub(crate) const YANDEX_DISK_ROOT: &str = "disk:/";
 pub(crate) const YANDEX_APP_ROOT: &str = "app:/";
 
+/// Listings started before a folder that keeps changing is an error.
+const LIST_ATTEMPTS: u32 = 4;
 const DEFAULT_PAGE_LIMIT: usize = 1000;
 const MAX_JSON_RESPONSE: u64 = 32 << 20;
 const MAX_ERROR_BODY: u64 = 64 << 10;
@@ -796,9 +798,74 @@ impl YandexDisk {
         }
     }
 
+    /// Reads a folder page by page, or `None` when it changed in between.
+    ///
+    /// Pages are addressed by offset, so a removal moves later entries onto
+    /// pages already read. Each page therefore repeats the last entry of the
+    /// one before: while that entry keeps its place in the name order,
+    /// nothing moved past it.
+    fn list_pages(&self, path: &str) -> Result<Option<Vec<RemoteFile>>, RemoteError> {
+        let mut items: Vec<RemoteFile> = Vec::new();
+        let mut seen = HashSet::new();
+        loop {
+            let url = self.url(&format!(
+                "/v1/disk/resources?path={}&sort=name&limit={}&offset={}",
+                form_encode(path),
+                self.page_limit,
+                items.len().saturating_sub(1)
+            ));
+            let page: Resource = self.send_api(
+                "list folder",
+                false,
+                |auth| {
+                    self.agent
+                        .get(&url)
+                        .header("Authorization", auth)
+                        .header("Accept", "application/json")
+                        .call()
+                },
+                |response| parse_json("list folder", response),
+            )?;
+            if page.kind != "dir" {
+                return Err(RemoteError::Protocol(format!(
+                    "Yandex Disk resource {} is not a folder",
+                    page.name
+                )));
+            }
+            let Some(embedded) = page.embedded else {
+                return Ok(items.is_empty().then_some(items));
+            };
+            let mut entries = embedded
+                .items
+                .into_iter()
+                .map(Resource::into_remote_file)
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter();
+            if let Some(last) = items.last()
+                && entries.next().is_none_or(|repeated| repeated.id != last.id)
+            {
+                return Ok(None);
+            }
+            let before = items.len();
+            for file in entries {
+                if !seen.insert(file.id.clone()) {
+                    return Ok(None);
+                }
+                items.push(file);
+            }
+            let ended = items.len() == before;
+            match embedded.total {
+                Some(total) if items.len() == total => return Ok(Some(items)),
+                Some(total) if ended || items.len() > total => return Ok(None),
+                None if ended => return Ok(Some(items)),
+                _ => {}
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn with_page_limit(mut self, limit: usize) -> Self {
-        assert!(limit > 0, "page limit must be positive");
+        assert!(limit > 1, "pages overlap by one entry");
         self.page_limit = limit;
         self
     }
@@ -1491,49 +1558,29 @@ impl RemoteProvider for YandexDisk {
 
     fn list(&self, parent: &str) -> Result<Vec<RemoteFile>, RemoteError> {
         let path = canonicalize_path(parent)?;
-        let mut items = Vec::new();
-        let mut offset = 0usize;
-        loop {
-            let url = self.url(&format!(
-                "/v1/disk/resources?path={}&limit={}&offset={}",
-                form_encode(&path),
-                self.page_limit,
-                offset
-            ));
-            let page: Resource = self.send_api(
-                "list folder",
-                false,
-                |auth| {
-                    self.agent
-                        .get(&url)
-                        .header("Authorization", auth)
-                        .header("Accept", "application/json")
-                        .call()
-                },
-                |response| parse_json("list folder", response),
-            )?;
-            if page.kind != "dir" {
-                return Err(RemoteError::Protocol(format!(
-                    "Yandex Disk resource {} is not a folder",
-                    page.name
-                )));
+        for attempt in 1..=LIST_ATTEMPTS {
+            if let Some(items) = self.list_pages(&path)? {
+                return Ok(items);
             }
-            let Some(embedded) = page.embedded else {
-                break;
-            };
-            let count = embedded.items.len();
-            for item in embedded.items {
-                items.push(item.into_remote_file()?);
-            }
-            offset += count;
-            let done = count == 0
-                || embedded.total.is_some_and(|total| offset >= total)
-                || (embedded.total.is_none() && count < self.page_limit);
-            if done {
-                break;
+            if attempt < LIST_ATTEMPTS
+                && !self.sleep_before_retry(
+                    RequestClass::List,
+                    "list changed",
+                    self.policy.delay(attempt),
+                )
+            {
+                return Err(RemoteError::Network(
+                    "list folder: operation deadline exceeded".to_string(),
+                ));
             }
         }
-        Ok(items)
+        Err(RemoteError::Network(format!(
+            "the Yandex Disk folder {path} kept changing while it was listed; retry shortly"
+        )))
+    }
+
+    fn created_id(&self, parent: &str, name: &str, _reserved: &str) -> Result<String, RemoteError> {
+        join_path(parent, name)
     }
 
     fn create_folder(

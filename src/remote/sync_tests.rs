@@ -2419,7 +2419,7 @@ fn compacted_lineage_push_pull_bootstrap_verify_and_behind_preflight() {
     // when local head is ahead of synced remote head.
     let state_root = replica_a.dir.path().join("state_preflight");
     let remotes_root = state_root.join("remotes");
-    let main_remote_dir = remotes_root.join("origin");
+    let main_remote_dir = remotes_root.join("origin").join("0123456789abcdef");
     let mut tracked = RemoteState::open(&main_remote_dir, &env.folder).unwrap();
     let canonical_a = std::fs::canonicalize(&replica_a.base).unwrap();
     tracked.record.synced = Some(SyncedHead {
@@ -2436,8 +2436,8 @@ fn compacted_lineage_push_pull_bootstrap_verify_and_behind_preflight() {
     let matched =
         crate::remote::state::synced_heads_for_store_in(&remotes_root, &canonical_a).unwrap();
     assert_eq!(matched.len(), 1);
-    assert_eq!(matched[0].0, "origin");
-    assert_eq!(matched[0].1.number, 6);
+    assert_eq!(matched[0].remote, "origin");
+    assert_eq!(matched[0].synced.number, 6);
 
     // Local head at 9 with remote synced at 6 needs keep_generations >= 4.
     let err = crate::v2::ledger::check_behind_remotes(9, 0, &matched).unwrap_err();
@@ -2446,6 +2446,27 @@ fn compacted_lineage_push_pull_bootstrap_verify_and_behind_preflight() {
         "unexpected behind-remote error: {err}"
     );
     crate::v2::ledger::check_behind_remotes(9, 4, &matched).unwrap();
+    crate::v2::ledger::check_behind_remotes(6, 0, &matched).unwrap();
+
+    // A pull records the head as synced while the push of it is unconfirmed.
+    let tracked = RemoteState::open(&main_remote_dir, &env.folder).unwrap();
+    tracked
+        .save_push_fence(&PendingPushFence::new(
+            crate::remote::format::root_record_name(6, &[1; 16]),
+            "rec_6".to_string(),
+            0,
+        ))
+        .unwrap();
+    let heads = || crate::remote::state::synced_heads_for_store_in(&remotes_root, &canonical_a);
+    for keep_generations in [0, 9] {
+        let err = crate::v2::ledger::check_behind_remotes(6, keep_generations, &heads().unwrap())
+            .unwrap_err();
+        assert!(err.contains("zdrive remote push origin"), "{err}");
+    }
+    std::fs::write(main_remote_dir.join("push-fence.json"), b"{").unwrap();
+    assert!(heads().unwrap_err().contains("push-fence.json"));
+    tracked.clear_push_fence().unwrap();
+    crate::v2::ledger::check_behind_remotes(6, 0, &heads().unwrap()).unwrap();
 }
 
 #[test]

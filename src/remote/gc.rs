@@ -31,11 +31,11 @@ use super::format::{
 };
 use super::lease::{self, Peer};
 use super::provider::{RemoteFile, RemoteProvider, UploadCheckpoint};
-use super::state::{LOCK_FILE, RemoteState, lock_existing, remove_tree};
+use super::state::{LOCK_FILE, RemoteState, StateRecord, lock_existing, remove_tree};
 use super::sync::{
-    DOWNLOAD_PARALLELISM, HEADER_PROBE, INCOMING_FREE_RESERVE, Layout, Remote, RemoteIndex,
-    first_fatal, generate_ids, incoming_free_bytes, incoming_pack_path, parallel_map, read_layout,
-    remote_index_with_cache,
+    DOWNLOAD_PARALLELISM, HEADER_PROBE, INCOMING_FREE_RESERVE, KnownRecord, Layout, Remote,
+    RemoteIndex, add_unlisted_roots, first_fatal, generate_ids, incoming_free_bytes,
+    incoming_pack_path, known_records, parallel_map, read_layout, remote_index_with_cache,
 };
 use super::{
     RemoteError, ensure_private_dir, hex, md5_bytes, md5_file, read_private_file, unhex,
@@ -45,6 +45,7 @@ use super::{
 const GC_STATE_FORMAT: &str = "zerotrust-drive-remote-gc-state";
 const GC_STATE_VERSION: u32 = 1;
 const GC_STATE_FILE: &str = "state.json";
+const GC_DIR: &str = "gc";
 const HEADERS_DIR: &str = "headers";
 const INCOMING_DIR: &str = "incoming";
 const OUTGOING_DIR: &str = "outgoing";
@@ -80,6 +81,8 @@ pub(crate) struct RemoteEpochs {
     pub(crate) at_current: Vec<(RemoteFile, EpochRecord)>,
     /// Highest `retained_floor_number` across all authenticated epoch records.
     pub(crate) max_retained_floor: Option<(u64, ObjectRef)>,
+    /// Highest `head_number` across all authenticated epoch records.
+    pub(crate) max_head: Option<u64>,
     pub(crate) damaged: Vec<DamagedEpoch>,
 }
 
@@ -225,6 +228,7 @@ pub(crate) fn parse_remote_epochs(
     }
 
     for (file, record) in authenticated {
+        out.max_head = out.max_head.max(record.head_number);
         if let (Some(floor_num), Some(floor_gen)) = (
             record.retained_floor_number,
             record.retained_floor_generation,
@@ -946,6 +950,117 @@ fn root_listing_fingerprint(files: &[RemoteFile]) -> BTreeSet<(String, String, O
         .collect()
 }
 
+/// What the sync states on this computer say about the remote's roots. Roots
+/// are uploaded after their packs, so a listing that omits one of them shows
+/// packs in use as garbage.
+#[derive(Default)]
+struct LocalRoots {
+    known: Vec<KnownRecord>,
+    /// Newest generation synced here, with the state directory that says so.
+    synced: Option<(u64, PathBuf)>,
+    unreadable: Vec<String>,
+}
+
+impl LocalRoots {
+    /// Reads `replica` and the states of all local replicas in `remote_dir`.
+    fn read(
+        remote: &Remote<'_>,
+        layout: &Layout,
+        remote_dir: &Path,
+        replica: Option<&RemoteState>,
+    ) -> Result<Self, RemoteError> {
+        let mut out = Self::default();
+        if let Some(state) = replica {
+            out.add(remote, layout, &state.record, state.dir())?;
+        }
+        for entry in std::fs::read_dir(remote_dir)? {
+            let entry = entry?;
+            let replica_dir = entry.file_name().to_str().and_then(unhex::<8>).is_some();
+            if !replica_dir || !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let dir = entry.path();
+            match StateRecord::read(&dir, remote.folder_id) {
+                Ok(Some(record)) => out.add(remote, layout, &record, &dir)?,
+                Ok(None) => {}
+                Err(error) => out.unreadable.push(format!(
+                    "cannot read the sync state of a local replica in {}: {error}",
+                    dir.display()
+                )),
+            }
+        }
+        Ok(out)
+    }
+
+    fn add(
+        &mut self,
+        remote: &Remote<'_>,
+        layout: &Layout,
+        record: &StateRecord,
+        dir: &Path,
+    ) -> Result<(), RemoteError> {
+        let other_store = record
+            .layout
+            .as_ref()
+            .is_some_and(|known| known.kdf_md5 != hex(&layout.kdf_md5));
+        if other_store {
+            return Ok(());
+        }
+        for found in known_records(remote, layout, record)? {
+            if self.known.iter().all(|known| known.id != found.id) {
+                self.known.push(found);
+            }
+        }
+        if let Some(synced) = &record.synced
+            && self
+                .synced
+                .as_ref()
+                .is_none_or(|(number, _)| synced.number > *number)
+        {
+            self.synced = Some((synced.number, dir.to_path_buf()));
+        }
+        Ok(())
+    }
+
+    /// Why `roots`, completed with every known record, is still older than a
+    /// generation this computer or an earlier GC has seen.
+    fn behind(&self, roots: &[RemoteFile], epochs: &RemoteEpochs) -> Option<String> {
+        let newest = newest_root_number(roots).unwrap_or(0);
+        let listed = match newest {
+            0 => "the remote lists no root record".to_string(),
+            newest => format!("the remote lists no root newer than generation {newest}"),
+        };
+        if let Some((number, dir)) = &self.synced
+            && *number > newest
+        {
+            return Some(format!(
+                "{listed}, but a replica on this computer synced generation {number}: the \
+                 listing may be behind. Push from the computer that holds the newest \
+                 generation, then retry. If that replica was given up, remove its sync state {}",
+                dir.display()
+            ));
+        }
+        epochs
+            .max_head
+            .filter(|number| *number > newest)
+            .map(|number| {
+                format!(
+                    "{listed}, but an earlier GC saw generation {number}: the listing may be \
+                 behind. Push from the computer that holds the newest generation, then retry"
+                )
+            })
+    }
+}
+
+fn newest_root_number(files: &[RemoteFile]) -> Option<u64> {
+    files
+        .iter()
+        .filter(|file| !file.is_folder())
+        .filter_map(|file| parse_root_record_name(&file.name))
+        .map(|(number, _)| number)
+        .max()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PackClass {
     FullyLive,
@@ -1013,6 +1128,9 @@ fn fire_after_epoch_upload_hook() {
 
 /// Runs a read-only dry-run preview or an epoch-fenced remote GC apply.
 ///
+/// `remote_dir` holds this computer's private state for the remote: GC's own
+/// in `gc/` and one directory per local replica.
+///
 /// `replica_state` is optional (provided when `--encrypted-dir` is passed) so
 /// deleted pack names can be pruned from the local replica's `pack-cache.json`.
 #[allow(clippy::too_many_arguments)]
@@ -1020,13 +1138,13 @@ pub(crate) fn run(
     remote: &Remote<'_>,
     store_key: &[u8; 32],
     expected_kdf_md5: &[u8; 16],
-    gc_dir: &Path,
+    remote_dir: &Path,
     local: Option<LocalHint<'_>>,
     replica_state: Option<&mut RemoteState>,
     options: GcOptions,
 ) -> Result<GcReport, RemoteError> {
     options.validate().map_err(RemoteError::Local)?;
-    let mut gc_state = GcState::open(gc_dir, remote.folder_id)?;
+    let mut gc_state = GcState::open(&remote_dir.join(GC_DIR), remote.folder_id)?;
 
     // Phase 1: Fresh Snapshot & Audit (read-only).
     let folder_listing = remote.provider.list(remote.folder_id)?;
@@ -1056,10 +1174,12 @@ pub(crate) fn run(
                 join_handle(epochs_h),
             )
         });
-    let roots_listing = roots_listing?;
+    let mut roots_listing = roots_listing?;
     let packs_listing = packs_listing?;
     let leases_listing = leases_listing?;
     let epoch_listings = epoch_listings?;
+    let local_roots = LocalRoots::read(remote, &layout, remote_dir, replica_state.as_deref())?;
+    add_unlisted_roots(remote, &layout, &mut roots_listing, &local_roots.known)?;
     let snapshot_root_ids = root_listing_fingerprint(&roots_listing);
 
     let mut epoch_cache = EpochSessionCache::new();
@@ -1102,6 +1222,10 @@ pub(crate) fn run(
         report.blockers.push(format_active_lease(peer));
     }
 
+    report
+        .blockers
+        .extend(local_roots.unreadable.iter().cloned());
+    let mut behind = local_roots.behind(&roots_listing, &epochs);
     let root_audit = audit_all_roots(remote, &roots_listing, store_key)?;
     for damaged in &root_audit.damaged {
         report.damaged_roots.push(damaged.clone());
@@ -1130,6 +1254,15 @@ pub(crate) fn run(
         .iter()
         .map(|file| file.size().unwrap_or(0))
         .sum();
+    let packs = report.total_packs + report.damaged_packs;
+    if behind.is_none() && packs > 0 && newest_root_number(&roots_listing).is_none() {
+        behind = Some(format!(
+            "the remote holds {packs} pack(s) but lists no root record: the listing may be \
+             behind, or a first push was interrupted. Finish it with `zdrive remote push`, \
+             then retry"
+        ));
+    }
+    report.blockers.extend(behind.clone());
 
     // Phase 2: Reachability & Classification (read-only).
     let mut reader = HybridObjectReader::new(remote, &index, store_key, local);
@@ -1473,9 +1606,11 @@ pub(crate) fn run(
                 "refusing remote GC on incomplete remote: {joined}"
             )));
         }
-        return Err(RemoteError::Integrity(format!(
-            "refusing remote GC: {joined}"
-        )));
+        let refusal = format!("refusing remote GC: {joined}");
+        return Err(match behind {
+            Some(_) => RemoteError::Conflict(refusal),
+            None => RemoteError::Integrity(refusal),
+        });
     }
 
     let repack_set: HashSet<usize> = repack_plan.candidate_pack_indices.iter().copied().collect();
@@ -1647,7 +1782,7 @@ pub(crate) fn run(
         )
     });
     let post_folder = post_folder?;
-    let post_roots = post_roots?;
+    let mut post_roots = post_roots?;
     let post_leases = post_leases?;
     let mut all_epoch_listings = post_known_epochs?;
     let mut post_epoch_folders = known_epoch_folders;
@@ -1710,13 +1845,28 @@ pub(crate) fn run(
         )));
     }
 
-    // F2: Exact root set unchanged since Phase 1 snapshot.
+    // F2: Exact root set unchanged since Phase 1 snapshot, and still no older
+    // than anything seen elsewhere. A listing may omit the same root twice.
+    let local_roots = LocalRoots::read(remote, &layout, remote_dir, replica_state.as_deref())?;
+    add_unlisted_roots(remote, &layout, &mut post_roots, &local_roots.known)?;
     if root_listing_fingerprint(&post_roots) != snapshot_root_ids {
         clear_pending_epoch(&mut gc_state)?;
         return Err(RemoteError::Conflict(
             "remote roots changed while fencing GC epoch; aborting before deleting anything"
                 .to_string(),
         ));
+    }
+
+    if let Some(reason) = local_roots
+        .unreadable
+        .first()
+        .cloned()
+        .or_else(|| local_roots.behind(&post_roots, &post_epochs))
+    {
+        clear_pending_epoch(&mut gc_state)?;
+        return Err(RemoteError::Conflict(format!(
+            "aborting before deleting anything: {reason}"
+        )));
     }
 
     // F3: No active writer leases appeared.

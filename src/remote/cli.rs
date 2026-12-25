@@ -1700,7 +1700,7 @@ pub(crate) fn gc_command(
     ] {
         ensure_private_dir(&dir).map_err(|error| error.to_string())?;
     }
-    let gc_dir = paths.remote_state(&name).join("gc");
+    let remote_dir = paths.remote_state(&name);
 
     let mut summary = if let Some(encrypted_dir) = &args.encrypted_dir {
         let expanded = crate::expand_home_from_env(encrypted_dir)?;
@@ -1726,14 +1726,21 @@ pub(crate) fn gc_command(
             name.as_str(),
             &remote,
             Some((base, &display, &state_dir)),
-            &gc_dir,
+            &remote_dir,
             &passphrase,
             options,
         )
         .map_err(|error| error.to_string())?
     } else {
-        execute_gc(name.as_str(), &remote, None, &gc_dir, &passphrase, options)
-            .map_err(|error| error.to_string())?
+        execute_gc(
+            name.as_str(),
+            &remote,
+            None,
+            &remote_dir,
+            &passphrase,
+            options,
+        )
+        .map_err(|error| error.to_string())?
     };
 
     summary.lines.insert(
@@ -1753,7 +1760,7 @@ pub(crate) fn execute_gc(
     remote_name: &str,
     remote: &Remote<'_>,
     local_store: Option<(&Path, &str, &Path)>,
-    gc_dir: &Path,
+    remote_dir: &Path,
     passphrase: &str,
     options: GcOptions,
 ) -> Result<Summary, RemoteError> {
@@ -1789,7 +1796,7 @@ pub(crate) fn execute_gc(
             remote,
             &key,
             &expected_kdf_md5,
-            gc_dir,
+            remote_dir,
             Some(LocalHint { base, pin: &pin }),
             Some(&mut replica_state),
             options,
@@ -1803,7 +1810,15 @@ pub(crate) fn execute_gc(
             RemoteError::Integrity(format!("the remote _kdf.json is unusable: {error}"))
         })?;
         let expected_kdf_md5 = super::md5_bytes(&remote_kdf.bytes);
-        gc::run(remote, &key, &expected_kdf_md5, gc_dir, None, None, options)?
+        gc::run(
+            remote,
+            &key,
+            &expected_kdf_md5,
+            remote_dir,
+            None,
+            None,
+            options,
+        )?
     };
     Ok(gc_summary(remote_name, &report, options))
 }

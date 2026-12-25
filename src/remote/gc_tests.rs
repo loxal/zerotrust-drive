@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use super::*;
 use crate::remote::TestDir;
@@ -11,11 +12,13 @@ use crate::remote::fake::{FakeDrive, Fault, Op, ROOT_ID};
 use crate::remote::format::{
     EPOCH_RECORD_FORMAT, EPOCH_RECORD_VERSION, EPOCHS_DIR, EpochRecord, derive_remote_epoch_key,
     encode_epoch_record, encode_pack_header, epoch_record_name, pack_name, parse_pack_name,
-    parse_root_record_name,
+    parse_root_record_name, root_record_name,
 };
 use crate::remote::gdrive::FOLDER_MIME;
 use crate::remote::lease;
-use crate::remote::provider::RemoteProvider;
+use crate::remote::provider::{
+    ProviderCapabilities, RemoteProvider, RetryPolicy, UploadCheckpoint,
+};
 use crate::remote::state::{PendingPushFence, PendingRoot, RemoteState};
 use crate::remote::sync::tests::{PASSPHRASE, Store, content, quiet};
 use crate::remote::sync::{self, PullOutcome, Remote};
@@ -28,14 +31,165 @@ enum Backend {
     YandexDisk(FakeYandexDisk),
 }
 
+/// Ids that listings omit until they are cleared, while reads by id still
+/// find them: a listing that has not caught up.
+#[derive(Clone, Default)]
+struct Unlisted(Arc<Mutex<HashSet<String>>>);
+
+impl Unlisted {
+    fn hide(&self, files: &[RemoteFile]) {
+        self.0
+            .lock()
+            .unwrap()
+            .extend(files.iter().map(|file| file.id.clone()));
+    }
+
+    fn clear(&self) {
+        self.0.lock().unwrap().clear();
+    }
+}
+
+struct LaggingProvider {
+    inner: Arc<dyn RemoteProvider>,
+    unlisted: Unlisted,
+    refuse_roots: Arc<AtomicBool>,
+    lose_root_replies: Arc<AtomicBool>,
+}
+
+impl RemoteProvider for LaggingProvider {
+    fn display_name(&self) -> &'static str {
+        self.inner.display_name()
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        self.inner.capabilities()
+    }
+
+    fn get(&self, id: &str) -> Result<RemoteFile, RemoteError> {
+        self.inner.get(id)
+    }
+
+    fn list(&self, parent: &str) -> Result<Vec<RemoteFile>, RemoteError> {
+        let mut files = self.inner.list(parent)?;
+        let unlisted = self.unlisted.0.lock().unwrap();
+        files.retain(|file| !unlisted.contains(&file.id));
+        Ok(files)
+    }
+
+    fn reserve_ids(&self, count: usize) -> Result<Vec<String>, RemoteError> {
+        self.inner.reserve_ids(count)
+    }
+
+    fn created_id(&self, parent: &str, name: &str, reserved: &str) -> Result<String, RemoteError> {
+        self.inner.created_id(parent, name, reserved)
+    }
+
+    fn create_folder(&self, parent: &str, name: &str, id: &str) -> Result<RemoteFile, RemoteError> {
+        self.inner.create_folder(parent, name, id)
+    }
+
+    fn upload_small(
+        &self,
+        parent: &str,
+        name: &str,
+        id: &str,
+        bytes: &[u8],
+        props: &BTreeMap<String, String>,
+    ) -> Result<RemoteFile, RemoteError> {
+        if self.refuse_roots.load(Ordering::SeqCst) && parse_root_record_name(name).is_some() {
+            return Err(RemoteError::Network("connection lost".to_string()));
+        }
+        let created = self.inner.upload_small(parent, name, id, bytes, props)?;
+        if self.lose_root_replies.load(Ordering::SeqCst) && parse_root_record_name(name).is_some() {
+            return Err(RemoteError::Network("connection lost".to_string()));
+        }
+        Ok(created)
+    }
+
+    fn upload_file(
+        &self,
+        parent: &str,
+        name: &str,
+        source: &Path,
+        checkpoint: &mut UploadCheckpoint,
+        persist: &mut dyn FnMut(&UploadCheckpoint) -> std::io::Result<()>,
+    ) -> Result<RemoteFile, RemoteError> {
+        self.inner
+            .upload_file(parent, name, source, checkpoint, persist)
+    }
+
+    fn download_range(&self, id: &str, offset: u64, len: u64) -> Result<Vec<u8>, RemoteError> {
+        self.inner.download_range(id, offset, len)
+    }
+
+    fn download_bytes(&self, file: &RemoteFile, max_len: u64) -> Result<Vec<u8>, RemoteError> {
+        self.inner.download_bytes(file, max_len)
+    }
+
+    fn download_to(&self, file: &RemoteFile, dest: &Path) -> Result<(), RemoteError> {
+        self.inner.download_to(file, dest)
+    }
+
+    fn set_properties(
+        &self,
+        id: &str,
+        props: &BTreeMap<String, String>,
+    ) -> Result<RemoteFile, RemoteError> {
+        self.inner.set_properties(id, props)
+    }
+
+    fn delete(&self, id: &str) -> Result<(), RemoteError> {
+        self.inner.delete(id)
+    }
+
+    fn delete_permanent(&self, id: &str) -> Result<(), RemoteError> {
+        self.inner.delete_permanent(id)
+    }
+
+    fn retry_policy(&self) -> RetryPolicy {
+        self.inner.retry_policy()
+    }
+}
+
 struct GcEnv {
     backend: Backend,
     provider: Arc<dyn RemoteProvider>,
+    unlisted: Unlisted,
+    /// Fails root uploads while set, like a push that loses its connection
+    /// after its packs.
+    refuse_roots: Arc<AtomicBool>,
+    /// Stores uploaded roots while set but loses the provider's reply.
+    lose_root_replies: Arc<AtomicBool>,
     folder: String,
-    gc_dir_root: TestDir,
+    remote_dir_root: TestDir,
 }
 
 impl GcEnv {
+    fn new(
+        backend: Backend,
+        client: impl RemoteProvider + 'static,
+        folder: String,
+        label: &str,
+    ) -> Self {
+        let unlisted = Unlisted::default();
+        let refuse_roots = Arc::new(AtomicBool::new(false));
+        let lose_root_replies = Arc::new(AtomicBool::new(false));
+        Self {
+            backend,
+            provider: Arc::new(LaggingProvider {
+                inner: Arc::new(client),
+                unlisted: unlisted.clone(),
+                refuse_roots: Arc::clone(&refuse_roots),
+                lose_root_replies: Arc::clone(&lose_root_replies),
+            }),
+            unlisted,
+            refuse_roots,
+            lose_root_replies,
+            folder,
+            remote_dir_root: TestDir::new(label),
+        }
+    }
+
     fn gdrive() -> Self {
         let fake = FakeDrive::start();
         let client = fake.client();
@@ -43,12 +197,7 @@ impl GcEnv {
             .create_folder(ROOT_ID, "ZeroTrust Drive", "gc-root-folder")
             .unwrap()
             .id;
-        Self {
-            backend: Backend::GoogleDrive(fake),
-            provider: Arc::new(client),
-            folder,
-            gc_dir_root: TestDir::new("gc-env-gd"),
-        }
+        Self::new(Backend::GoogleDrive(fake), client, folder, "gc-env-gd")
     }
 
     fn yandex() -> Self {
@@ -56,12 +205,7 @@ impl GcEnv {
         let client = fake.client();
         let folder = "disk:/ZeroTrust Drive".to_string();
         client.resolve_folder_path(&folder).unwrap();
-        Self {
-            backend: Backend::YandexDisk(fake),
-            provider: Arc::new(client),
-            folder,
-            gc_dir_root: TestDir::new("gc-env-yd"),
-        }
+        Self::new(Backend::YandexDisk(fake), client, folder, "gc-env-yd")
     }
 
     fn remote(&self) -> Remote<'_> {
@@ -72,8 +216,8 @@ impl GcEnv {
         }
     }
 
-    fn gc_dir(&self) -> PathBuf {
-        self.gc_dir_root.path().join("gc")
+    fn remote_dir(&self) -> PathBuf {
+        self.remote_dir_root.path().to_path_buf()
     }
 
     fn push(&self, store: &Store) -> Result<sync::PushReport, RemoteError> {
@@ -135,6 +279,85 @@ impl GcEnv {
         epochs_folders(&listing)
     }
 
+    fn newest_root(&self) -> RemoteFile {
+        self.list_roots()
+            .into_iter()
+            .max_by_key(|file| parse_root_record_name(&file.name).unwrap().0)
+            .unwrap()
+    }
+
+    /// Files the sync state of `store` where this computer keeps the states
+    /// of its replicas, next to the GC state.
+    fn remember(&self, store: &Store) -> PathBuf {
+        let dir = self.remote_dir_root.path().join("00112233aabbccdd");
+        let mut sibling = RemoteState::open(&dir, &self.folder).unwrap();
+        sibling.record = store.state(&self.folder).record.clone();
+        sibling.save().unwrap();
+        dir.join("state.json")
+    }
+
+    /// Between the next push's root upload and its confirmation, deletes
+    /// `packs` and publishes the epoch record of the GC that did so.
+    fn publish_epoch_before_confirm(&self, store: &Store, epoch: u64, packs: Vec<RemoteFile>) {
+        sync::set_after_publish_before_confirm_hook(self.gc_of_packs(store, epoch, packs));
+    }
+
+    /// Deletes `packs` and publishes the epoch record of the GC that did so.
+    fn gc_of_packs(
+        &self,
+        store: &Store,
+        epoch: u64,
+        packs: Vec<RemoteFile>,
+    ) -> impl FnOnce() + Send + use<> {
+        let provider = Arc::clone(&self.provider);
+        let folder = self.folder.clone();
+        let key = derive_remote_epoch_key(&store.key);
+        let record = EpochRecord {
+            format: EPOCH_RECORD_FORMAT.to_string(),
+            version: EPOCH_RECORD_VERSION,
+            epoch,
+            record_id: [epoch as u8; 16],
+            previous_epoch: epoch - 1,
+            kdf_md5: md5_bytes(&store.kdf_bytes),
+            actor_id: [0xa0; 16],
+            created_unix_seconds: lease::unix_now(),
+            head_number: Some(1),
+            head_generation: Some(ObjectRef::from_parts([1; 16], [2; 32])),
+            retained_floor_number: Some(1),
+            retained_floor_generation: Some(ObjectRef::from_parts([1; 16], [2; 32])),
+            planned_delete_packs: packs.len() as u64,
+            planned_delete_roots: 0,
+        };
+        move || {
+            let epochs = match epochs_folders(&provider.list(&folder).unwrap()).pop() {
+                Some(folder) => folder,
+                None => {
+                    let id = provider.reserve_ids(1).unwrap().remove(0);
+                    provider.create_folder(&folder, EPOCHS_DIR, &id).unwrap()
+                }
+            };
+            provider
+                .upload_small(
+                    &epochs.id,
+                    &epoch_record_name(epoch, &record.record_id),
+                    &provider.reserve_ids(1).unwrap().remove(0),
+                    &encode_epoch_record(&key, &record).unwrap(),
+                    &BTreeMap::new(),
+                )
+                .unwrap();
+            for pack in packs {
+                provider.delete(&pack.id).unwrap();
+            }
+        }
+    }
+
+    fn assert_intact(&self, store: &Store, label: &str) {
+        let report = self.verify(store, true);
+        assert!(report.problems.is_empty(), "{label}: {:?}", report.problems);
+        let fresh = self.bootstrap(&format!("{label}-fresh"), store.key);
+        assert_eq!(fresh.contents(), store.contents());
+    }
+
     /// Uploads a valid, immutable, completely unreferenced `.zpk` pack directly
     /// into `packs/` to simulate a failed or aborted push that never wrote a root.
     fn upload_orphan_pack(&self, seed: u8, payload_len: usize) -> RemoteFile {
@@ -167,7 +390,7 @@ impl GcEnv {
                 &self.remote(),
                 &store.key,
                 &kdf_md5,
-                &self.gc_dir(),
+                &self.remote_dir(),
                 Some(LocalHint {
                     base: &store.base,
                     pin: &store.pin,
@@ -180,7 +403,7 @@ impl GcEnv {
                 &self.remote(),
                 &store.key,
                 &kdf_md5,
-                &self.gc_dir(),
+                &self.remote_dir(),
                 None,
                 None,
                 options,
@@ -442,6 +665,8 @@ fn origin_checkpoint_default_preserves_lagging_replicas_and_prune_reclaims_pre_c
         replica_a.write("gen8.txt", content(8, 2048));
         assert_eq!(env.push(&replica_a).unwrap().number, 8);
         let orphan = env.upload_orphan_pack(0xde, 1024);
+        // A replica here that last synced a pruned generation is no obstacle.
+        env.remember(&lagging_after_prune);
         let gc2 = env.run_gc(&replica_a, false, apply_opts()).unwrap();
         assert!(gc2.healthy);
         assert_eq!(gc2.published_epoch, Some(2));
@@ -565,7 +790,7 @@ fn concurrent_pusher_pre_publish_epoch_fence_aborts_and_retries_cleanly() {
         let folder_clone = env.folder.clone();
         let key_copy = store.key;
         let kdf_md5 = md5_bytes(&store.kdf_bytes);
-        let gc_dir = env.gc_dir();
+        let remote_dir = env.remote_dir();
         sync::set_before_pre_publish_hook(move || {
             let remote = Remote {
                 provider: provider_clone.as_ref(),
@@ -576,7 +801,7 @@ fn concurrent_pusher_pre_publish_epoch_fence_aborts_and_retries_cleanly() {
                 &remote,
                 &key_copy,
                 &kdf_md5,
-                &gc_dir,
+                &remote_dir,
                 None,
                 None,
                 apply_opts(),
@@ -686,30 +911,163 @@ fn concurrent_pusher_post_publish_epoch_fence_retracts_root_and_retries() {
 
 #[test]
 fn crash_between_publish_root_and_confirm_root_during_gc_self_heals_missing_objects() {
+    self_heals_a_push_overtaken_by_gc("retry", |_, _| {});
+}
+
+#[test]
+fn a_push_overtaken_by_gc_self_heals_after_a_later_commit() {
+    self_heals_a_push_overtaken_by_gc("commit", |_, store| {
+        store.write("after.txt", content(12, 4096));
+    });
+}
+
+#[test]
+fn a_push_overtaken_by_gc_self_heals_after_a_pull() {
+    self_heals_a_push_overtaken_by_gc("pull", |env, store| {
+        env.pull(store).unwrap();
+    });
+}
+
+/// The next push had replaced the fence and then failed to upload its root.
+#[test]
+fn a_push_overtaken_by_gc_self_heals_after_the_next_push_failed_too() {
+    self_heals_a_push_overtaken_by_gc("failed", |env, store| {
+        store.write("after.txt", content(12, 4096));
+        let fence = PendingPushFence::new(
+            root_record_name(3, &[0x5a; 16]),
+            env.provider.reserve_ids(1).unwrap().remove(0),
+            0,
+        );
+        store.state(&env.folder).save_push_fence(&fence).unwrap();
+    });
+}
+
+#[test]
+fn a_push_overtaken_by_gc_self_heals_below_a_new_checkpoint() {
+    self_heals_a_push_overtaken_by_gc("checkpoint", |env, store| {
+        env.pull(store).unwrap();
+        compact(store);
+    });
+}
+
+#[test]
+fn a_push_overtaken_by_gc_self_heals_below_commits_and_a_new_checkpoint() {
+    self_heals_a_push_overtaken_by_gc("commits-checkpoint", |_, store| {
+        store.write("third.txt", content(12, 4096));
+        store.write("third.txt", content(13, 4096));
+        compact(store);
+    });
+}
+
+/// The root itself is above the checkpoint; older roots still need the
+/// generations below it.
+#[test]
+fn an_overtaken_push_of_a_checkpoint_repairs_the_history_below_it() {
+    self_heals(
+        "pushed-checkpoint",
+        |store| {
+            store.write("healed.txt", content(9, 4096));
+            store.write("healed.txt", content(10, 4096));
+            compact(store);
+        },
+        |_, _| {},
+        true,
+    );
+}
+
+#[test]
+fn a_repair_stops_at_history_that_local_gc_removed() {
+    self_heals(
+        "removed-history",
+        |store| store.write("healed.txt", content(9, 4096)),
+        |env, store| {
+            env.pull(store).unwrap();
+            compact_keeping(store, 0);
+            let plan = crate::v2::gc_preview(&store.base, PASSPHRASE).unwrap();
+            crate::v2::gc_quarantine(&store.base, PASSPHRASE, &plan.plan_id.unwrap()).unwrap();
+        },
+        false,
+    );
+}
+
+/// The unconfirmed root is not this push's own, so it stays, and the unmount
+/// must not take it for a finished upload.
+#[test]
+fn a_repair_overtaken_by_another_gc_keeps_the_root_and_is_repeated() {
+    self_heals_a_push_overtaken_by_gc("repeated", |env, store| {
+        env.pull(store).unwrap();
+        let roots = env.list_roots().len();
+        let packs: HashSet<String> = env.list_packs().into_iter().map(|p| p.id).collect();
+        env.publish_epoch_before_confirm(store, 2, Vec::new());
+        let error = env.push(store).unwrap_err();
+        assert!(matches!(error, RemoteError::Conflict(_)), "{error}");
+        assert_eq!(env.list_roots().len(), roots);
+        let state = store.state(&env.folder);
+        assert_eq!(sync::synced_head(&store.local(), &state).unwrap(), None);
+        for pack in env.list_packs() {
+            if !packs.contains(&pack.id) {
+                env.provider.delete(&pack.id).unwrap();
+            }
+        }
+    });
+}
+
+fn compact(store: &mut Store) {
+    compact_keeping(store, 5);
+}
+
+fn compact_keeping(store: &mut Store, keep_generations: u64) {
+    let report = crate::v2::compact_v2(
+        &store.base,
+        PASSPHRASE,
+        crate::v2::CompactOptions {
+            keep_generations,
+            evidence_only: false,
+            allow_behind_remote: true,
+        },
+    )
+    .unwrap();
+    assert!(report.checkpoint_created);
+    store.reload();
+}
+
+fn self_heals_a_push_overtaken_by_gc(case: &str, before_retry: impl Fn(&GcEnv, &mut Store)) {
+    let change = |store: &mut Store| store.write("healed.txt", content(9, 4096));
+    self_heals(case, change, before_retry, true);
+}
+
+fn self_heals(
+    case: &str,
+    change: impl Fn(&mut Store),
+    before_retry: impl Fn(&GcEnv, &mut Store),
+    history_kept: bool,
+) {
     both_backends(|env, label| {
+        let label = &format!("{case}-{label}");
         let mut store = Store::origin(&format!("gc-crash-fence-{label}"));
         env.push(&store).unwrap();
+        let mut lagging = env.bootstrap(&format!("gc-crash-fence-lagging-{label}"), store.key);
 
-        // Advance local store to gen 2 and push it, then simulate that gen 2's
-        // push crashed BEFORE `confirm_root` while GC bumped epoch 0 -> 1 and
-        // deleted gen 2's newly uploaded pack!
-        store.write("healed.txt", content(9, 4096));
+        // Advance the local store and push it, then simulate that this push
+        // crashed BEFORE `confirm_root` while GC bumped epoch 0 -> 1 and
+        // deleted its newly uploaded pack!
+        change(&mut store);
         let packs_gen1: HashSet<String> = env.list_packs().into_iter().map(|p| p.id).collect();
         env.push(&store).unwrap();
 
-        let root_gen2 = env
+        let new_root = env
             .list_roots()
             .into_iter()
-            .find(|r| parse_root_record_name(&r.name).unwrap().0 == 2)
+            .find(|r| parse_root_record_name(&r.name).unwrap().0 == store.head.number)
             .unwrap();
-        let gen2_packs: Vec<RemoteFile> = env
+        let new_packs: Vec<RemoteFile> = env
             .list_packs()
             .into_iter()
             .filter(|p| !packs_gen1.contains(&p.id))
             .collect();
-        assert!(!gen2_packs.is_empty());
-        // Delete gen 2's pack(s) to simulate a pack deleted by GC across the crash window.
-        for p in &gen2_packs {
+        assert!(!new_packs.is_empty());
+        // Simulate packs deleted by GC across the crash window.
+        for p in &new_packs {
             env.provider.delete(&p.id).unwrap();
         }
         // Write an authenticated epoch 1 record.
@@ -733,7 +1091,7 @@ fn crash_between_publish_root_and_confirm_root_during_gc_self_heals_missing_obje
             head_generation: Some(ObjectRef::from_parts([1; 16], [2; 32])),
             retained_floor_number: Some(1),
             retained_floor_generation: Some(ObjectRef::from_parts([1; 16], [2; 32])),
-            planned_delete_packs: gen2_packs.len() as u64,
+            planned_delete_packs: new_packs.len() as u64,
             planned_delete_roots: 0,
         };
         let ct = encode_epoch_record(&derive_remote_epoch_key(&store.key), &rec).unwrap();
@@ -752,18 +1110,20 @@ fn crash_between_publish_root_and_confirm_root_during_gc_self_heals_missing_obje
         {
             let mut state = store.state(&env.folder);
             state.record.pending_root = Some(PendingRoot {
-                name: root_gen2.name.clone(),
-                file_id: root_gen2.id.clone(),
+                name: new_root.name.clone(),
+                file_id: new_root.id.clone(),
             });
             state.save().unwrap();
             state
                 .save_push_fence(&PendingPushFence::new(
-                    root_gen2.name.clone(),
-                    root_gen2.id.clone(),
+                    new_root.name.clone(),
+                    new_root.id.clone(),
                     0,
                 ))
                 .unwrap();
         }
+
+        before_retry(&env, &mut store);
 
         // Restarted push MUST NOT return UpToDate — it repairs the missing objects!
         let repaired = env.push(&store).unwrap();
@@ -788,6 +1148,14 @@ fn crash_between_publish_root_and_confirm_root_during_gc_self_heals_missing_obje
         assert!(verify.problems.is_empty(), "{label}: {:?}", verify.problems);
         let fresh = env.bootstrap(&format!("gc-crash-fence-fresh-{label}"), store.key);
         assert_eq!(fresh.contents(), store.contents());
+        if !history_kept {
+            return;
+        }
+        env.pull(&mut lagging)
+            .unwrap_or_else(|error| panic!("{label}: a replica behind the repair: {error}"));
+        assert_eq!(lagging.contents(), store.contents());
+        let gc = env.run_gc(&store, false, GcOptions::default()).unwrap();
+        assert!(gc.healthy, "{label}: {gc:?}");
     });
 }
 
@@ -1199,4 +1567,362 @@ fn mid_delete_faults_in_phase_6a_and_6b_preserve_integrity_and_recover() {
         let fresh = env.bootstrap(&format!("gc-fault-6-fresh-{label}"), store.key);
         assert_eq!(fresh.contents(), store.contents());
     });
+}
+
+/// Two generations on the remote; every listing omits the newest root.
+fn with_newest_root_unlisted(env: &GcEnv, label: &str) -> Store {
+    let mut store = Store::origin(label);
+    env.push(&store).unwrap();
+    store.write("newest.bin", content(9, 40_000));
+    env.push(&store).unwrap();
+    env.unlisted.hide(&[env.newest_root()]);
+    store
+}
+
+#[test]
+fn a_root_this_replica_synced_counts_when_the_listing_omits_it() {
+    both_backends(|env, label| {
+        let mut store = with_newest_root_unlisted(&env, &format!("gc-lag-hint-{label}"));
+        let packs = env.list_packs().len();
+        let report = env.run_gc(&store, true, apply_opts()).unwrap();
+        assert_eq!(report.head_number, Some(store.head.number), "{label}");
+        assert_eq!(report.deleted_packs, 0, "{label}");
+        assert_eq!(env.list_packs().len(), packs, "{label}");
+
+        // Real garbage is still collected.
+        let orphan = env.upload_orphan_pack(0x21, 2048);
+        let report = env.run_gc(&store, true, apply_opts()).unwrap();
+        assert_eq!(report.deleted_packs, 1, "{label}");
+        assert!(!env.list_packs().iter().any(|pack| pack.id == orphan.id));
+
+        env.unlisted.clear();
+        env.assert_intact(&store, &format!("gc-lag-hint-{label}"));
+        store.write("after.txt", content(10, 100));
+        assert!(!env.push(&store).unwrap().up_to_date);
+        env.assert_intact(&store, &format!("gc-lag-hint-after-{label}"));
+    });
+}
+
+#[test]
+fn a_root_another_local_replica_synced_counts_when_the_listing_omits_it() {
+    both_backends(|env, label| {
+        let store = with_newest_root_unlisted(&env, &format!("gc-lag-sibling-{label}"));
+        env.remember(&store);
+        let packs = env.list_packs().len();
+        let preview = env.run_gc(&store, false, GcOptions::default()).unwrap();
+        assert_eq!(preview.zero_live_packs, 0, "{label}");
+        let report = env.run_gc(&store, false, apply_opts()).unwrap();
+        assert_eq!(report.head_number, Some(store.head.number), "{label}");
+        assert_eq!(report.deleted_packs, 0, "{label}");
+        assert_eq!(env.list_packs().len(), packs, "{label}");
+        env.unlisted.clear();
+        env.assert_intact(&store, &format!("gc-lag-sibling-{label}"));
+    });
+}
+
+#[test]
+fn a_root_synced_while_gc_fences_stops_it_when_the_listing_omits_it() {
+    both_backends(|env, label| {
+        let store = with_newest_root_unlisted(&env, &format!("gc-lag-fence-{label}"));
+        let packs = env.list_packs().len();
+        let dir = env.remote_dir_root.path().join("00112233aabbccdd");
+        let folder = env.folder.clone();
+        let record = store.state(&env.folder).record.clone();
+        set_after_epoch_upload_hook(move || {
+            let mut sibling = RemoteState::open(&dir, &folder).unwrap();
+            sibling.record = record;
+            sibling.save().unwrap();
+        });
+        let error = env.run_gc(&store, false, apply_opts()).unwrap_err();
+        assert!(
+            matches!(error, RemoteError::Conflict(_)),
+            "{label}: {error}"
+        );
+        assert_eq!(env.list_packs().len(), packs, "{label}");
+        env.unlisted.clear();
+        env.assert_intact(&store, &format!("gc-lag-fence-{label}"));
+        env.run_gc(&store, false, apply_opts()).unwrap();
+        env.assert_intact(&store, &format!("gc-lag-fence-again-{label}"));
+    });
+}
+
+#[test]
+fn gc_refuses_a_listing_older_than_an_earlier_gc_saw() {
+    both_backends(|env, label| {
+        let mut store = Store::origin(&format!("gc-lag-epoch-{label}"));
+        env.push(&store).unwrap();
+        store.write("newest.bin", content(9, 40_000));
+        env.push(&store).unwrap();
+        env.upload_orphan_pack(0x31, 2048);
+        let first = env.run_gc(&store, false, apply_opts()).unwrap();
+        assert_eq!(first.published_epoch, Some(1), "{label}");
+
+        env.unlisted.hide(&[env.newest_root()]);
+        let packs = env.list_packs().len();
+        let preview = env.run_gc(&store, false, GcOptions::default()).unwrap();
+        assert!(!preview.healthy, "{label}: {preview:?}");
+        let error = env.run_gc(&store, false, apply_opts()).unwrap_err();
+        assert!(
+            matches!(&error, RemoteError::Conflict(detail) if detail.contains("generation 2")),
+            "{label}: {error}"
+        );
+        assert_eq!(env.list_packs().len(), packs, "{label}");
+        env.unlisted.clear();
+        env.assert_intact(&store, &format!("gc-lag-epoch-{label}"));
+        assert!(env.run_gc(&store, false, apply_opts()).is_ok(), "{label}");
+    });
+}
+
+#[test]
+fn packs_without_a_listed_root_are_kept() {
+    both_backends(|env, label| {
+        let store = Store::origin(&format!("gc-no-root-{label}"));
+        env.push(&store).unwrap();
+        env.unlisted.hide(&env.list_roots());
+        let packs = env.list_packs().len();
+        let preview = env.run_gc(&store, false, GcOptions::default()).unwrap();
+        assert!(!preview.healthy, "{label}: {preview:?}");
+        let error = env.run_gc(&store, false, apply_opts()).unwrap_err();
+        assert!(
+            matches!(error, RemoteError::Conflict(_)),
+            "{label}: {error}"
+        );
+        assert_eq!(env.list_packs().len(), packs, "{label}");
+        assert!(env.epochs_folders().is_empty(), "{label}");
+        env.unlisted.clear();
+        env.assert_intact(&store, &format!("gc-no-root-{label}"));
+    });
+}
+
+#[test]
+fn a_push_that_lost_its_root_upload_is_finished_before_gc_runs() {
+    both_backends(|env, label| {
+        let store = Store::origin(&format!("gc-aborted-first-{label}"));
+        env.refuse_roots.store(true, Ordering::SeqCst);
+        let lost = env.push(&store).unwrap_err();
+        assert!(matches!(lost, RemoteError::Network(_)), "{label}: {lost}");
+        let packs = env.list_packs().len();
+        assert!(packs > 0, "{label}");
+        env.remember(&store);
+        let error = env.run_gc(&store, false, apply_opts()).unwrap_err();
+        assert!(
+            matches!(error, RemoteError::Conflict(_)),
+            "{label}: {error}"
+        );
+        assert_eq!(env.list_packs().len(), packs, "{label}");
+
+        env.refuse_roots.store(false, Ordering::SeqCst);
+        assert!(!env.push(&store).unwrap().up_to_date, "{label}");
+        env.remember(&store);
+        let report = env.run_gc(&store, false, apply_opts()).unwrap();
+        assert_eq!(report.deleted_packs, 0, "{label}");
+        env.assert_intact(&store, &format!("gc-aborted-first-{label}"));
+    });
+}
+
+#[test]
+fn a_push_that_lost_its_root_upload_is_finished_by_the_next_one() {
+    both_backends(|env, label| {
+        let mut store = Store::origin(&format!("push-aborted-{label}"));
+        env.push(&store).unwrap();
+        store.write("later.txt", content(11, 5_000));
+        env.refuse_roots.store(true, Ordering::SeqCst);
+        env.push(&store).unwrap_err();
+        env.refuse_roots.store(false, Ordering::SeqCst);
+        let retried = env.push(&store);
+        assert!(
+            matches!(&retried, Ok(report) if !report.up_to_date),
+            "{label}: {retried:?}"
+        );
+        env.assert_intact(&store, &format!("push-aborted-{label}"));
+    });
+}
+
+#[test]
+fn an_unconfirmed_root_counts_after_the_next_push_failed_too() {
+    for with_local_hint in [true, false] {
+        both_backends(|env, label| {
+            let label = &format!("unconfirmed-{with_local_hint}-{label}");
+            let mut store = Store::origin(label);
+            env.push(&store).unwrap();
+            env.remember(&store);
+            let first: HashSet<String> = env.list_packs().into_iter().map(|p| p.id).collect();
+            store.write("second.txt", content(13, 5_000));
+            env.lose_root_replies.store(true, Ordering::SeqCst);
+            env.push(&store).unwrap_err();
+            env.lose_root_replies.store(false, Ordering::SeqCst);
+            let published = env.newest_root();
+            let second: Vec<RemoteFile> = env
+                .list_packs()
+                .into_iter()
+                .filter(|pack| !first.contains(&pack.id))
+                .collect();
+            assert!(!second.is_empty(), "{label}");
+
+            store.write("third.txt", content(14, 5_000));
+            env.refuse_roots.store(true, Ordering::SeqCst);
+            env.push(&store).unwrap_err();
+            env.refuse_roots.store(false, Ordering::SeqCst);
+
+            env.remember(&store);
+            env.unlisted.hide(std::slice::from_ref(&published));
+            env.run_gc(&store, with_local_hint, apply_opts()).unwrap();
+            for pack in &second {
+                assert!(env.provider.get(&pack.id).is_ok(), "{label}: {}", pack.name);
+            }
+            env.unlisted.clear();
+            env.push(&store).unwrap();
+            env.assert_intact(&store, label);
+        });
+    }
+}
+
+#[test]
+fn a_retracted_push_still_repairs_the_unconfirmed_root_below_it() {
+    both_backends(|env, label| {
+        let mut store = Store::origin(&format!("gc-retract-below-{label}"));
+        env.push(&store).unwrap();
+        let first: HashSet<String> = env.list_packs().into_iter().map(|p| p.id).collect();
+        store.write("second.txt", content(13, 5_000));
+        env.lose_root_replies.store(true, Ordering::SeqCst);
+        env.push(&store).unwrap_err();
+        env.lose_root_replies.store(false, Ordering::SeqCst);
+        let mut second = env.list_packs();
+        second.retain(|pack| !first.contains(&pack.id));
+        assert!(!second.is_empty(), "{label}");
+
+        store.write("third.txt", content(14, 5_000));
+        env.publish_epoch_before_confirm(&store, 1, second);
+        let error = env.push(&store).unwrap_err();
+        assert!(
+            matches!(&error, RemoteError::Conflict(detail) if detail.contains("retracted")),
+            "{label}: {error}"
+        );
+        env.push(&store).unwrap();
+        env.assert_intact(&store, label);
+    });
+}
+
+/// The computer that built on the unconfirmed root did not upload what the
+/// GC had deleted below it, so the one that still knows has to.
+#[test]
+fn an_unconfirmed_root_is_repaired_below_another_computers_newer_root() {
+    both_backends(|env, label| {
+        let mut store = Store::origin(&format!("gc-below-other-{label}"));
+        env.push(&store).unwrap();
+        let first: HashSet<String> = env.list_packs().into_iter().map(|p| p.id).collect();
+        store.write("second.txt", content(13, 5_000));
+        env.lose_root_replies.store(true, Ordering::SeqCst);
+        env.push(&store).unwrap_err();
+        env.lose_root_replies.store(false, Ordering::SeqCst);
+
+        let mut other = env.bootstrap(&format!("gc-below-other-b-{label}"), store.key);
+        let mut second = env.list_packs();
+        second.retain(|pack| !first.contains(&pack.id));
+        assert!(!second.is_empty(), "{label}");
+        env.gc_of_packs(&store, 1, second)();
+        other.write("third.txt", content(14, 5_000));
+        env.push(&other).unwrap();
+
+        env.pull(&mut store).unwrap();
+        assert_eq!(store.contents(), other.contents(), "{label}");
+        assert!(!env.verify(&store, true).problems.is_empty(), "{label}");
+        let repaired = env.push(&store).unwrap();
+        assert!(!repaired.up_to_date, "{label}");
+        env.assert_intact(&store, label);
+        assert!(env.push(&store).unwrap().up_to_date, "{label}");
+    });
+}
+
+#[test]
+fn a_synced_generation_missing_from_the_remote_stops_gc_until_it_is_pushed_again() {
+    both_backends(|env, label| {
+        let mut store = Store::origin(&format!("gc-gone-{label}"));
+        env.push(&store).unwrap();
+        store.write("newest.bin", content(9, 40_000));
+        env.push(&store).unwrap();
+        let state_file = env.remember(&store);
+        env.provider
+            .delete_permanent(&env.newest_root().id)
+            .unwrap();
+        let packs = env.list_packs().len();
+        let state_dir = state_file.parent().unwrap().display().to_string();
+        let error = env.run_gc(&store, false, apply_opts()).unwrap_err();
+        assert!(
+            matches!(&error, RemoteError::Conflict(detail)
+                if detail.contains("generation 2") && detail.contains(&state_dir)),
+            "{label}: {error}"
+        );
+        assert_eq!(env.list_packs().len(), packs, "{label}");
+
+        assert_eq!(env.push(&store).unwrap().number, 2, "{label}");
+        let report = env.run_gc(&store, false, apply_opts()).unwrap();
+        assert_eq!(report.deleted_packs, 0, "{label}");
+        env.assert_intact(&store, &format!("gc-gone-{label}"));
+    });
+}
+
+#[test]
+fn gc_of_a_remote_without_data_does_nothing_unless_a_replica_synced_it() {
+    both_backends(|env, label| {
+        let store = Store::origin(&format!("gc-empty-{label}"));
+        env.push(&store).unwrap();
+        for file in env.list_roots().iter().chain(&env.list_packs()) {
+            env.provider.delete_permanent(&file.id).unwrap();
+        }
+        let report = env.run_gc(&store, false, apply_opts()).unwrap();
+        assert!(report.healthy, "{label}: {report:?}");
+        assert_eq!(report.published_epoch, None, "{label}");
+
+        env.remember(&store);
+        let error = env.run_gc(&store, false, apply_opts()).unwrap_err();
+        assert!(
+            matches!(error, RemoteError::Conflict(_)),
+            "{label}: {error}"
+        );
+    });
+}
+
+#[test]
+fn only_readable_states_of_the_same_store_speak_for_the_remote() {
+    let env = GcEnv::gdrive();
+    let store = Store::origin("gc-siblings");
+    env.push(&store).unwrap();
+    let state_file = env.remember(&store);
+    let same_store = std::fs::read_to_string(&state_file).unwrap();
+    let newer = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut state: serde_json::Value = serde_json::from_str(&same_store).unwrap();
+        state["synced"]["number"] = 99.into();
+        edit(&mut state);
+        std::fs::write(&state_file, state.to_string()).unwrap();
+    };
+
+    newer(&|_| {});
+    let error = env.run_gc(&store, false, apply_opts()).unwrap_err();
+    assert!(
+        matches!(&error, RemoteError::Conflict(detail) if detail.contains("generation 99")),
+        "{error}"
+    );
+    newer(&|state| state["layout"]["kdf_md5"] = "0".repeat(32).into());
+    assert!(env.run_gc(&store, false, apply_opts()).unwrap().healthy);
+    newer(&|state| state["folder_id"] = "another-folder".into());
+    assert!(env.run_gc(&store, false, apply_opts()).unwrap().healthy);
+
+    std::fs::write(&state_file, "{").unwrap();
+    env.upload_orphan_pack(0x41, 2048);
+    let packs = env.list_packs().len();
+    for with_local_hint in [false, true] {
+        let preview = env
+            .run_gc(&store, with_local_hint, GcOptions::default())
+            .unwrap();
+        assert!(!preview.healthy, "{preview:?}");
+        let error = env
+            .run_gc(&store, with_local_hint, apply_opts())
+            .unwrap_err();
+        assert!(
+            error.to_string().contains(state_file.to_str().unwrap()),
+            "{error}"
+        );
+    }
+    assert_eq!(env.list_packs().len(), packs);
 }

@@ -235,9 +235,9 @@ impl CycleRecorder {
             Err(message) => {
                 self.consecutive_failures = self.consecutive_failures.saturating_add(1);
                 let (held_deletions, held_reason, held_local_removals, held_local_reason, rerun) =
-                    self.last.as_ref().map_or_else(
-                        || (0, None, 0, None, None),
-                        |previous| {
+                    self.last
+                        .as_ref()
+                        .map_or((0, None, 0, None, None), |previous| {
                             (
                                 previous.held_deletions,
                                 previous.held_reason.clone(),
@@ -245,8 +245,7 @@ impl CycleRecorder {
                                 previous.held_local_reason.clone(),
                                 previous.rerun.clone(),
                             )
-                        },
-                    );
+                        });
                 CycleRecord {
                     at: crate::remote::lease::unix_now(),
                     ok: false,
