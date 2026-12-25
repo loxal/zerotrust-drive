@@ -257,18 +257,22 @@ pub(crate) fn read_range(
     result
         .try_reserve_exact(len)
         .map_err(|_| std::io::Error::from_raw_os_error(libc::ENOMEM))?;
-    result.resize(len, 0);
 
     let mut done = 0;
     while done < len {
         let position = offset + done as u64;
         let within = (position % CHUNK) as usize;
         let take = (CHUNK_SIZE - within).min(len - done);
+        let mut copied = 0;
         if let Some(bytes) = load_chunk(objects, content, position / CHUNK, cache)?
             && let Some(stored) = bytes.get(within..)
         {
             let stored = &stored[..stored.len().min(take)];
-            result[done..done + stored.len()].copy_from_slice(stored);
+            result.extend_from_slice(stored);
+            copied = stored.len();
+        }
+        if copied < take {
+            result.resize(result.len() + (take - copied), 0);
         }
         done += take;
     }

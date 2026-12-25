@@ -761,3 +761,29 @@ fn bench_sequential_read_256mib() {
     let cached = measure(Some(&ReadCache::default()));
     eprintln!("256 MiB in 128 KiB steps: uncached {uncached:.1} ms, cached {cached:.1} ms");
 }
+
+#[test]
+fn read_range_fills_only_uncovered_sparse_and_tail_bytes_with_zeros() {
+    let store = Store::new("read-range-sparse");
+
+    // Inline bytes followed by logical zeros.
+    let (inline, inline_size) = store.create(0, b"hi");
+    let inline = store.truncate((&inline, inline_size), 10);
+    assert_eq!(store.read((&inline, 10), 0, 10), b"hi\0\0\0\0\0\0\0\0");
+    assert_eq!(store.read((&inline, 10), 1, 5), b"i\0\0\0\0");
+    assert_eq!(store.read((&inline, 10), 4, 4), b"\0\0\0\0");
+    assert_eq!(store.read((&inline, 10), 10, 4), b"");
+
+    // Multi-chunk layout: chunk 0 has short stored tail ("abc"), chunk 1 is a hole,
+    // chunk 2 starts with "xyz" and has trailing zeros.
+    let size = 2 * CHUNK + 16;
+    let updates = vec![update(0, b"abc"), update(2, b"xyz")];
+    let content = store.write_chunks((&FileContent::Zeros, 0), size, None, updates);
+    assert_eq!(store.read((&content, size), 0, 6), b"abc\0\0\0");
+    assert_eq!(store.read((&content, size), 10, 6), b"\0\0\0\0\0\0");
+    let across = store.read((&content, size), 2, CHUNK as usize * 2 + 4);
+    assert_eq!(across.len(), CHUNK as usize * 2 + 4);
+    assert_eq!(across[0], b'c');
+    assert!(across[1..CHUNK as usize * 2 - 2].iter().all(|&b| b == 0));
+    assert_eq!(&across[CHUNK as usize * 2 - 2..], b"xyz\0\0\0");
+}

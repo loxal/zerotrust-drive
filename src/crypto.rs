@@ -749,12 +749,37 @@ pub(crate) fn ciphertext_bytes_fingerprint(bytes: &[u8]) -> Result<RecoveryFinge
 /// Encrypts with XChaCha20-Poly1305 and the given AAD. The random 24-byte
 /// nonce is prepended.
 pub fn encrypt_bytes(key: &[u8; 32], plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, String> {
-    let mut owned = Vec::new();
-    owned
-        .try_reserve(plaintext.len().saturating_add(XNONCE_LEN + TAG_LEN))
-        .map_err(|e| format!("cannot allocate plaintext encryption buffer: {e}"))?;
-    owned.extend_from_slice(plaintext);
-    encrypt_bytes_owned(key, owned, aad)
+    let mut nonce_bytes = [0u8; XNONCE_LEN];
+    fill_random(&mut nonce_bytes);
+    encrypt_bytes_with_nonce(key, plaintext, aad, nonce_bytes)
+}
+
+/// Deterministic core of [`encrypt_bytes`]: lays out `[nonce | ciphertext | tag]`
+/// in one allocation without shifting the ciphertext after encryption.
+fn encrypt_bytes_with_nonce(
+    key: &[u8; 32],
+    plaintext: &[u8],
+    aad: &[u8],
+    nonce_bytes: [u8; XNONCE_LEN],
+) -> Result<Vec<u8>, String> {
+    let total_len = plaintext
+        .len()
+        .checked_add(XNONCE_LEN + TAG_LEN)
+        .ok_or_else(|| "cannot allocate ciphertext buffer: length overflow".to_string())?;
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(total_len)
+        .map_err(|e| format!("cannot allocate ciphertext buffer: {e}"))?;
+    output.extend_from_slice(&nonce_bytes);
+    output.extend_from_slice(plaintext);
+
+    let cipher = XChaCha20Poly1305::new(key.into());
+    let nonce = XNonce::from(nonce_bytes);
+    let tag = cipher
+        .encrypt_inout_detached(&nonce, aad, (&mut output[XNONCE_LEN..]).into())
+        .map_err(|e| e.to_string())?;
+    output.extend_from_slice(&tag);
+    Ok(output)
 }
 
 /// Decrypts XChaCha20-Poly1305 with the given AAD; the first 24 bytes are the
@@ -778,36 +803,17 @@ pub fn decrypt_bytes(key: &[u8; 32], data: &[u8], aad: &[u8]) -> Result<Vec<u8>,
 
 /// Encrypt an owned buffer in place, avoiding a second full-size allocation.
 /// The returned layout is identical to [`encrypt_bytes`].
+#[cfg(test)]
 fn encrypt_bytes_owned(key: &[u8; 32], plaintext: Vec<u8>, aad: &[u8]) -> Result<Vec<u8>, String> {
     let mut nonce_bytes = [0u8; XNONCE_LEN];
     fill_random(&mut nonce_bytes);
     encrypt_bytes_owned_with_nonce(key, plaintext, aad, nonce_bytes)
 }
 
-/// Deterministic core of [`encrypt_bytes_owned`]. Production always passes a
-/// fresh random nonce; known-answer tests pin the exact wire format with a
-/// fixed one.
+/// Deterministic core of [`encrypt_bytes_owned`]. Known-answer and ledger
+/// tests pin the exact wire format with a fixed nonce.
 #[cfg(test)]
 pub(crate) fn encrypt_bytes_owned_with_nonce(
-    key: &[u8; 32],
-    plaintext: Vec<u8>,
-    aad: &[u8],
-    nonce_bytes: [u8; XNONCE_LEN],
-) -> Result<Vec<u8>, String> {
-    encrypt_bytes_owned_with_nonce_inner(key, plaintext, aad, nonce_bytes)
-}
-
-#[cfg(not(test))]
-fn encrypt_bytes_owned_with_nonce(
-    key: &[u8; 32],
-    plaintext: Vec<u8>,
-    aad: &[u8],
-    nonce_bytes: [u8; XNONCE_LEN],
-) -> Result<Vec<u8>, String> {
-    encrypt_bytes_owned_with_nonce_inner(key, plaintext, aad, nonce_bytes)
-}
-
-fn encrypt_bytes_owned_with_nonce_inner(
     key: &[u8; 32],
     mut plaintext: Vec<u8>,
     aad: &[u8],
@@ -1212,14 +1218,17 @@ mod tests {
     fn kat_ciphertext_wire_format_is_stable() {
         let key = kat_key();
         let aad = b"zerotrust-drive\x00v1\x00blob\x00000001.age";
-        let ciphertext = encrypt_bytes_owned_with_nonce(
+        let ciphertext =
+            encrypt_bytes_with_nonce(&key, b"zerotrust-drive v1 blob", aad, kat_nonce()).unwrap();
+        assert_eq!(hex(&ciphertext), KAT_WIRE);
+        let owned_ciphertext = encrypt_bytes_owned_with_nonce(
             &key,
             b"zerotrust-drive v1 blob".to_vec(),
             aad,
             kat_nonce(),
         )
         .unwrap();
-        assert_eq!(hex(&ciphertext), KAT_WIRE);
+        assert_eq!(hex(&owned_ciphertext), KAT_WIRE);
         assert_eq!(
             decrypt_bytes_owned(&key, unhex(KAT_WIRE), aad).unwrap(),
             b"zerotrust-drive v1 blob"
@@ -1230,9 +1239,9 @@ mod tests {
     fn kat_key_file_is_stable() {
         let settings = test_kdf();
         let mut file = KeyFile::lock("pw", &test_store_key(), settings.clone()).unwrap();
-        file.locked_data_key = encrypt_bytes_owned_with_nonce(
+        file.locked_data_key = encrypt_bytes_with_nonce(
             &derive_key("pw", &settings),
-            test_store_key().data_key.to_vec(),
+            &test_store_key().data_key,
             &file.aad(),
             kat_nonce(),
         )
