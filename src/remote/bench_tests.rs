@@ -52,7 +52,7 @@ const CHUNK: usize = 4 * MIB;
 /// The only file of a single-file store.
 const ONLY_FILE: u64 = 2;
 const ROOT: &str = "_root.age";
-const OBJECTS: &str = "_zdrive-v2/objects";
+const OBJECTS: &str = "_zdrive-v3/objects";
 
 /// Relative path to size and md5 of every file below a directory.
 type Manifest = BTreeMap<String, (u64, [u8; 16])>;

@@ -69,7 +69,7 @@ use std::time::Duration;
 
 pub(crate) use engine::{sync_once, watch_until_signalled};
 pub(crate) use local::{OWN_PREFIX, free_bytes as free_space};
-pub(crate) use state::{Held, MAX_STATE_BYTES, lock_existing, lock_path};
+pub(crate) use state::{Held, MAX_STATE_BYTES, is_old_index, lock_existing, lock_path};
 
 use crate::remote::RemoteError;
 use crate::remote::format::MARKER_NAME;

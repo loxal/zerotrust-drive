@@ -154,6 +154,10 @@ fn setup(args: SetupArgs) -> Result<Vec<String>, String> {
         );
     }
     let mut plan = resolve_plan(&args, &paths, &|path| crate::expand_home_from_env(path))?;
+    if let Some(store) = &plan.store {
+        // Refused before signing in, which could create a Drive folder.
+        crate::upgrade::ensure_current_store(store, &store.display().to_string())?;
+    }
     if plan.account.is_none()
         && !args.yes
         && let Some(terminal) = terminal.as_mut()

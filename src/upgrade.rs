@@ -6,9 +6,12 @@
 //! index, opens no old ciphertext and changes nothing: the scripts in
 //! `upgrade/` do the conversion.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::fs::backing_entry_exists;
+use crate::remote::config::Paths;
+use crate::service::definition::{self, Definition, Instance};
 use crate::service::shell_word;
 use crate::store;
 
@@ -31,7 +34,7 @@ const UPGRADE_STORE: Script = Script {
 
 const UPGRADE_SETTINGS: Script = Script {
     name: "upgrade-settings",
-    source: "2e471913d7cf9caf0caf1a3ae025c42f9bb0fbddedbb2d4349e76466951f5c7e",
+    source: "4ec85eb5e6bd32b171f3f214cdc5b608c016b7bda574b38ab717fb3192381e12",
     lock: "501752aee210aaab7153bb41bf48397fdf55053f1cbc644c64ac2d66e9ef0a9c",
 };
 
@@ -138,6 +141,34 @@ pub(crate) fn settings_advice(what: &str) -> String {
     )
 }
 
+/// Old stores and plain-sync indexes at the places zdrive knows, each with
+/// its upgrade commands. Old remote settings are reported when they are read.
+pub(crate) fn known_old_data(paths: &Paths) -> Vec<String> {
+    let mut stores = BTreeSet::from([paths.default_store()]);
+    let mut indexes = BTreeSet::new();
+    for name in crate::remote::config::remote_names(paths) {
+        stores.insert(paths.data.join(name.as_str()).join("store"));
+        indexes.insert(crate::plain::cli::state_file(paths, &name));
+    }
+    for name in definition::names(paths) {
+        if let Ok(Definition {
+            instance: Instance::Encrypted { encrypted_dir, .. },
+            ..
+        }) = Definition::load(paths, &name)
+        {
+            stores.insert(encrypted_dir);
+        }
+    }
+    let old_stores = stores
+        .iter()
+        .filter_map(|store| ensure_current_store(store, &store.display().to_string()).err());
+    let old_indexes = indexes
+        .iter()
+        .filter(|index| crate::plain::is_old_index(index))
+        .map(|index| settings_advice(&index.display().to_string()));
+    old_stores.chain(old_indexes).collect()
+}
+
 const MOVE_REMOTE: &str = "\
 Move the store to a new folder, from the computer with the newest files:
 1. upgrade the local store; mounting it without --remote prints the commands
@@ -170,6 +201,49 @@ pub(crate) fn old_folder_advice(old: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_stores_of_services_and_remotes_are_found_once() {
+        use crate::service::definition::Custody;
+
+        let dir = crate::remote::TestDir::new("upgrade-known");
+        let paths = Paths {
+            config: dir.path().join("config"),
+            state: dir.path().join("state"),
+            data: dir.path().join("data"),
+        };
+        let elsewhere = dir.path().join("elsewhere");
+        for store in [&elsewhere, &paths.default_store()] {
+            std::fs::create_dir_all(store).unwrap();
+            std::fs::write(store.join(OLD_INDEX_FILE), b"index").unwrap();
+        }
+        for (name, encrypted_dir) in [
+            ("first", elsewhere.clone()),
+            ("second", elsewhere.clone()),
+            ("third", paths.default_store()),
+            ("absent", dir.path().join("absent")),
+        ] {
+            Definition {
+                name: name.to_string(),
+                instance: Instance::Encrypted {
+                    remote: None,
+                    encrypted_dir,
+                    mount_dir: dir.path().join("mounts").join(name),
+                    custody: Custody::File(dir.path().join("secret")),
+                    fuse_backend: Default::default(),
+                },
+                final_push_wait_secs: 0,
+            }
+            .save(&paths)
+            .unwrap();
+        }
+        let found = known_old_data(&paths);
+        assert_eq!(found.len(), 2, "{found:?}");
+        for store in [&elsewhere, &paths.default_store()] {
+            let refused = format!("{} uses the old store format 0", store.display());
+            assert!(found.iter().any(|advice| advice.contains(&refused)));
+        }
+    }
 
     fn key_file(version: u32) -> String {
         format!("{{\"format_version\": {version}, \"anything\": []}}")

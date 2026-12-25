@@ -24,10 +24,7 @@ use crate::crypto::{KdfParams, decrypt_bytes_owned, encrypt_bytes, try_derive_ke
 const APP_DIR: &str = "zerotrust-drive";
 pub(crate) const CLIENT_FILE_NAME: &str = "google-oauth-client.json";
 pub(crate) const CONFIG_FORMAT: &str = "zerotrust-drive-remote-config";
-/// Version 2 adds the client kind, scope and mode. Version 1 files (0.17)
-/// still load: they are bring-your-own, full-scope, encrypted remotes.
 pub(crate) const CONFIG_VERSION: u32 = 2;
-const CONFIG_VERSION_V1: u32 = 1;
 pub(crate) const PROVIDER_GOOGLE_DRIVE: &str = "google-drive";
 pub(crate) const PROVIDER_YANDEX_DISK: &str = "yandex-disk";
 /// Full Drive access: for bring-your-own clients, and for a mirror of My
@@ -419,7 +416,6 @@ pub(crate) struct RemoteConfig {
     pub(crate) format: String,
     pub(crate) version: u32,
     pub(crate) name: String,
-    #[serde(default)]
     pub(crate) provider: RemoteProviderKind,
     /// The authorized account, used as the login hint when re-authorizing.
     pub(crate) account: String,
@@ -437,8 +433,7 @@ pub(crate) struct RemoteConfig {
     #[serde(default, skip_serializing_if = "is_default")]
     pub(crate) mode: RemoteMode,
     /// A plain remote that mirrors all of My Drive (`folder_id` is its real
-    /// id) rather than one folder zdrive created. Written only when true,
-    /// so a zdrive before 0.19 refuses a mirror instead of misreading it.
+    /// id) rather than one folder zdrive created. Written only when true.
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) mirror: bool,
     /// The refresh token sealed under the store passphrase (encrypted mode).
@@ -535,7 +530,7 @@ impl RemoteConfig {
         mode: RemoteMode,
         token: Option<SealedToken>,
     ) -> Self {
-        let mut config = Self {
+        Self {
             format: CONFIG_FORMAT.to_string(),
             version: CONFIG_VERSION,
             name: name.as_str().to_string(),
@@ -549,9 +544,7 @@ impl RemoteConfig {
             mode,
             mirror: false,
             token,
-        };
-        config.version = config.required_version();
-        config
+        }
     }
 
     pub(crate) fn issuer(&self) -> Issuer {
@@ -562,32 +555,15 @@ impl RemoteConfig {
         }
     }
 
-    /// Version 1 when 0.17 can read it (Google Drive, bring-your-own, full
-    /// scope, encrypted), so a rollback keeps working; version 2 otherwise.
-    fn required_version(&self) -> u32 {
-        if self.provider == RemoteProviderKind::GoogleDrive
-            && self.client == ClientKind::Byo
-            && self.scope == SCOPE_DRIVE
-            && self.mode == RemoteMode::Encrypted
-        {
-            CONFIG_VERSION_V1
-        } else {
-            CONFIG_VERSION
-        }
-    }
-
     fn validate(&self, expected: &RemoteName) -> Result<(), String> {
         if self.format != CONFIG_FORMAT {
             return Err("is not a zerotrust-drive remote configuration".to_string());
         }
-        if self.version != CONFIG_VERSION_V1 && self.version != CONFIG_VERSION {
+        if self.version != CONFIG_VERSION {
             return Err(format!(
-                "has configuration version {} (expected {CONFIG_VERSION_V1} or {CONFIG_VERSION}); upgrade zdrive",
+                "has configuration version {}, but this version reads {CONFIG_VERSION}; upgrade zdrive",
                 self.version
             ));
-        }
-        if self.version == CONFIG_VERSION_V1 && self.required_version() != CONFIG_VERSION_V1 {
-            return Err("is version 1 but uses version 2 settings".to_string());
         }
         if self.name != expected.as_str() {
             return Err(format!("names remote {:?}, not {expected}", self.name));
@@ -718,23 +694,25 @@ impl RemoteConfig {
                 error.column()
             ))
         })?;
+        if config.version == 1 {
+            return Err(RemoteError::Local(crate::upgrade::settings_advice(
+                &path.display().to_string(),
+            )));
+        }
         config
             .validate(name)
             .map_err(|detail| RemoteError::Local(format!("{} {detail}", path.display())))?;
         Ok(config)
     }
 
-    /// Atomically writes the configuration with mode 0600, as version 1
-    /// whenever 0.17 can read it.
+    /// Atomically writes the configuration with mode 0600.
     pub(crate) fn save(&self, paths: &Paths) -> Result<(), RemoteError> {
         let name = RemoteName::parse(&self.name)?;
-        let mut config = self.clone();
-        config.version = config.required_version();
-        config.validate(&name).map_err(RemoteError::Local)?;
+        self.validate(&name).map_err(RemoteError::Local)?;
         ensure_private_dir(&paths.config)?;
         let directory = paths.config.join("remotes");
         ensure_private_dir(&directory)?;
-        let mut bytes = serde_json::to_vec_pretty(&config).map_err(|error| {
+        let mut bytes = serde_json::to_vec_pretty(self).map_err(|error| {
             RemoteError::Local(format!("serialize remote configuration: {error}"))
         })?;
         bytes.push(b'\n');
@@ -961,12 +939,7 @@ mod tests {
                 .unwrap(),
             "1//refresh-token"
         );
-        // A bring-your-own encrypted remote stays readable by 0.17.
-        let written = json_of(&paths.remote_config(&name));
-        assert_eq!(written["version"], 1);
-        for absent in ["client", "scope", "mode"] {
-            assert!(written.get(absent).is_none(), "{absent}");
-        }
+        assert_eq!(json_of(&paths.remote_config(&name))["version"], 2);
         // Replacing keeps one file and no temporaries.
         sample(&name).save(&paths).unwrap();
         let entries: Vec<_> = std::fs::read_dir(paths.config.join("remotes"))
@@ -1010,12 +983,13 @@ mod tests {
         std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
         let refused = RemoteConfig::load(&paths, &name).unwrap_err().to_string();
         assert!(refused.contains("upgrade zdrive"), "{refused}");
-        // Version 1 cannot carry version 2 settings.
+        // The old version is sent to its upgrade script, unchanged.
         value["version"] = serde_json::json!(1);
-        value["mode"] = serde_json::json!("plain");
-        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let old = serde_json::to_vec(&value).unwrap();
+        std::fs::write(&path, &old).unwrap();
         let refused = RemoteConfig::load(&paths, &name).unwrap_err().to_string();
-        assert!(refused.contains("version 2 settings"), "{refused}");
+        assert!(refused.contains("upgrade-settings.rs"), "{refused}");
+        assert_eq!(std::fs::read(&path).unwrap(), old);
 
         // A group-accessible configuration directory is refused on save.
         std::fs::set_permissions(&paths.config, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1024,46 +998,7 @@ mod tests {
     }
 
     #[test]
-    fn a_configuration_written_by_0_17_loads_as_byo_full_scope_encrypted() {
-        let root = TestDir::new("config-0-17");
-        let paths = paths(root.path());
-        let name = RemoteName::parse("gdrive-test").unwrap();
-        let token = SealedToken::seal(&name, "vault passphrase", "1//legacy", test_kdf()).unwrap();
-        // Exactly the key set 0.17.0 writes.
-        let legacy = serde_json::json!({
-            "format": CONFIG_FORMAT,
-            "version": 1,
-            "name": "gdrive-test",
-            "provider": "google-drive",
-            "account": "tester@example.com",
-            "folder_id": "1x04nI2XZuRe1Y_wgIpMBi6mBRe1QOFvm",
-            "folder_hint": "My Drive/zerotrust-drive-test",
-            "client_file": CLIENT_FILE,
-            "token": serde_json::to_value(&token).unwrap(),
-        });
-        ensure_private_dir(&paths.config.join("remotes")).unwrap();
-        std::fs::set_permissions(&paths.config, std::fs::Permissions::from_mode(0o700)).unwrap();
-        write_private(
-            &paths.remote_config(&name),
-            &serde_json::to_vec_pretty(&legacy).unwrap(),
-        );
-        let loaded = RemoteConfig::load(&paths, &name).unwrap();
-        assert_eq!(loaded.issuer(), Issuer::byo(Path::new(CLIENT_FILE)));
-        assert_eq!(loaded.mode, RemoteMode::Encrypted);
-        assert_eq!(
-            loaded
-                .refresh_token(&paths, &name, Some("vault passphrase"))
-                .unwrap(),
-            "1//legacy"
-        );
-        assert!(loaded.refresh_token(&paths, &name, None).is_err());
-        // Saving it again changes nothing 0.17 depends on.
-        loaded.save(&paths).unwrap();
-        assert_eq!(json_of(&paths.remote_config(&name)), legacy);
-    }
-
-    #[test]
-    fn bundled_and_plain_remotes_are_version_2_and_validated() {
+    fn bundled_and_plain_remotes_are_validated() {
         let root = TestDir::new("config-v2");
         let paths = paths(root.path());
         let name = RemoteName::parse("zdrive").unwrap();

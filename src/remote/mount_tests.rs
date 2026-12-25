@@ -473,7 +473,7 @@ fn startup_catch_up_goes_offline_within_shared_deadline() {
         env.fake.client(),
         || Ok(()),
     )
-    .expect("stalled V2 catch-up must mount offline");
+    .expect("stalled catch-up must mount offline");
     let elapsed = started.elapsed();
     assert!(
         elapsed < Duration::from_secs(2),
@@ -504,7 +504,7 @@ fn startup_catch_up_goes_offline_within_shared_deadline() {
         env.fake.client(),
         || Ok(()),
     )
-    .expect("multi-stage slow V2 catch-up must mount offline at shared deadline");
+    .expect("multi-stage slow catch-up must mount offline at shared deadline");
     let elapsed = started.elapsed();
     assert!(
         elapsed < Duration::from_secs(2),
@@ -523,7 +523,7 @@ fn bootstrap_uses_production_retry_policy_instead_of_startup_cap() {
 
     // Queue more transient 503s than STARTUP_ATTEMPTS (3), plus a media delay
     // longer than the short startup_deadline: bootstrap must keep its full
-    // retry policy and must not be cut off by the V2 catch-up deadline.
+    // retry policy and must not be cut off by the catch-up deadline.
     for _ in 0..=STARTUP_ATTEMPTS {
         env.fake.fault(Op::List, Fault::Status(503, "backendError"));
     }

@@ -223,7 +223,7 @@ fn upgrade(path: &Path, kind: Kind, dry_run: bool) -> Result<Outcome> {
 /// client and full access. The absent fields of version 2 mean the same.
 fn check_remote(fields: &Map<String, Value>) -> Result<()> {
     let provider = fields.get("provider").and_then(Value::as_str);
-    if !matches!(provider, None | Some("google-drive")) {
+    if provider != Some("google-drive") {
         return Err("version 1 cannot describe this provider".into());
     }
     for field in ["client", "scope", "mode", "mirror"] {

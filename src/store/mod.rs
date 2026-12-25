@@ -55,7 +55,7 @@ pub(crate) const ROOT_FILE: &str = "_root.age";
 pub(crate) const WRITE_MANIFEST: &str = "_write.manifest";
 pub(crate) const OBJECT_DIRECTORY: &str = "_zdrive-v3";
 pub(crate) const CHUNK_SIZE: usize = 4 * 1024 * 1024;
-/// Hard cap for one cached FUSE read response. This matches fuser 0.17's
+/// Hard cap for one cached FUSE read response. This matches fuser's
 /// maximum request buffer and stays independent of the complete file size.
 pub(crate) const MAX_FUSE_READ_SIZE: usize = 16 * 1024 * 1024;
 pub(crate) const FORMAT_VERSION: u32 = 3;
@@ -188,8 +188,7 @@ pub(crate) struct NamespacePin {
     objects: File,
     evidence: File,
     /// Direct-only backing-store boundary for the exact immutable-object write
-    /// family. Coordinated mode remains disabled until every other v1/v2 path
-    /// family has moved behind the same root.
+    /// family.
     store_root: StoreRoot,
     objects_relative_path: PathBuf,
     #[cfg(unix)]

@@ -7,7 +7,7 @@
 //! async-signal-safety constraints apply to the handling code. What a signal
 //! does depends on the current phase:
 //!
-//! - **Default** (prompting, migrating, collecting garbage, or mounting): the
+//! - **Default** (prompting, collecting garbage, or mounting): the
 //!   terminal is restored and the signal's default action terminates the
 //!   process, exactly as without this module.
 //! - **Mounted**: the drive is unmounted instead. The FUSE session then ends

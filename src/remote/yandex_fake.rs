@@ -1614,7 +1614,7 @@ mod tests {
     }
 
     #[test]
-    fn yandex_remote_config_round_trips_and_backward_compat_defaults_to_google() {
+    fn yandex_remote_config_round_trips() {
         let dir = TestDir::new("yandex-config");
         let paths = Paths {
             config: dir.path().join("config"),
@@ -1667,29 +1667,6 @@ mod tests {
         assert_eq!(loaded_app.provider, RemoteProviderKind::YandexDisk);
         assert_eq!(loaded_app.client, ClientKind::Byo);
         assert_eq!(loaded_app.scope, SCOPE_YANDEX_APP_FOLDER);
-
-        // Legacy Google Drive JSON omitting "provider" defaults to GoogleDrive.
-        let legacy_name = RemoteName::parse("legacy-gd").unwrap();
-        let legacy_token =
-            SealedToken::seal(&legacy_name, "strong-passphrase", "1//legacy", test_kdf()).unwrap();
-        let without_provider = json!({
-            "format": crate::remote::config::CONFIG_FORMAT,
-            "version": 1,
-            "name": "legacy-gd",
-            "account": "tester@example.com",
-            "folder_id": "0AbCdEfGhIjKlMnOp",
-            "folder_hint": "My Drive/ZeroTrust Drive",
-            "client_file": "/abs/google-oauth-client.json",
-            "token": serde_json::to_value(&legacy_token).unwrap(),
-        });
-        let raw_path = paths.remote_config(&legacy_name);
-        crate::remote::write_private_file(
-            &raw_path,
-            &serde_json::to_vec_pretty(&without_provider).unwrap(),
-        )
-        .unwrap();
-        let loaded_legacy = RemoteConfig::load(&paths, &legacy_name).unwrap();
-        assert_eq!(loaded_legacy.provider, RemoteProviderKind::GoogleDrive);
 
         // Invalid Yandex configs fail closed.
         let mut bad_plain = loaded.clone();

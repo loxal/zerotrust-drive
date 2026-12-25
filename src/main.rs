@@ -1459,27 +1459,16 @@ mod main_tests {
             Some(expected_name.as_str())
         );
         let lock_dir = identity_lock_path.parent().unwrap();
-        let retired_path_lock =
-            lock_dir.join(format!("{:016x}.lock", stable_path_hash(&encrypted)));
         let portable_fallback_lock_path =
             lock_dir.join(drive_identity_lock_file_name(&encrypted, None));
-        assert!(!retired_path_lock.exists());
         assert!(!portable_fallback_lock_path.exists());
 
         let lock = DriveOperationLock::acquire(&encrypted).unwrap();
         assert!(identity_lock_path.is_file());
-        assert!(!retired_path_lock.exists());
         assert!(!portable_fallback_lock_path.exists());
         drop(lock);
 
-        // A held pre-0.11 path-hash lock file no longer blocks acquisition.
-        let retired_owner = acquire_lock_file(&retired_path_lock, &encrypted).unwrap();
-        let acquired = DriveOperationLock::acquire(&encrypted).unwrap();
-        drop(acquired);
-        drop(retired_owner);
-
         std::fs::remove_file(identity_lock_path).unwrap();
-        std::fs::remove_file(retired_path_lock).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
     }
 

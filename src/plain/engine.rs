@@ -265,9 +265,8 @@ impl<'a> Cycle<'a> {
     /// index was bound to; a folder replaced by another file system with
     /// the same root inode, or restored without that file, is not. The file
     /// is (re)written while that is safe: for a new index, while nothing
-    /// indexed is missing, for the index of a zdrive before 0.19 while some
-    /// indexed item is present, and on an explicit `--allow-deletions`.
-    /// Otherwise Drive deletions are held for this cycle.
+    /// indexed is missing, and on an explicit `--allow-deletions`. Otherwise
+    /// Drive deletions are held for this cycle.
     fn bind_root(&mut self, scan: &Scan) -> Result<(), Fatal> {
         let read = local::read_root_id(self.root)
             .map_err(|error| Fatal::Transient(format!("read {}: {error}", local::ROOT_ID_FILE)))?;
@@ -278,13 +277,7 @@ impl<'a> Cycle<'a> {
         let missing = entries
             .keys()
             .any(|rel| scan.readable(rel) && !scan.items.contains_key(rel.as_str()));
-        let present = entries
-            .keys()
-            .any(|rel| scan.items.contains_key(rel.as_str()));
-        let safe = entries.is_empty()
-            || !missing
-            || (self.state.root_id.is_none() && present)
-            || self.options.allow_deletions.is_some();
+        let safe = entries.is_empty() || !missing || self.options.allow_deletions.is_some();
         if !safe {
             self.unbound = Some(match read {
                 None => format!("it has no {}", local::ROOT_ID_FILE),
@@ -475,7 +468,7 @@ fn excluded_dirs(options: &PlainOptions) -> Vec<PathBuf> {
 }
 
 impl<'a> Session<'a> {
-    fn open(options: &'a PlainOptions) -> Result<Self, String> {
+    fn open(options: &'a PlainOptions) -> Result<Self, Failure> {
         let (state, lock) = state::open(options)?;
         let excluded = excluded_dirs(options);
         Ok(Self {
@@ -714,7 +707,7 @@ pub(crate) fn sync_once(
     drive: &GoogleDrive,
     options: &PlainOptions,
 ) -> Result<CycleReport, String> {
-    let mut session = Session::open(options)?;
+    let mut session = Session::open(options).map_err(|failure| failure.message)?;
     session
         .cycle(drive, &|| false, LocalScan::Full, &mut || {})
         .map_err(Fatal::message)
@@ -727,8 +720,9 @@ pub(crate) fn sync_once(
 /// capped backoff (offline tolerant), never exit the loop.
 ///
 /// Only opening the instance (lock, state binding) and a refused Drive
-/// folder before any cycle succeeded return early with `Err`; the refused
-/// folder is classed, because it stays refused until the operator acts.
+/// folder before any cycle succeeded return early with `Err`. An index of
+/// another version and a refused folder are classed, because they stay
+/// refused until the operator acts.
 pub(crate) fn watch(
     drive: &GoogleDrive,
     options: &PlainOptions,

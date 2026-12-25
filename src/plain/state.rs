@@ -12,14 +12,11 @@ use serde::{Deserialize, Serialize};
 
 use super::PlainOptions;
 use super::local::{Kind, Stat};
+use crate::refusal::{Class, Failure};
 use crate::remote::{ensure_private_dir, read_private_file, write_private_file};
 
 pub(crate) const STATE_FORMAT: &str = "zerotrust-drive-plain-state";
-/// Version 2 (0.19.0) adds mirror names, the root id, parked and excluded
-/// items. Version 1 states load unchanged and are written back as 2, which
-/// an older zdrive refuses rather than dropping what it cannot keep.
 pub(crate) const STATE_VERSION: u32 = 2;
-const OLDEST_STATE_VERSION: u32 = 1;
 pub(crate) const MAX_STATE_BYTES: u64 = 1 << 30;
 
 fn is_false(value: &bool) -> bool {
@@ -399,9 +396,29 @@ pub(crate) fn lock_path(state_file: &Path) -> PathBuf {
     state_file.with_file_name(name)
 }
 
+/// Written by zdrive 0.18 and older; `upgrade-settings.rs` converts it.
+fn is_old(format: &str, version: u32) -> bool {
+    format == STATE_FORMAT && version == 1
+}
+
+/// Whether `path` holds an index of the old version. Anything unreadable is
+/// left to the next sync.
+pub(crate) fn is_old_index(path: &Path) -> bool {
+    #[derive(Deserialize)]
+    struct Header {
+        format: String,
+        version: u32,
+    }
+    read_private_file(path, MAX_STATE_BYTES)
+        .ok()
+        .flatten()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .is_some_and(|header: Header| is_old(&header.format, header.version))
+}
+
 /// Takes the instance lock, then loads the state or starts a new one bound
 /// to `options`. The lock is held as long as the returned file is open.
-pub(crate) fn open(options: &PlainOptions) -> Result<(State, File), String> {
+pub(crate) fn open(options: &PlainOptions) -> Result<(State, File), Failure> {
     let parent = options
         .state_file
         .parent()
@@ -415,7 +432,8 @@ pub(crate) fn open(options: &PlainOptions) -> Result<(State, File), String> {
         return Err(format!(
             "{} is not a folder (symbolic links are not followed)",
             options.local_dir.display()
-        ));
+        )
+        .into());
     }
     let inode = std::os::unix::fs::MetadataExt::ino(&root);
     let bytes = read_private_file(&options.state_file, MAX_STATE_BYTES)
@@ -449,18 +467,18 @@ pub(crate) fn open(options: &PlainOptions) -> Result<(State, File), String> {
             options.state_file.display()
         )
     })?;
-    if state.format != STATE_FORMAT
-        || !(OLDEST_STATE_VERSION..=STATE_VERSION).contains(&state.version)
-    {
-        return Err(format!(
-            "{} has format {} version {}, but this zdrive reads {STATE_FORMAT} versions {OLDEST_STATE_VERSION} to {STATE_VERSION}",
-            options.state_file.display(),
-            state.format,
-            state.version
-        ));
+    if state.format != STATE_FORMAT || state.version != STATE_VERSION {
+        let file = options.state_file.display().to_string();
+        let message = if is_old(&state.format, state.version) {
+            crate::upgrade::settings_advice(&file)
+        } else {
+            format!(
+                "{file} has format {} version {}, but this version reads {STATE_FORMAT} version {STATE_VERSION}; upgrade zdrive",
+                state.format, state.version
+            )
+        };
+        return Err(Failure::refused(Class::Store, message));
     }
-    let upgraded = state.version != STATE_VERSION;
-    state.version = STATE_VERSION;
     let start_over = format!(
         "remove {} to bind it from scratch",
         options.state_file.display()
@@ -471,7 +489,8 @@ pub(crate) fn open(options: &PlainOptions) -> Result<(State, File), String> {
             options.state_file.display(),
             state.local_dir.display(),
             options.local_dir.display()
-        ));
+        )
+        .into());
     }
     if state.folder_id != options.folder_id {
         return Err(format!(
@@ -479,18 +498,18 @@ pub(crate) fn open(options: &PlainOptions) -> Result<(State, File), String> {
             options.state_file.display(),
             state.folder_id,
             options.folder_id
-        ));
+        )
+        .into());
     }
     if state.local_inode != inode {
         return Err(format!(
             "{} is no longer the folder that was synced (it was replaced, restored from a backup or is an unmounted mount point), so its missing files are not deleted from Drive; {start_over}",
             options.local_dir.display()
-        ));
+        )
+        .into());
     }
     state.path = options.state_file.clone();
-    if !upgraded {
-        state.saved.set(Some(digest(&bytes)));
-    }
+    state.saved.set(Some(digest(&bytes)));
     state.by_id = state
         .entries
         .iter()

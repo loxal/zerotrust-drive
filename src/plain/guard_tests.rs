@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use super::engine::watch_with_grace;
 use super::tests::{Env, Replica, assert_converged, assert_quiet, tree};
-use super::{CycleReport, local, sync_once};
+use super::{CycleReport, local, state, sync_once};
+use crate::refusal::Class;
 use crate::remote::fake::{Fault, Op, ROOT_ID};
 use crate::remote::gdrive::FOLDER_MIME;
 
@@ -125,9 +126,9 @@ fn a_near_total_deletion_in_a_small_index_is_held_until_allowed() {
 }
 
 #[test]
-fn held_state_survives_aborted_cycles_and_loads_across_state_versions() {
+fn held_state_survives_aborted_cycles() {
     let env = Env::new();
-    let replica = env.replica("held-compat");
+    let replica = env.replica("held-aborted");
     synced_files(&env, &replica, 10);
     remove(&replica, 0..10);
 
@@ -151,22 +152,6 @@ fn held_state_survives_aborted_cycles_and_loads_across_state_versions() {
     assert!(replica.try_sync(&env.drive).is_err());
     assert_eq!(read_state()["held"], before["held"]);
 
-    // A state file carrying `held` with OLDEST_STATE_VERSION (1) still loads
-    // and upgrades cleanly to version 2.
-    let mut v1_with_held = read_state();
-    v1_with_held["version"] = 1.into();
-    std::fs::write(state_file, serde_json::to_vec(&v1_with_held).unwrap()).unwrap();
-    let report = replica.sync(&env.drive);
-    assert_eq!(report.held_deletions, 10);
-    let reloaded = read_state();
-    assert_eq!(reloaded["version"], 2);
-    assert_eq!(reloaded["held"]["since"], before["held"]["since"]);
-
-    // An older state file without the `held` field also loads cleanly.
-    let mut without_held = reloaded;
-    without_held["version"] = 1.into();
-    without_held.as_object_mut().unwrap().remove("held");
-    std::fs::write(state_file, serde_json::to_vec(&without_held).unwrap()).unwrap();
     let report = sync_allowing(&env, &replica, 10);
     assert_eq!((report.held_deletions, report.remote_trashed), (0, 10));
     assert!(read_state().get("held").is_none());
@@ -317,36 +302,51 @@ fn a_folder_without_its_root_id_holds_every_deletion() {
 }
 
 #[test]
-fn an_index_of_an_older_zdrive_is_upgraded_and_bound() {
+fn an_index_of_another_version_is_refused_until_the_operator_acts() {
     let env = Env::new();
-    let replica = env.replica("upgrade");
+    let replica = env.replica("version");
     synced_files(&env, &replica, 2);
-    // As zdrive 0.18 left it: version 1, no root id in the folder or state.
     let state_file = &replica.options.state_file;
-    let read_state = || -> serde_json::Value {
-        serde_json::from_slice(&std::fs::read(state_file).expect("read the state")).expect("json")
-    };
-    let mut old = read_state();
-    old["version"] = 1.into();
-    old.as_object_mut().expect("object").remove("root_id");
-    std::fs::write(state_file, serde_json::to_vec(&old).expect("encode")).expect("write");
-    std::fs::remove_file(replica.path(local::ROOT_ID_FILE)).expect("remove the root id");
-    remove(&replica, 0..1);
+    let mut index: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(state_file).expect("read")).expect("json");
+    for (version, says) in [(1, "upgrade-settings.rs"), (3, "upgrade zdrive")] {
+        index["version"] = version.into();
+        let bytes = serde_json::to_vec(&index).expect("encode");
+        std::fs::write(state_file, &bytes).expect("write");
+        let error = replica.try_sync(&env.drive).unwrap_err();
+        assert!(error.contains(says), "{error}");
+        // Classed, so a service stops instead of starting again and again.
+        let failure = state::open(&replica.options).expect_err("refused");
+        assert_eq!(failure.class, Some(Class::Store));
+        assert_eq!(std::fs::read(state_file).expect("read"), bytes);
+    }
+}
 
-    let report = replica.sync(&env.drive);
-    assert_eq!((report.held_deletions, report.remote_trashed), (0, 1));
-    let upgraded = read_state();
-    assert_eq!(upgraded["version"], 2);
-    assert_eq!(
-        upgraded["root_id"].as_str().map(str::to_string),
-        local::read_root_id(replica.root()).expect("read the root id")
-    );
-
-    let mut newer = upgraded;
-    newer["version"] = 3.into();
-    std::fs::write(state_file, serde_json::to_vec(&newer).expect("encode")).expect("write");
-    let error = replica.try_sync(&env.drive).unwrap_err();
-    assert!(error.contains("versions 1 to 2"), "{error}");
+#[test]
+fn an_upgraded_index_binds_its_folder_only_while_nothing_is_missing() {
+    // As upgrade-settings.rs leaves an index of 0.18: without a root id.
+    let env = Env::new();
+    for missing in [false, true] {
+        let replica = env.replica(if missing { "unbound" } else { "bound" });
+        synced_files(&env, &replica, 2);
+        let state_file = &replica.options.state_file;
+        let mut index: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(state_file).expect("read")).expect("json");
+        index.as_object_mut().expect("object").remove("root_id");
+        std::fs::write(state_file, serde_json::to_vec(&index).expect("encode")).expect("write");
+        std::fs::remove_file(replica.path(local::ROOT_ID_FILE)).expect("remove the root id");
+        if missing {
+            remove(&replica, 0..1);
+        }
+        let report = replica.sync(&env.drive);
+        let held = u64::from(missing);
+        assert_eq!((report.held_deletions, report.remote_trashed), (held, 0));
+        let bound = local::read_root_id(replica.root()).expect("read the root id");
+        assert_eq!(bound.is_some(), !missing);
+        if missing {
+            assert_eq!(sync_allowing(&env, &replica, 1).remote_trashed, 1);
+        }
+    }
 }
 
 #[test]

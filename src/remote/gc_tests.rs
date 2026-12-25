@@ -461,9 +461,9 @@ fn apply_opts() -> GcOptions {
 }
 
 #[test]
-fn legacy_remote_defaults_to_epoch_zero_and_noop_gc_does_not_create_epochs() {
+fn a_new_remote_is_at_epoch_zero_and_noop_gc_does_not_create_epochs() {
     both_backends(|env, label| {
-        let store = Store::origin(&format!("gc-legacy-{label}"));
+        let store = Store::origin(&format!("gc-new-{label}"));
         env.push(&store).unwrap();
         assert!(
             env.epochs_folders().is_empty(),

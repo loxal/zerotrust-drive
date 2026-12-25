@@ -127,8 +127,8 @@ pub(crate) struct PendingRoot {
 }
 
 /// Private side-file recording the remote epoch under which an in-flight
-/// `publish_root` planned its object skips, kept outside `state.json` so
-/// `StateRecord` (`#[serde(deny_unknown_fields)]`) stays backward-compatible.
+/// `publish_root` planned its object skips. It exists only while a push is in
+/// flight.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PendingPushFence {

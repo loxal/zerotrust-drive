@@ -423,14 +423,14 @@ fn client_choice_without_bundled_clients_falls_back_or_names_the_fix() {
         bundled: (false, false),
         ..choice()
     };
-    let legacy = PathBuf::from("/c/legacy.json");
+    let own = PathBuf::from("/c/own.json");
     assert_eq!(
         choose_client(ClientChoice {
-            default_client_file: Some(legacy.clone()),
+            default_client_file: Some(own.clone()),
             ..source_build
         })
         .unwrap(),
-        (Issuer::byo(&legacy), Flow::Browser)
+        (Issuer::byo(&own), Flow::Browser)
     );
     let error = choose_client(ClientChoice {
         bundled: (false, false),

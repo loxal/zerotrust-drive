@@ -222,6 +222,12 @@ fn gather(runner: &dyn Runner) -> Report {
                 .into_iter()
                 .map(|status| service_entry(status, &mut report.problems))
                 .collect();
+            for advice in crate::upgrade::known_old_data(&paths) {
+                // A refused service already said so.
+                if !report.problems.iter().any(|known| known.contains(&advice)) {
+                    report.problems.push(advice);
+                }
+            }
             let env = std::env::var(crate::telemetry::ENV_VAR).ok();
             match crate::telemetry::resolve_level(None, env.as_deref(), &paths.config) {
                 Ok((level, source)) => {
