@@ -16,7 +16,7 @@ write this format too, so any change here needs a new format version.
 | Metadata encoding | JSON | Strict binary encoding |
 | File up to 4 MiB | Data, tree node and file root | The inode record points to the data |
 | Tiny file | Same three objects | Stored inside the inode record |
-| Small save with 100,000 files | 2.3 MB written | 24 KB written |
+| Small save with 100,000 files | 22.6 MB written | 24 KB written |
 | Times | Seconds | Nanoseconds |
 | Data key | Derived from the passphrase | Random, locked by the passphrase |
 
