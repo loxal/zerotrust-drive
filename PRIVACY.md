@@ -2,7 +2,7 @@
 
 # ZeroTrust Drive privacy policy
 
-Last updated: 2026-10-19
+Last updated: 2026-12-25
 
 ZeroTrust Drive (`zdrive`) is open-source software that runs entirely on
 your own computer. Its developer operates no server for it and receives no
@@ -60,12 +60,29 @@ data.
   which has no passphrase, it is kept in a separate file readable only by
   your user.
 - Short-lived access tokens are held only in memory.
+- For each remote, `$XDG_STATE_HOME/zerotrust-drive/tls/` (by default
+  `~/.local/state/zerotrust-drive/tls/`) notes the last HTTPS connection with
+  each host: the host name, the key exchange group, the TLS version and the
+  time. If you use an HTTPS proxy, its host name can be among them. `zdrive
+  doctor` shows the note, and `zdrive remote remove` deletes it.
 
 **Sharing and transfer.** Google user data travels only between your
 computer and Google's APIs. zdrive does not send it to its developer or to
 any third party, does not use it for advertising, does not sell it, and does
 not use it to train or improve AI or machine-learning models. No human reads
 it.
+
+**Protection in transit.** zdrive connects only over HTTPS and by default
+requires a post-quantum key exchange (X25519MLKEM768 over TLS 1.3), so that a
+connection recorded today cannot be decrypted later with a quantum computer
+alone. You can allow a classical key exchange for one remote with
+`--allow-classical-tls`; Yandex Disk needs that. Connections made that way do
+not have this protection: a recording could later reveal the access tokens,
+the requests and whatever was sent unencrypted. The files of an
+encrypted drive are encrypted with 256-bit symmetric keys before they are
+sent, in either case. The servers still prove their identity with classical
+certificates. Before a sign-in, zdrive checks the key exchange with a request
+that carries no credentials.
 
 **Limited Use.** ZeroTrust Drive's use and transfer of information received
 from Google APIs adheres to the
@@ -102,7 +119,8 @@ by hand.
 **What is recorded.** The zdrive version, operating system, architecture and
 kernel; mode and remote kind; operation counts, latencies and error codes;
 sync durations, byte counts and lag; remote request outcomes, retries and
-rate limits; process memory, CPU time and the number of open files; and
+rate limits; the key exchange group and TLS version of connections, without
+the host; process memory, CPU time and the number of open files; and
 the code location of a crash (at `full`, also the crash message with paths
 removed).
 
