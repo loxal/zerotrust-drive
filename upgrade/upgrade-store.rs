@@ -884,7 +884,6 @@ impl OldStore {
     /// leaves the index with the old length. 0.6.0 also kept the old bytes of a
     /// file that it shortened, and `--migrate-format` took them over.
     fn use_stored_lengths(&mut self, accepted: bool) -> Result<()> {
-        const SHOWN: usize = 20;
         let mut differing = Vec::new();
         for (&inode, entry) in &self.entries {
             let OldContent::Blob(name) = &entry.content else {
@@ -905,15 +904,12 @@ impl OldStore {
             return Ok(());
         }
         let mut lines = String::new();
-        for &(inode, stored) in differing.iter().take(SHOWN) {
+        for &(inode, stored) in &differing {
             lines += &format!(
                 "\n  {}: {stored} bytes are stored, the index says {}",
                 self.path_of(inode),
                 self.entries[&inode].size
             );
-        }
-        if differing.len() > SHOWN {
-            lines += &format!("\n  and {} more", differing.len() - SHOWN);
         }
         if !accepted {
             return Err(format!(
