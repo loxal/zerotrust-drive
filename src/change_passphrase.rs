@@ -444,7 +444,6 @@ mod tests {
                     encrypted_dir: encrypted_dir.to_path_buf(),
                     mount_dir: self.dir.path().join(format!("mount-{name}")),
                     custody,
-                    fuse_backend: crate::fskit::BackendArg::Auto,
                 },
                 final_push_wait_secs: 60,
             }

@@ -5,7 +5,7 @@ mod crypto;
 mod doctor;
 mod fault;
 mod fs;
-mod fskit;
+mod macfuse;
 #[cfg(all(test, target_os = "macos"))]
 mod macos_integration_tests;
 mod plain;
@@ -141,12 +141,6 @@ struct Cli {
     /// it exits with status 75 (the next start uploads the rest)
     #[arg(long, value_name = "SECONDS", requires = "remote")]
     final_push_wait: Option<u64>,
-
-    /// macOS: mount through macFUSE's kernel extension (kext), its FSKit
-    /// module (fskit: no kernel extension, macOS 15.4 or newer), or the
-    /// kernel extension when it is loaded and FSKit otherwise (auto)
-    #[arg(long, value_enum, value_name = "BACKEND", default_value_t)]
-    fuse_backend: fskit::BackendArg,
 
     #[command(flatten)]
     run: RunOptions,
@@ -754,14 +748,6 @@ fn main() {
     let gc_mutation_requested = cli.gc_quarantine.is_some() || cli.gc_restore.is_some();
     let gc_requested = cli.gc || gc_mutation_requested;
     let maintenance = gc_requested || cli.compact;
-    // Before telemetry starts, so its start record names the backend that
-    // actually serves. Compaction and GC never mount.
-    let backend = if maintenance {
-        fskit::Backend::Kernel
-    } else {
-        fskit::select(cli.fuse_backend)
-            .unwrap_or_else(|e| refusal::exit(Failure::refused(refusal::Class::Backend, e)))
-    };
     start_telemetry(
         &cli.run,
         if maintenance { "maintenance" } else { "mount" },
@@ -1081,6 +1067,9 @@ fn main() {
         .unwrap_or_else(|e| exit_with_error(e));
     let ztfs = fs::ZeroTrustFs::new(&passphrase, base_path);
     let inner = ztfs.inner.clone();
+    // Only now: an old store or a wrong passphrase is reported as such, and
+    // maintenance never gets here.
+    macfuse::require().unwrap_or_else(|failure| refusal::exit(failure));
     let mut replicator = prepared_remote.map(|prepared| {
         prepared
             .start(inner.clone())
@@ -1092,7 +1081,7 @@ fn main() {
         eprintln!("zerotrust-drive: press Ctrl+C to unmount and flush");
     }
 
-    serve(ztfs, &mountpoint, replicator.is_some(), backend)
+    serve(ztfs, &mountpoint, replicator.is_some())
         .unwrap_or_else(|e| exit_with_error(format!("failed to mount filesystem: {e}")));
     let Some(replicator) = replicator.as_mut() else {
         exit_unless_persisted(&inner);
@@ -1119,7 +1108,7 @@ fn main() {
 const LOCAL_VOLUME_NAME: &str = "ZeroTrust Drive";
 const REMOTE_VOLUME_NAME: &str = "ZeroTrust Drive - Google Drive";
 
-/// fuser 0.19 rejects commas, backslashes, and NUL bytes in `MountOption::CUSTOM`
+/// fuser rejects commas, backslashes, and NUL bytes in `MountOption::CUSTOM`
 /// (and non-Linux `FSName`) because mount helpers split on commas and decode escapes.
 const fn contains_disallowed_mount_option_char(value: &str) -> bool {
     let bytes = value.as_bytes();
@@ -1150,9 +1139,7 @@ fn mount_options(remote: bool) -> Vec<MountOption> {
         MountOption::RW,
         MountOption::FSName("zerotrust-drive".to_string()),
     ];
-    // macFUSE's mount helper parses `volname=` exactly like `fsname=`
-    // (both are kernel options in lib/mount_darwin.c). Linux pure-Rust
-    // mounts would pass an unknown option to the kernel, so stay macOS-only.
+    // Only macFUSE knows `volname=`; the Linux kernel refuses unknown options.
     if cfg!(target_os = "macos") {
         options.push(MountOption::CUSTOM(format!(
             "volname={}",
@@ -1162,32 +1149,33 @@ fn mount_options(remote: bool) -> Vec<MountOption> {
     options
 }
 
+/// Threads that answer FUSE requests. Whether more of them help is not
+/// measured yet.
+const FUSE_THREADS: usize = 1;
+/// When a mount the system has not started yet is reported as slow.
+const START_WARNING: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long the system may take to start a mount. fuser waits without a limit
+/// for macFUSE's FSKit module, and one that is not enabled may never answer.
+const START_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// Mount and serve until the filesystem is unmounted, by a signal or
 /// externally. `destroy` has flushed pending state when this returns.
-fn serve(
-    filesystem: fs::ZeroTrustFs,
-    mountpoint: &Path,
-    remote: bool,
-    backend: fskit::Backend,
-) -> std::io::Result<()> {
-    if backend == fskit::Backend::Fskit {
-        eprintln!("zerotrust-drive: mounting through macFUSE's FSKit module");
-        return fskit::serve(filesystem, mountpoint, volume_name(remote));
-    }
+fn serve(filesystem: fs::ZeroTrustFs, mountpoint: &Path, remote: bool) -> std::io::Result<()> {
+    let explain = |error| macfuse::explain(error, cfg!(target_os = "macos"));
     let mut config = Config::default();
     config.mount_options = mount_options(remote);
+    config.n_threads = Some(FUSE_THREADS);
     let started = std::time::Instant::now();
-    let session = fuser::Session::new(filesystem, mountpoint, &config).map_err(|error| {
-        if cfg!(target_os = "macos") && !fskit::kext_loaded(Path::new("/dev")) {
-            std::io::Error::other(format!(
-                "{error}: macOS did not load macFUSE's kernel extension; {}",
-                fskit::ENABLE_ADVICE
-            ))
-        } else {
-            error
+    let session = start_session(filesystem, mountpoint, config).map_err(explain)?;
+    // Until the volume appears there is nothing to unmount.
+    shutdown::attaching();
+    let session = match session.spawn() {
+        Ok(session) => session,
+        Err(error) => {
+            shutdown::session_ended();
+            return Err(explain(error));
         }
-    })?;
-    shutdown::mounted(mountpoint);
+    };
     telemetry::event(
         telemetry::Level::Standard,
         "mount.ready",
@@ -1195,7 +1183,7 @@ fn serve(
             (
                 "backend",
                 telemetry::Field::Tag(if cfg!(target_os = "macos") {
-                    "kext"
+                    "fskit"
                 } else {
                     "kernel"
                 }),
@@ -1214,10 +1202,50 @@ fn serve(
         "mounted at {}",
         mountpoint.display()
     )));
-    let result = session.run();
+    shutdown::mounted(mountpoint);
+    let result = session.join();
     shutdown::session_ended();
     report_to_service_manager(service::notify::stopping());
     result
+}
+
+/// [`fuser::Session::new`], given up after [`START_LIMIT`]. The caller exits
+/// then, which ends the attempt.
+fn start_session(
+    filesystem: fs::ZeroTrustFs,
+    mountpoint: &Path,
+    config: Config,
+) -> std::io::Result<fuser::Session<fs::ZeroTrustFs>> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let path = mountpoint.to_path_buf();
+    std::thread::Builder::new()
+        .name("zdrive-mount".to_string())
+        .spawn(move || {
+            let _ = sender.send(fuser::Session::new(filesystem, path, &config));
+        })?;
+    let mut result = receiver.recv_timeout(START_WARNING);
+    if matches!(result, Err(RecvTimeoutError::Timeout)) {
+        eprintln!(
+            "zerotrust-drive: the mount has not started after {} s{}",
+            START_WARNING.as_secs(),
+            if cfg!(target_os = "macos") {
+                format!("; if macOS asks, {}", macfuse::ENABLE)
+            } else {
+                String::new()
+            }
+        );
+        result = receiver.recv_timeout(START_LIMIT - START_WARNING);
+    }
+    result.unwrap_or_else(|error| {
+        Err(match error {
+            RecvTimeoutError::Timeout => std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("the mount did not start within {} s", START_LIMIT.as_secs()),
+            ),
+            RecvTimeoutError::Disconnected => std::io::Error::other("the mount thread panicked"),
+        })
+    })
 }
 
 fn report_to_service_manager(sent: std::io::Result<bool>) {
@@ -1293,7 +1321,7 @@ mod main_tests {
                 ]
             );
             let volname = format!("volname={}", volume_name(remote));
-            // fuser 0.19 rejects commas, backslashes, and NULs in CUSTOM mount options.
+            // fuser rejects commas, backslashes, and NULs in CUSTOM mount options.
             assert!(!contains_disallowed_mount_option_char(&volname));
             let expected = cfg!(target_os = "macos").then(|| MountOption::CUSTOM(volname));
             assert_eq!(options.get(2), expected.as_ref());
@@ -1316,7 +1344,7 @@ mod main_tests {
                 {
                     assert!(
                         !contains_disallowed_mount_option_char(&value),
-                        "mount option {value:?} contains a character fuser 0.19 rejects"
+                        "mount option {value:?} contains a character fuser rejects"
                     );
                 }
             }
@@ -1603,18 +1631,10 @@ mod main_tests {
     fn mount_accepts_every_encrypted_service_command_line() {
         use service::definition::{Custody, Definition, Instance};
         let credentials = Path::new("/run/user/1000/credentials/u.service");
-        for (remote, custody, backend) in [
-            (Some("home"), Custody::SystemdCreds, fskit::BackendArg::Auto),
-            (
-                Some("home"),
-                Custody::File(PathBuf::from("/abs/pass")),
-                fskit::BackendArg::Fskit,
-            ),
-            (
-                None,
-                Custody::File(PathBuf::from("/abs/pass")),
-                fskit::BackendArg::Kext,
-            ),
+        for (remote, custody) in [
+            (Some("home"), Custody::SystemdCreds),
+            (Some("home"), Custody::File(PathBuf::from("/abs/pass"))),
+            (None, Custody::File(PathBuf::from("/abs/pass"))),
         ] {
             let definition = Definition {
                 name: "work".to_string(),
@@ -1623,7 +1643,6 @@ mod main_tests {
                     encrypted_dir: PathBuf::from("/abs/store"),
                     mount_dir: PathBuf::from("/abs/mount"),
                     custody: custody.clone(),
-                    fuse_backend: backend,
                 },
                 final_push_wait_secs: 60,
             };
@@ -1639,7 +1658,6 @@ mod main_tests {
             assert_eq!(cli.encrypted_dir.as_deref(), Some(Path::new("/abs/store")));
             assert_eq!(cli.decrypted_dir, PathBuf::from("/abs/mount"));
             assert!(cli.passphrase_file.is_some());
-            assert_eq!(cli.fuse_backend, backend);
         }
     }
 

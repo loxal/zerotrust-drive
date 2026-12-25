@@ -53,7 +53,7 @@ pub(crate) enum Class {
     Store,
     /// The mount point is invalid.
     MountPoint,
-    /// The selected FUSE backend is unavailable.
+    /// The FUSE backend is missing or too old.
     Backend,
 }
 

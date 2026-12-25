@@ -6,7 +6,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -927,30 +927,16 @@ impl FsInner {
     }
 }
 
-/// Minimum `max_write` accepted by fuser 0.19 and honored by the FUSE kernel
-/// ABI (`FUSE_MIN_MAX_WRITE` = 4 KiB).
-const FUSE_MIN_MAX_WRITE: u32 = 4096;
-const _: () = assert!(store::CHUNK_SIZE >= FUSE_MIN_MAX_WRITE as usize);
-
 /// The `max_write` and `max_readahead` to negotiate at FUSE init: the store's
-/// chunk and read bounds, each capped by the transport's `limit` and floored to
-/// the kernel minimums (`max_write >= 4096`, `max_readahead >= 1`).
-fn transfer_bounds(limit: Option<u32>) -> (u32, u32) {
-    let cap = |size: usize| {
-        let size = u32::try_from(size).unwrap_or(u32::MAX);
-        limit.map_or(size, |limit| size.min(limit))
-    };
-    (
-        cap(store::CHUNK_SIZE).max(FUSE_MIN_MAX_WRITE),
-        cap(store::MAX_FUSE_READ_SIZE).max(1),
-    )
-}
+/// chunk and read bounds.
+const MAX_WRITE: u32 = store::CHUNK_SIZE as u32;
+const MAX_READAHEAD: u32 = store::MAX_FUSE_READ_SIZE as u32;
+/// The FUSE kernel ABI's floor, `FUSE_MIN_MAX_WRITE`.
+const _: () = assert!(MAX_WRITE >= 4096);
 
 pub struct ZeroTrustFs {
     pub(crate) inner: Arc<FsInner>,
-    debounce_thread: Option<thread::JoinHandle<()>>,
-    /// Largest READ or WRITE payload the FUSE transport can carry.
-    transfer_limit: Option<u32>,
+    debounce_thread: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 /// `path` as an operator can find it: the drive runs relative to its store,
@@ -1197,8 +1183,7 @@ impl ZeroTrustFs {
                 drop(guard);
                 let zfs = ZeroTrustFs {
                     inner: Arc::clone(&debounce_inner),
-                    debounce_thread: None,
-                    transfer_limit: None,
+                    debounce_thread: Mutex::new(None),
                 };
                 let flush_result = {
                     // Consume the dirty marker only after taking the same gate
@@ -1216,21 +1201,13 @@ impl ZeroTrustFs {
 
         let zfs = Self {
             inner,
-            debounce_thread: Some(debounce_thread),
-            transfer_limit: None,
+            debounce_thread: Mutex::new(Some(debounce_thread)),
         };
         if zfs.inner.store_commit.lock().unwrap().is_none() {
             zfs.commit_state(&BTreeMap::new())
                 .expect("failed to write initial index");
         }
         zfs
-    }
-
-    /// Bound every FUSE READ and WRITE to `limit` bytes, for a transport that
-    /// cannot carry larger messages (macFUSE's FSKit bridge).
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(crate) fn limit_transfers(&mut self, limit: u32) {
-        self.transfer_limit = Some(limit);
     }
 
     /// Commit the current index, with `contents` as the new content of those
@@ -1976,17 +1953,9 @@ impl ZeroTrustFs {
         &self,
         parent: u64,
         name_str: &str,
-        mode: u32,
+        mode: u16,
         owner: fuser::Owner,
     ) -> std::io::Result<(u64, FileAttr)> {
-        // mode_t is u16 on macOS and u32 on Linux, so the casts matter on one
-        // platform and are no-ops on the other.
-        #[allow(clippy::unnecessary_cast)]
-        let (format_mask, regular) = (libc::S_IFMT as u32, libc::S_IFREG as u32);
-        let file_type = mode & format_mask;
-        if file_type != regular && file_type != 0 {
-            return Err(std::io::Error::from_raw_os_error(libc::ENOSYS));
-        }
         let _persistence = self.inner.persistence_mutex.lock().unwrap();
         self.add_entry_locked(parent, name_str, InodeKind::File, mode, owner)
     }
@@ -1997,7 +1966,7 @@ impl ZeroTrustFs {
         parent: u64,
         name: &str,
         kind: InodeKind,
-        mode: u32,
+        mode: u16,
         owner: fuser::Owner,
     ) -> std::io::Result<(u64, FileAttr)> {
         if name.len() > NAME_MAX {
@@ -2016,8 +1985,8 @@ impl ZeroTrustFs {
                 kind,
                 content: FileContent::default(),
                 size: 0,
-                perm: (mode & 0o7777) as u16,
-                // fuser 0.19 passes the kernel-chosen Owner directly for inode
+                perm: mode & 0o7777,
+                // fuser passes the kernel-chosen Owner directly for inode
                 // creation (matching the caller on non-idmapped single-user mounts).
                 uid: owner.uid,
                 gid: owner.gid,
@@ -2041,14 +2010,14 @@ impl ZeroTrustFs {
         &self,
         parent: u64,
         name_str: &str,
-        mode: u32,
-        flags: i32,
+        mode: u16,
+        flags: fuser::OpenFlags,
         owner: fuser::Owner,
     ) -> std::io::Result<(u64, FileAttr, u64)> {
         let _persistence = self.inner.persistence_mutex.lock().unwrap();
         let (ino, attr) = self.add_entry_locked(parent, name_str, InodeKind::File, mode, owner)?;
         let fh = self.allocate_fh();
-        let writable = fuser::OpenFlags(flags).acc_mode() != fuser::OpenAccMode::O_RDONLY;
+        let writable = flags.acc_mode() != fuser::OpenAccMode::O_RDONLY;
         // create returns an open file handle — count it so the matching
         // release persists+evicts at the right time (refcount model).
         *self
@@ -2069,7 +2038,7 @@ impl ZeroTrustFs {
         &self,
         parent: u64,
         name_str: &str,
-        mode: u32,
+        mode: u16,
         owner: fuser::Owner,
     ) -> std::io::Result<(u64, FileAttr)> {
         let _persistence = self.inner.persistence_mutex.lock().unwrap();
@@ -2354,7 +2323,7 @@ impl ZeroTrustFs {
     fn setattr_inode(
         &self,
         ino: u64,
-        mode: Option<u32>,
+        mode: Option<u16>,
         uid: Option<u32>,
         gid: Option<u32>,
         size: Option<u64>,
@@ -2370,7 +2339,7 @@ impl ZeroTrustFs {
         }
         let apply_metadata = |entry: &mut InodeEntry| {
             if let Some(m) = mode {
-                entry.perm = (m & 0o7777) as u16;
+                entry.perm = m & 0o7777;
             }
             if let Some(u) = uid {
                 entry.uid = u;
@@ -2411,36 +2380,37 @@ impl ZeroTrustFs {
         self.flush_pending_state_locked(true)
     }
 
+    /// Stop the debounce thread and wait for it; `None` when it is already
+    /// stopped.
+    fn stop_debounce_thread(&self) -> Option<thread::Result<()>> {
+        let handle = self
+            .debounce_thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()?;
+        *self.inner.debounce_mutex.lock().unwrap() = true;
+        self.inner.debounce_notify.notify_one();
+        Some(handle.join())
+    }
+
     /// Remove wall-clock scheduling from tests that require deterministic
     /// flush ownership. The caller must explicitly fsync or release every
     /// accepted mutation because Drop no longer owns a worker to stop.
     #[cfg(test)]
     pub(crate) fn stop_debounce_thread_for_test(&mut self) {
-        let Some(handle) = self.debounce_thread.take() else {
+        let Some(stopped) = self.stop_debounce_thread() else {
             return;
         };
-        {
-            let mut stop = self.inner.debounce_mutex.lock().unwrap();
-            *stop = true;
-            self.inner.debounce_notify.notify_one();
-        }
-        handle
-            .join()
-            .expect("debounce test worker must stop cleanly");
+        stopped.expect("debounce test worker must stop cleanly");
     }
 }
 
 impl Drop for ZeroTrustFs {
     fn drop(&mut self) {
-        let Some(handle) = self.debounce_thread.take() else {
+        let Some(stopped) = self.stop_debounce_thread() else {
             return;
         };
-        {
-            let mut stop = self.inner.debounce_mutex.lock().unwrap();
-            *stop = true;
-            self.inner.debounce_notify.notify_one();
-        }
-        if handle.join().is_err() {
+        if stopped.is_err() {
             eprintln!("zerotrust-drive: ERROR: debounce thread panicked during shutdown");
         }
         let result = {
@@ -2580,13 +2550,12 @@ fn io_to_errno(e: &std::io::Error) -> fuser::Errno {
 impl Filesystem for ZeroTrustFs {
     fn init(&mut self, _req: &Request, config: &mut fuser::KernelConfig) -> std::io::Result<()> {
         let _call = crate::telemetry::FuseCall::begin(crate::telemetry::FuseOp::Init);
-        let (max_write, max_readahead) = transfer_bounds(self.transfer_limit);
-        config.set_max_write(max_write).map_err(|allowed| {
+        config.set_max_write(MAX_WRITE).map_err(|allowed| {
             std::io::Error::other(format!(
-                "kernel rejected bounded write size {max_write} (allowed {allowed})"
+                "kernel rejected bounded write size {MAX_WRITE} (allowed {allowed})"
             ))
         })?;
-        if let Err(maximum) = config.set_max_readahead(max_readahead) {
+        if let Err(maximum) = config.set_max_readahead(MAX_READAHEAD) {
             // Some kernels advertise a smaller ceiling. Preserve that
             // stricter bound rather than failing an otherwise valid mount.
             if maximum != 0 {
@@ -2600,16 +2569,12 @@ impl Filesystem for ZeroTrustFs {
         Ok(())
     }
 
-    fn destroy(&mut self) {
+    fn destroy(&self) {
         let _call = crate::telemetry::FuseCall::begin(crate::telemetry::FuseOp::Destroy);
         // Stop the debounce thread first
-        {
-            let mut stop = self.inner.debounce_mutex.lock().unwrap();
-            *stop = true;
-            self.inner.debounce_notify.notify_one();
-        }
-        if let Some(handle) = self.debounce_thread.take()
-            && handle.join().is_err()
+        if self
+            .stop_debounce_thread()
+            .is_some_and(|stopped| stopped.is_err())
         {
             eprintln!("zerotrust-drive: ERROR: debounce thread panicked during shutdown");
         }
@@ -2660,18 +2625,8 @@ impl Filesystem for ZeroTrustFs {
         &self,
         _req: &Request,
         ino: INodeNo,
-        mode: Option<u32>,
-        uid: Option<u32>,
-        gid: Option<u32>,
-        size: Option<u64>,
-        atime: Option<fuser::TimeOrNow>,
-        mtime: Option<fuser::TimeOrNow>,
-        _ctime: Option<SystemTime>,
+        changes: fuser::SetAttr,
         _fh: Option<FileHandle>,
-        _crtime: Option<SystemTime>,
-        _chgtime: Option<SystemTime>,
-        _bkuptime: Option<SystemTime>,
-        _flags: Option<fuser::BsdFileFlags>,
         // FUSE_HANDLE_KILLPRIV_V2 is not negotiated, so the kernel clears suid/sgid itself.
         _kill_suid_gid: bool,
         reply: ReplyAttr,
@@ -2681,7 +2636,15 @@ impl Filesystem for ZeroTrustFs {
             reply.error(call.fail(fuser::Errno::EROFS));
             return;
         }
-        match self.setattr_inode(ino.0, mode, uid, gid, size, atime, mtime) {
+        match self.setattr_inode(
+            ino.0,
+            changes.mode.map(|mode| mode.bits()),
+            changes.uid,
+            changes.gid,
+            changes.size,
+            changes.atime,
+            changes.mtime,
+        ) {
             Ok(attr) => reply.attr(&TTL, &attr),
             Err(error) => reply.error(call.fail(io_to_errno(&error))),
         }
@@ -2839,10 +2802,12 @@ impl Filesystem for ZeroTrustFs {
         _req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        mode: u32,
-        _umask: u32,
+        kind: FileType,
+        mode: fuser::Mode,
+        _umask: fuser::Mode,
         _rdev: u32,
         owner: fuser::Owner,
+        _security_contexts: &[fuser::SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
         let call = crate::telemetry::FuseCall::begin(crate::telemetry::FuseOp::Mknod);
@@ -2851,8 +2816,11 @@ impl Filesystem for ZeroTrustFs {
             return;
         }
         trace!(
-            "FUSE: mknod parent={} name={:?} mode={:#o}",
-            parent.0, name, mode
+            "FUSE: mknod parent={} name={:?} kind={:?} mode={:#o}",
+            parent.0,
+            name,
+            kind,
+            mode.bits()
         );
         let name_str = match name.to_str() {
             Some(s) => s,
@@ -2861,7 +2829,11 @@ impl Filesystem for ZeroTrustFs {
                 return;
             }
         };
-        match self.mknod_name(parent.0, name_str, mode, owner) {
+        if kind != FileType::RegularFile {
+            reply.error(call.fail(fuser::Errno::ENOSYS));
+            return;
+        }
+        match self.mknod_name(parent.0, name_str, mode.bits(), owner) {
             Ok((ino, attr)) => {
                 reply.entry(&TTL, &attr, Generation(0));
                 trace!("FUSE: mknod replied ino={}", ino);
@@ -2875,12 +2847,13 @@ impl Filesystem for ZeroTrustFs {
         _req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        mode: u32,
-        _umask: u32,
-        flags: i32,
+        mode: fuser::Mode,
+        _umask: fuser::Mode,
+        flags: fuser::OpenFlags,
         // FUSE_HANDLE_KILLPRIV_V2 is not negotiated, so the kernel clears suid/sgid itself.
         _kill_suid_gid: bool,
         owner: fuser::Owner,
+        _security_contexts: &[fuser::SecurityContext<'_>],
         reply: ReplyCreate,
     ) {
         let call = crate::telemetry::FuseCall::begin(crate::telemetry::FuseOp::Create);
@@ -2890,7 +2863,9 @@ impl Filesystem for ZeroTrustFs {
         }
         trace!(
             "FUSE: create parent={} name={:?} mode={:#o}",
-            parent.0, name, mode
+            parent.0,
+            name,
+            mode.bits()
         );
         let name_str = match name.to_str() {
             Some(s) => s,
@@ -2899,7 +2874,7 @@ impl Filesystem for ZeroTrustFs {
                 return;
             }
         };
-        match self.create_name(parent.0, name_str, mode, flags, owner) {
+        match self.create_name(parent.0, name_str, mode.bits(), flags, owner) {
             Ok((ino, attr, fh)) => {
                 reply.created(
                     &TTL,
@@ -2919,9 +2894,10 @@ impl Filesystem for ZeroTrustFs {
         _req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        mode: u32,
-        _umask: u32,
+        mode: fuser::Mode,
+        _umask: fuser::Mode,
         owner: fuser::Owner,
+        _security_contexts: &[fuser::SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
         let call = crate::telemetry::FuseCall::begin(crate::telemetry::FuseOp::Mkdir);
@@ -2936,7 +2912,7 @@ impl Filesystem for ZeroTrustFs {
                 return;
             }
         };
-        match self.mkdir_name(parent.0, name_str, mode, owner) {
+        match self.mkdir_name(parent.0, name_str, mode.bits(), owner) {
             Ok((_ino, attr)) => reply.entry(&TTL, &attr, Generation(0)),
             Err(error) => reply.error(call.fail(io_to_errno(&error))),
         }
@@ -3006,7 +2982,7 @@ impl Filesystem for ZeroTrustFs {
             return;
         }
         if has_unsupported_rename_flags(flags) {
-            // fuser 0.19 forwards macOS renamex_np flags and requires EINVAL for
+            // fuser forwards macOS renamex_np flags and requires EINVAL for
             // unsupported rename flags; silently ignoring RENAME_EXCHANGE/SWAP
             // or RENAME_WHITEOUT could destroy data.
             reply.error(call.fail(fuser::Errno::EINVAL));
@@ -3143,19 +3119,6 @@ mod tests {
         encrypt_bytes,
     };
     use crate::store::testing::{file_entry, load, with_objects};
-
-    #[test]
-    fn transfer_bounds_follow_the_transport_limit_and_the_kernel_minimums() {
-        let chunk = store::CHUNK_SIZE as u32;
-        let read = store::MAX_FUSE_READ_SIZE as u32;
-        assert_eq!(transfer_bounds(None), (chunk, read));
-        assert_eq!(transfer_bounds(Some(4 << 20)), (4 << 20, 4 << 20));
-        assert_eq!(transfer_bounds(Some(1 << 20)), (1 << 20, 1 << 20));
-        assert_eq!(transfer_bounds(Some(64 << 20)), (chunk, read));
-        // fuser 0.19 rejects set_max_write(< 4096) and set_max_readahead(0).
-        assert_eq!(transfer_bounds(Some(512)), (4096, 512));
-        assert_eq!(transfer_bounds(Some(0)), (4096, 1));
-    }
 
     /// Derive a key with a fixed cheap test salt+params. Keeps the
     /// crypto-level unit tests fast and self-contained (no drive dir).
@@ -6992,9 +6955,13 @@ mod tests {
 
         // Writing a new file generation produces new ObjectRefs so cached
         // immutable objects never serve stale content.
-        let owner = fuser::Owner { uid: 501, gid: 20 };
+        let owner = fuser::Owner {
+            uid: 501,
+            gid: 20,
+            supplementary_gid: None,
+        };
         let (new_ino, _, new_fh) = reopened
-            .create_name(1, "chunk.bin", 0o600, libc::O_RDWR, owner)
+            .create_name(1, "chunk.bin", 0o600, fuser::OpenFlags(libc::O_RDWR), owner)
             .unwrap();
         reopened
             .write_inode_content(new_ino, 0, b"gen-one")
@@ -7020,7 +6987,11 @@ mod tests {
     fn child_name_index_consistent_across_mutations_rollbacks_orphans_and_fast_forward() {
         use crate::fault::FaultInjectionGuard;
 
-        let owner = fuser::Owner { uid: 501, gid: 20 };
+        let owner = fuser::Owner {
+            uid: 501,
+            gid: 20,
+            supplementary_gid: None,
+        };
         let assert_consistent = |ztfs: &ZeroTrustFs| {
             ztfs.inner.state.read().unwrap().assert_consistent();
         };
@@ -7034,7 +7005,13 @@ mod tests {
 
             // create_name + EEXIST
             let (f1, _, fh1) = ztfs
-                .create_name(1, "created.txt", 0o600, libc::O_RDWR, owner)
+                .create_name(
+                    1,
+                    "created.txt",
+                    0o600,
+                    fuser::OpenFlags(libc::O_RDWR),
+                    owner,
+                )
                 .unwrap();
             assert_consistent(&ztfs);
             assert_eq!(
@@ -7042,9 +7019,15 @@ mod tests {
                 Some(f1)
             );
             assert_eq!(
-                ztfs.create_name(1, "created.txt", 0o600, libc::O_RDWR, owner)
-                    .unwrap_err()
-                    .raw_os_error(),
+                ztfs.create_name(
+                    1,
+                    "created.txt",
+                    0o600,
+                    fuser::OpenFlags(libc::O_RDWR),
+                    owner
+                )
+                .unwrap_err()
+                .raw_os_error(),
                 Some(libc::EEXIST)
             );
             ztfs.write_inode_content(f1, 0, b"first").unwrap();
@@ -7253,7 +7236,11 @@ mod tests {
         let dir = crate::remote::TestDir::new("child-name-index-5000");
         let mut ztfs = ZeroTrustFs::new("pw", dir.path().to_path_buf());
         ztfs.stop_debounce_thread_for_test();
-        let owner = fuser::Owner { uid: 501, gid: 20 };
+        let owner = fuser::Owner {
+            uid: 501,
+            gid: 20,
+            supplementary_gid: None,
+        };
 
         let mut expected = Vec::with_capacity(COUNT);
         let create_start = Instant::now();

@@ -666,7 +666,6 @@ mod tests {
 
     #[test]
     fn sync_folder_refuses_other_instances_and_allows_its_own() {
-        use crate::fskit::BackendArg;
         use crate::remote::TestDir;
         use crate::remote::config::{ClientKind, Issuer};
         use crate::service::definition::{Custody, Definition, Instance};
@@ -693,7 +692,6 @@ mod tests {
                 encrypted_dir: store_dir.clone(),
                 mount_dir: mount_dir.clone(),
                 custody: Custody::File(base.join("passphrase")),
-                fuse_backend: BackendArg::Auto,
             },
             final_push_wait_secs: 60,
         };

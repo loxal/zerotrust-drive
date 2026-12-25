@@ -16,10 +16,11 @@
 //!   error is reported and the drive keeps serving. Interactively the next
 //!   signal retries; under a service manager, which sends a single stop
 //!   signal (see [`unattended`]), the drive retries every second by itself.
-//! - **Attaching** (an FSKit volume that serves but has not appeared yet):
-//!   the mount is abandoned at once, which ends the session like an unmount.
-//!   There is nothing to unmount yet, and waiting could outlast the service
-//!   manager's single stop signal.
+//! - **Attaching** (a macOS volume that serves but has not appeared yet): the
+//!   first signal is kept and unmounts the drive once it appears, for which
+//!   fuser waits at most 60 s; there is nothing to unmount before, and a
+//!   process that exits then leaves the volume behind. A second signal
+//!   terminates at once.
 //! - **Unmounting**: further signals are reported and ignored until the final
 //!   flush completes.
 //! - **Finishing** (the final upload of automatic remote sync, after the local
@@ -41,8 +42,7 @@ const HANDLED_SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SI
 
 enum Phase {
     Default,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    Attaching(PathBuf, Box<dyn Fn() + Send>),
+    Attaching(Option<libc::c_int>),
     Mounted(PathBuf),
     Unmounting,
     Finishing(Box<dyn Fn() + Send>),
@@ -121,28 +121,19 @@ pub(crate) fn install() -> Result<(), String> {
         .map_err(|error| format!("cannot start the signal thread: {error}"))
 }
 
-/// Route later signals to a graceful unmount of `mountpoint`.
+/// Keep the first later signal for [`mounted`], while the session serves a
+/// volume that has not appeared yet.
+pub(crate) fn attaching() {
+    *phase() = Phase::Attaching(None);
+}
+
+/// Route later signals, and one that [`attaching`] kept, to a graceful
+/// unmount of `mountpoint`.
 pub(crate) fn mounted(mountpoint: &Path) {
-    *phase() = Phase::Mounted(mountpoint.to_path_buf());
-}
-
-/// Route later signals to `abandon` while an FSKit volume at `mountpoint`
-/// serves but has not appeared yet.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn attaching(mountpoint: &Path, abandon: Box<dyn Fn() + Send>) {
-    *phase() = Phase::Attaching(mountpoint.to_path_buf(), abandon);
-}
-
-/// The volume [`attaching`] waited for has appeared: later signals unmount
-/// it. False when a signal abandoned the mount first.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn attached(mountpoint: &Path) -> bool {
-    let mut current = phase();
-    if !matches!(*current, Phase::Attaching(..)) {
-        return false;
+    let previous = std::mem::replace(&mut *phase(), Phase::Mounted(mountpoint.to_path_buf()));
+    if let Phase::Attaching(Some(signal)) = previous {
+        handle(signal);
     }
-    *current = Phase::Mounted(mountpoint.to_path_buf());
-    true
 }
 
 /// Restore the default signal behaviour once the FUSE session has ended, and
@@ -210,7 +201,7 @@ fn receive(set: libc::sigset_t) {
 fn handle(signal: libc::c_int) {
     let mut current = phase();
     match &*current {
-        Phase::Default => {
+        Phase::Default | Phase::Attaching(Some(_)) => {
             drop(current);
             crate::prompt::restore_terminal_after_signal();
             crate::telemetry::stop("signal", 128 + signal);
@@ -245,20 +236,12 @@ fn handle(signal: libc::c_int) {
                 signal_name(signal)
             );
         }
-        Phase::Attaching(..) => {
-            let Phase::Attaching(mountpoint, abandon) =
-                std::mem::replace(&mut *current, Phase::Unmounting)
-            else {
-                return;
-            };
-            drop(current);
-            announce_stop(signal);
+        Phase::Attaching(None) => {
+            *current = Phase::Attaching(Some(signal));
             eprintln!(
-                "zerotrust-drive: {} received before {} appeared; abandoning the mount",
-                signal_name(signal),
-                mountpoint.display()
+                "zerotrust-drive: {} received; unmounting as soon as the drive has appeared (send it again to stop immediately)",
+                signal_name(signal)
             );
-            abandon();
         }
         Phase::Mounted(mountpoint) => {
             let mountpoint = mountpoint.clone();
@@ -433,4 +416,27 @@ fn unmount(mountpoint: &Path) -> std::io::Result<()> {
         }
     }
     Err(last_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn a_signal_before_the_volume_appears_unmounts_it_afterwards() {
+        // Not a possible path, so the unmount reports EINVAL: not mounted.
+        let mountpoint = Path::new(std::ffi::OsStr::from_bytes(b"/absent\0"));
+        attaching();
+        handle(libc::SIGTERM);
+        assert!(matches!(*phase(), Phase::Attaching(Some(libc::SIGTERM))));
+        mounted(mountpoint);
+        assert!(matches!(*phase(), Phase::Unmounting));
+
+        attaching();
+        mounted(mountpoint);
+        assert!(matches!(&*phase(), Phase::Mounted(path) if path == mountpoint));
+        session_ended();
+        assert!(matches!(*phase(), Phase::Default));
+    }
 }
