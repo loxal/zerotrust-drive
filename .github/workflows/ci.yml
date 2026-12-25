@@ -60,9 +60,8 @@ jobs:
         run: |
           test_inventory="$(cargo test --locked -- --list)"
           for test_name in \
-            'v2::process_crash_tests::subprocess_sigkill_v2_durability_ext4' \
-            'v2::process_crash_tests::subprocess_sigkill_v2_gc_ext4' \
-            'v2::process_crash_tests::subprocess_sigkill_v1_to_v2_migration_ext4'
+            'store::process_crash_tests::subprocess_sigkill_store_durability_ext4' \
+            'store::process_crash_tests::subprocess_sigkill_store_gc_ext4'
           do
             printf '%s\n' "$test_inventory" | awk -v expected="$test_name: test" '$0 == expected { found += 1 } END { exit(found == 1 ? 0 : 1) }'
           done
@@ -78,21 +77,14 @@ jobs:
           ZDRIVE_RUN_PROCESS_CRASH_TESTS: "1"
           ZDRIVE_CRASH_TEST_ROOT: /mnt/zerotrust-drive-ext4
         run: |
-          test_name='v2::process_crash_tests::subprocess_sigkill_v2_durability_ext4'
+          test_name='store::process_crash_tests::subprocess_sigkill_store_durability_ext4'
           cargo test --locked "$test_name" -- --exact --ignored --nocapture
       - name: Run real SIGKILL GC quarantine and restore matrices on ext4
         env:
           ZDRIVE_RUN_PROCESS_CRASH_TESTS: "1"
           ZDRIVE_CRASH_TEST_ROOT: /mnt/zerotrust-drive-ext4
         run: |
-          test_name='v2::process_crash_tests::subprocess_sigkill_v2_gc_ext4'
-          cargo test --locked "$test_name" -- --exact --ignored --nocapture
-      - name: Run real SIGKILL v1-to-v2 migration matrix on ext4
-        env:
-          ZDRIVE_RUN_PROCESS_CRASH_TESTS: "1"
-          ZDRIVE_CRASH_TEST_ROOT: /mnt/zerotrust-drive-ext4
-        run: |
-          test_name='v2::process_crash_tests::subprocess_sigkill_v1_to_v2_migration_ext4'
+          test_name='store::process_crash_tests::subprocess_sigkill_store_gc_ext4'
           cargo test --locked "$test_name" -- --exact --ignored --nocapture
       - name: Unmount ext4 test filesystem
         if: always()
@@ -117,9 +109,8 @@ jobs:
             'storage::tests::macos_native_shim_coordinates_local_exact_paths' \
             'storage::tests::native_cloud_errors_keep_machine_readable_io_kinds' \
             'macos_integration_tests::ns_file_presenter_probe_observes_exact_descriptor_rooted_move' \
-            'v2::process_crash_tests::subprocess_sigkill_v2_durability_apfs' \
-            'v2::process_crash_tests::subprocess_sigkill_v2_gc_apfs' \
-            'v2::process_crash_tests::subprocess_sigkill_v1_to_v2_migration_apfs'
+            'store::process_crash_tests::subprocess_sigkill_store_durability_apfs' \
+            'store::process_crash_tests::subprocess_sigkill_store_gc_apfs'
           do
             printf '%s\n' "$test_inventory" | awk -v expected="$test_name: test" '$0 == expected { found += 1 } END { exit(found == 1 ? 0 : 1) }'
           done
@@ -139,25 +130,56 @@ jobs:
           ZDRIVE_RUN_PROCESS_CRASH_TESTS: "1"
           ZDRIVE_CRASH_TEST_ROOT: ${{ runner.temp }}
         run: |
-          test_name='v2::process_crash_tests::subprocess_sigkill_v2_durability_apfs'
+          test_name='store::process_crash_tests::subprocess_sigkill_store_durability_apfs'
           cargo test --locked "$test_name" -- --exact --ignored --nocapture
       - name: Run real SIGKILL GC quarantine and restore matrices on APFS
         env:
           ZDRIVE_RUN_PROCESS_CRASH_TESTS: "1"
           ZDRIVE_CRASH_TEST_ROOT: ${{ runner.temp }}
         run: |
-          test_name='v2::process_crash_tests::subprocess_sigkill_v2_gc_apfs'
-          cargo test --locked "$test_name" -- --exact --ignored --nocapture
-      - name: Run real SIGKILL v1-to-v2 migration matrix on APFS
-        env:
-          ZDRIVE_RUN_PROCESS_CRASH_TESTS: "1"
-          ZDRIVE_CRASH_TEST_ROOT: ${{ runner.temp }}
-        run: |
-          test_name='v2::process_crash_tests::subprocess_sigkill_v1_to_v2_migration_apfs'
+          test_name='store::process_crash_tests::subprocess_sigkill_store_gc_apfs'
           cargo test --locked "$test_name" -- --exact --ignored --nocapture
 
+  upgrade-scripts:
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      # The version the printed upgrade commands install.
+      SCRIPT_TOOLCHAIN: nightly-2026-10-08
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install FUSE
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update && sudo apt-get install -y libfuse3-dev fuse3
+          else
+            brew install macfuse
+          fi
+      - name: Install the scripts' toolchain
+        run: rustup toolchain install "$SCRIPT_TOOLCHAIN" --profile minimal --component rustfmt
+      - name: Test the upgrade scripts
+        run: |
+          for script in upgrade-store upgrade-settings; do
+            rustfmt "+$SCRIPT_TOOLCHAIN" --check --edition 2024 "upgrade/$script.rs"
+            # Cargo accepts only this file name for a lock file.
+            mkdir -p "$RUNNER_TEMP/$script"
+            cp "upgrade/$script.lock" "$RUNNER_TEMP/$script/Cargo.lock"
+            CARGO_RESOLVER_LOCKFILE_PATH="$RUNNER_TEMP/$script/Cargo.lock" \
+              cargo "+$SCRIPT_TOOLCHAIN" -Zscript test --locked --manifest-path "upgrade/$script.rs"
+          done
+      - name: Paste the commands zdrive prints
+        run: |
+          test_name='the_printed_commands_upgrade_what_was_refused'
+          test_inventory="$(cargo test --locked --test old_formats -- --list)"
+          printf '%s\n' "$test_inventory" | awk -v expected="$test_name: test" '$0 == expected { found += 1 } END { exit(found == 1 ? 0 : 1) }'
+          cargo test --locked --test old_formats "$test_name" -- --exact --ignored --nocapture
+
   release-linux:
-    needs: [test, durability-ext4, durability-apfs]
+    needs: [test, durability-ext4, durability-apfs, upgrade-scripts]
     if: startsWith(github.ref, 'refs/tags/v')
     strategy:
       matrix:
@@ -231,7 +253,7 @@ jobs:
           if-no-files-found: error
 
   release-macos:
-    needs: [test, durability-ext4, durability-apfs]
+    needs: [test, durability-ext4, durability-apfs, upgrade-scripts]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: macos-latest
     steps:
@@ -266,11 +288,15 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           pattern: zdrive-*
           path: dist
           merge-multiple: true
+      # The upgrade commands zdrive prints download these from this release.
+      - name: Add the upgrade scripts
+        run: cp upgrade/upgrade-{store,settings}.{rs,lock} dist/
       - name: Check the asset set and write SHA256SUMS
         working-directory: dist
         run: |
@@ -282,7 +308,11 @@ jobs:
             "zdrive-${version}-linux-x86_64.tar.gz" \
             "zdrive-${version}-linux-aarch64.tar.gz" \
             "zerotrust-drive_${version}_amd64.deb" \
-            "zerotrust-drive_${version}_arm64.deb" | LC_ALL=C sort)"
+            "zerotrust-drive_${version}_arm64.deb" \
+            upgrade-store.rs \
+            upgrade-store.lock \
+            upgrade-settings.rs \
+            upgrade-settings.lock | LC_ALL=C sort)"
           actual="$(find . -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort)"
           if [ "$actual" != "$expected" ]; then
             echo "::error::release assets differ from the expected set"
@@ -302,4 +332,6 @@ jobs:
             dist/zdrive-macos-aarch64
             dist/zdrive-*-linux-*.tar.gz
             dist/zerotrust-drive_*.deb
+            dist/upgrade-*.rs
+            dist/upgrade-*.lock
             dist/SHA256SUMS

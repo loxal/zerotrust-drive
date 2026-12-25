@@ -115,7 +115,7 @@ pub(crate) struct InstallArgs {
     pub(crate) fuse_backend: Option<BackendArg>,
 
     /// Store the passphrase again even if the custody already holds one,
-    /// for example after a passphrase rotation
+    /// for example after the passphrase was changed on another computer
     #[arg(long)]
     pub(crate) replace_passphrase: bool,
 }

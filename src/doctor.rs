@@ -146,7 +146,12 @@ pub(crate) fn run(args: DoctorArgs) -> i32 {
 /// One instance for the report; its advice becomes problems, since a
 /// refused or outdated instance does not start the way the operator expects.
 fn service_entry(status: service::ServiceStatus, problems: &mut Vec<String>) -> Service {
+    let refusal = status.refusal.as_ref().and_then(|read| read.as_ref().ok());
     for line in status.advice() {
+        let line = match refusal {
+            Some(record) if line == record.describe(&status.name) => record.explain(&status.name),
+            _ => line,
+        };
         problems.push(format!("service {}: {line}", status.name));
     }
     let held_deletions = status

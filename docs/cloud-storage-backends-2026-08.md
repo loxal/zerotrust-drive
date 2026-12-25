@@ -2,7 +2,7 @@
 
 # Cloud storage backends for zerotrust-drive
 
-Research date: 2026-08-03. Updated 2026-10-18 for native Google Drive API replication (0.17.0) and 2026-12-05 for native Yandex Disk REST API replication (0.25.0).
+Research date: 2026-08-03. Updated 2026-10-18 for native Google Drive API replication (0.17.0), 2026-12-05 for native Yandex Disk REST API replication (0.25.0), and 2026-12-25 for store format 3 (0.28.0). Measurements from before 0.28.0 were made with store format 2, which had the same object layout and commit order.
 
 ## Decision
 
@@ -36,17 +36,15 @@ None of these backends is a database, a shared POSIX filesystem, or a backup. On
 - Sync operates on individual files. None of the provider documentation reviewed exposes a multi-file transaction for an arbitrary synchronized folder.
 - Offline changes made on multiple devices can produce conflicts or divergent copies.
 - Deletion and corruption are synchronized. A separate versioned backup or snapshot is still required.
-- A package or bundle does not create a remotely atomic directory transaction. V2's simple opaque object directory remains more portable than relying on package semantics.
+- A package or bundle does not create a remotely atomic directory transaction. The store's simple opaque object directory remains more portable than relying on package semantics.
 
-The v1 format writes changed whole-file blobs and then replaces `_index.age`; a local or remote interruption can therefore leave v1 material from different commits without a recoverable normal-write intent. Those legacy stores retain their original caveats.
-
-The v2 format removes that blob/index publication dependency locally. It writes immutable authenticated chunks, tree objects, file roots, an index object, and a generation record before publishing an authenticated normal-write manifest and atomically exchanging the small authenticated `_root.age` pointer last. The displaced root and verified transaction manifests are retained as evidence. Deterministic tests return an injected error after write, file `fsync`, rename, directory `fsync`, evidence-retention, and recovery checkpoints, then retry recovery against that state. A separate subprocess harness delivers real `SIGKILL` at the same normal-write and recovery boundaries and verifies state in another process. The historical PR #1 baseline 64-kill matrix passed on local APFS, local loopback ext4, hosted APFS, and hosted x86 loopback ext4. Its expanded hosted run also passed 22 quarantine plus 14 quarantine-recovery, 9 restore plus 8 restore-recovery, and 65 v1-to-v2 migration plus 29 pending-root-recovery kill points in APFS/x86_64 loopback-ext4 CI. The current `0.13.0` tree reran all three matrices locally on APFS, but has not yet run in current hosted APFS or x86_64 loopback-ext4 CI. Those recovery fixtures represent the canonical post-rename and pending-root states, not every synthetically malformed artifact. The harnesses drive `ZeroTrustFs` and maintenance entrypoints directly rather than a live kernel-mounted FUSE filesystem. Neither method emulates power loss or a storage device that lies about `fsync`, so the old-or-new crash argument still depends on the documented local filesystem contract.
+Locally, a commit writes immutable authenticated objects first, then an authenticated intent, and exchanges the small `_root.age` last, so a process crash leaves the complete old or new state. [The store format](store-format-v3.md) has the argument and what the tests prove. That argument depends on the local filesystem contract and does not extend to the order in which a provider uploads the files.
 
 Cloud replication can still reorder those already durable files. A second machine may temporarily receive a new `_root.age` before every immutable object it references, or receive objects while retaining the old root. The first state fails closed on missing or incorrectly digested authenticated objects; the second continues to expose the complete old generation. The client does not synthesize missing data, fall back to an unrelated root, or expose a partially materialized generation. Users must wait for provider synchronization to finish and remount after the referenced objects arrive. Cloud sync remains asynchronous replication, not the store's concurrency protocol.
 
 This window is observable. In the 0.17.0 benchmark, Drive for desktop in Mirror mode uploaded a 1 GiB store's new `_root.age` 24 to 31 seconds before up to 261 of the objects it referenced, in every run, and after 200 small fsync'd edits 86 to 89 seconds before up to 654 of them, again in every run. With 2,000 small files the root was visible 504 to 510 seconds before up to 6,003 of its objects in two of three runs; in the third no poll saw the root ahead of its objects. Another machine reading the cloud copy during such a window would have seen a broken store. Native API replication closes the gap for Google Drive: it uploads immutable packs first, verifies each pack's md5 and size, and only then creates the generation's root record, so the remote is always at a complete old or new generation. A subprocess `SIGKILL` matrix at every push and pull checkpoint pins that property against an in-process fake Drive server.
 
-Writable v2 startup now traverses and authenticates every reachable file root, tree, and chunk before accepting mutations. This prevents committing on top of incompleteness already present at startup, but startup work is proportional to live data and may force placeholder downloads. It is not a continuous full-data scrub: post-mount in-place removal or corruption of an otherwise unchanged immutable object can be inherited by a later metadata generation. The client separately pins the namespace, objects, and evidence directory identities, but a complete per-commit content scrub would be proportional to all live data. A mount-wide sixteen-slot dirty overlay caps logical retained chunk bytes and requested steady-state capacities at 64 MiB while compact new/sparse tails coalesce repeated small writes until capacity pressure, close, `fsync`, or the dirty timer publishes a root-last generation. Allocator over-allocation and transient reallocation add bounded-operation overhead. Commit-heavy workloads can still amplify uploads substantially. Evidence-aware offline handling provides preview, reversible quarantine, and additive restore. New destructive purge is disabled because current platforms provide no atomic way to exclude a final concurrent rename, write, or hard-link mutation; quarantine therefore reclaims no storage. Historical growth, incomplete production File Provider coordination and real-iCloud qualification, provider ordering uncertainty, and the absence of provider transactions keep the implementation a durability-focused beta and a poor fit for sustained write-heavy use with any consumer sync provider.
+Every mount traverses and authenticates everything the store references before it accepts a write. This prevents committing on top of an incomplete store, but the work grows with the size of the store and may force placeholder downloads. Damage after the mount is found by the next one. Commit-heavy workloads can amplify uploads substantially. Garbage collection moves unreachable objects aside without deleting them, because current platforms provide no atomic way to exclude a final concurrent rename, write, or hard-link mutation. Provider ordering, incomplete production File Provider coordination, and the absence of provider transactions keep the implementation a durability-focused beta and a poor fit for sustained write-heavy use with any consumer sync provider.
 
 ### Google Drive in Mirror mode
 
@@ -69,7 +67,7 @@ Costs and limitations:
 - Mirroring `My Drive` downloads the full `My Drive`, not only the `zerotrust-drive` folder. Users with large existing Drives may need substantial disk space or a dedicated Google account.
 - Google Drive for desktop is an additional installed process with filesystem and privacy permissions.
 - Google's official desktop client supports macOS and Windows, but not Linux. Native API replication (0.17.0) uses the public Drive REST API instead and runs on Linux and macOS.
-- Google documents upload quotas and item-count limits. V2 no longer rewrites whole file ciphertext, but immutable chunks and retained generations increase object count. Garbage collection therefore has to remain explicit, evidence-preserving, and aware of provider synchronization rather than deleting unfamiliar objects opportunistically.
+- Google documents upload quotas and item-count limits. The store never rewrites whole file ciphertext, but immutable chunks and retained generations increase object count. Garbage collection therefore has to remain explicit, evidence-preserving, and aware of provider synchronization rather than deleting unfamiliar objects opportunistically.
 
 Sources:
 
@@ -81,7 +79,7 @@ Sources:
 - [Google Drive for desktop on macOS File Provider](https://support.google.com/drive/answer/12178485?hl=en)
 - [Google Drive for desktop system requirements](https://support.google.com/drive/answer/2375082?co=GENIE.Platform%3DDesktop&hl=en)
 
-Google documents a Pause Sync control. This is useful for rekey and migration operations. Its troubleshooting documentation also describes conflict copies, Lost & Found recovery, quota failures, retry behavior, and File Provider initialization errors.
+Google documents a Pause Sync control. This is useful for upgrades and maintenance. Its troubleshooting documentation also describes conflict copies, Lost & Found recovery, quota failures, retry behavior, and File Provider initialization errors.
 
 - [Pause or resume Google Drive sync](https://support.google.com/drive/answer/13470231?hl=en-en)
 - [Fix Google Drive for desktop sync errors](https://support.google.com/drive/answer/2565956?co=GENIE.Platform%3DDesktop&hl=en)
@@ -92,7 +90,7 @@ Google retains revisions for ordinary non-Google files under documented retentio
 
 ### Native Google Drive API replication
 
-Since 0.17.0 `zdrive` can replicate a local v2 store itself, as rclone does for its encrypted remotes. Google receives only packs of already encrypted and authenticated `.z2` objects, exact copies of each published `_root.age`, the non-secret `_kdf.json`, a plaintext format marker, and advisory leases. Every remote file is created once and never overwritten or deleted. Setup, commands, limits, and the benchmark are in the README.
+Since 0.17.0 `zdrive` can replicate a local store itself, as rclone does for its encrypted remotes. Google receives only packs of already encrypted and authenticated objects, exact copies of each published `_root.age` and `_kdf.json`, a plaintext format marker, and advisory leases. Every remote file is created once and never overwritten. Setup, commands, limits, and the benchmark are in the README.
 
 Drive behavior that shapes the design:
 
@@ -143,13 +141,13 @@ Its limitations for this implementation are:
 
 - Current macOS iCloud Drive behavior exposes File Provider-style placeholders and materialization. Without Keep Downloaded, reads may require network materialization.
 - Keep Downloaded and eviction require separate empirical gates. A folder pinned Keep Downloaded is the correct SIGKILL target, but that same policy may reject or immediately reverse local-copy eviction. The implemented transition gate therefore fails closed unless a second explicitly user-selected folder reports `isKeepDownloaded=0`; it never toggles Finder policy itself. None of the three new retained-fixture gates across these two roots has run in this change set. The older query-only `StoreRoot` audit of the selected root is also unrun and makes no Keep Downloaded claim.
-- Apple says an individual folder or file over 50 GB is usually marked Ineligible. V2's deliberately retained authenticated history and evidence can approach this conservative operational ceiling well before live plaintext does, even after orphan GC.
-- Apple describes coordinated access as essential for shared and iCloud files. A safe exact-URL, no-presenter `NSFileCoordinator` shim and capability-rooted storage boundary are implemented and tested. Pinned immutable-object publication now uses the direct StoreRoot backend, but coordinated production routing and every other path family remain disabled and unwired. Correct integration must retain both the canonical File Provider presentation URL and the pinned directory descriptor, then coordinate exact KDF and maintenance controls; v1 indexes, blobs, reads, writes, migration, and cleanup; and every v2 root, object, manifest, staging, evidence, GC, migration, read, rename, and deletion path. Coordinating only the parent directory, `_index.age`, or `_root.age` would be misleading.
+- Apple says an individual folder or file over 50 GB is usually marked Ineligible. The deliberately retained authenticated history and evidence can approach this conservative operational ceiling well before live plaintext does, even after orphan GC.
+- Apple describes coordinated access as essential for shared and iCloud files. A safe exact-URL, no-presenter `NSFileCoordinator` shim and capability-rooted storage boundary are implemented and tested. Pinned immutable-object publication now uses the direct StoreRoot backend, but coordinated production routing and every other path family remain disabled and unwired. Correct integration must retain both the canonical File Provider presentation URL and the pinned directory descriptor, then coordinate the key file and every root, object, manifest, staging, evidence, GC, read, rename, and deletion path. Coordinating only the parent directory or `_root.age` would be misleading.
 - Apple provides native clients for its platforms and Windows, but no general iCloud Drive REST API or native Linux filesystem client.
 - Finder exposes current per-item state, but troubleshooting and historical incident information are less detailed than Google's.
-- Neither Apple nor Google documents a contract for every internal filename used by this format. New stores avoid leading-dot and AppleDouble-like v2 names, but a two-device round trip of the complete backing folder is still required before trusting a provider/client version.
+- Neither Apple nor Google documents a contract for every internal filename used by this format. New stores avoid leading-dot and AppleDouble-like names, but a two-device round trip of the complete backing folder is still required before trusting a provider/client version.
 
-Apple documents numbered filenames and explicit version selection when offline edits conflict. A generated `_index 2.age` for v1 or `_root 2.age` for v2 cannot be merged meaningfully. The client scans for provider-generated siblings of v1 blobs and indexes, the v2 root and object directory, KDF metadata, and migration/rekey controls; iCloud placeholder names; malformed or provider-conflicted staging names; and stale write temps before startup recovery and before each commit. It pins the selected object namespace and canonical inactive-format controls for the lifetime of a mount, then fails closed if delayed synchronization changes that topology. Syntactically valid ready files left before authenticated intent publication are preserved as unbound evidence and select no generation, so they do not permanently block retry. V2's authenticated parent-generation link can prove whether one candidate directly follows another, but it does not authorize silently choosing between divergent provider copies.
+Apple documents numbered filenames and explicit version selection when offline edits conflict. A generated `_root 2.age` cannot be merged meaningfully. The client scans for provider-generated siblings of the root, the object directory and the key file; iCloud placeholder names; malformed or provider-conflicted staging names; and stale write temps before startup recovery and before each commit. It pins the selected object namespace for the lifetime of a mount, then fails closed if delayed synchronization changes it, or brings back files of an older store format. Syntactically valid ready files left before authenticated intent publication are preserved as unbound evidence and select no generation, so they do not permanently block retry. The authenticated parent-generation link can prove whether one candidate directly follows another, but it does not authorize silently choosing between divergent provider copies.
 
 - [Apple: Resolve document conflicts](https://support.apple.com/en-gb/guide/mac-help/mh40780/26/mac/26)
 - [Apple Technical Note TN2336: File conflicts](https://developer.apple.com/library/archive/technotes/tn2336/)
@@ -174,7 +172,7 @@ Sources:
 
 The object workload and conflict contract are the main reasons not to promote Proton yet:
 
-- Proton officially warns that large numbers of small files or deeply nested folders can take significantly longer to synchronize than one large file with the same total size. V2 deliberately creates many immutable chunk, tree, generation, manifest, and evidence files, so this warning describes its normal backing-store shape rather than an edge case.
+- Proton officially warns that large numbers of small files or deeply nested folders can take significantly longer to synchronize than one large file with the same total size. The store deliberately creates many immutable chunk, tree, generation, manifest, and evidence files, so this warning describes its normal backing-store shape rather than an edge case.
 - Proton does not publish a general macOS conflict-name contract in the documentation reviewed. Its Windows shared-folder documentation says a conflict may rename a file or create a new version. Web duplicate upload offers Replace existing, Keep both with a numbered suffix, or Skip. Every renamed sibling, numbered copy, and alternate control version must therefore be treated as retained conflict evidence rather than harmless provider clutter.
 - The current FAQ says an uploaded file is limited by remaining account storage rather than a separate maximum file size. Names are limited to 1-255 characters and same-directory duplicate names are forbidden. No documented item-count, folder-child, or depth guarantee was found. Trash counts against quota, and reclaimed capacity can take time to appear.
 
@@ -232,12 +230,12 @@ Sources:
 - [Yandex Disk Linux installation](https://yandex.com/support/yandex-360/customers/disk/desktop/linux/en/installation)
 - [Yandex Disk Linux commands](https://yandex.com/support/yandex-360/customers/disk/desktop/linux/en/cli-commands)
 
-The REST API has some properties that fit v2 and others that do not:
+The REST API has some properties that fit this store and others that do not:
 
 - Upload obtains a temporary URL and then sends one `PUT`. The default `overwrite=false` behavior is a good match for publishing immutable objects without replacement.
 - The upload URL expires after 30 minutes. The documentation says to re-upload after a `500` or `503`; it does not document a Google-style resumable session with a durable acknowledged offset. A `202` response can mean that bytes were received but have not yet been moved into Yandex Disk.
 - File move is available, but overwrite is documented as deleting the existing target and moving the source. The reviewed documentation does not promise POSIX-atomic replacement, conditional `If-Match`, compare-and-swap, or directory durability. A future direct Yandex adapter must therefore keep `_root.age` conflict checks and must not map a successful API call to local `rename` plus directory `fsync` semantics.
-- Resource metadata includes MD5 and modification time. Those fields are useful for transfer diagnostics but do not replace v2's authenticated object digest and generation chain.
+- Resource metadata includes MD5 and modification time. Those fields are useful for transfer diagnostics but do not replace the store's authenticated object digest and generation chain.
 
 The remote layout of 0.17.0's Google replication needs neither overwrite nor move: packs and per-generation root records are created once and never replaced, and fork detection works on a listing. Since 0.25.0 `zdrive` implements a native Yandex Disk REST adapter (`src/remote/yandex.rs`) over the `RemoteProvider` trait using `https://cloud-api.yandex.net/v1/disk` with `overwrite=false` uploads (mapping HTTP 409 conflicts on differing content to `RemoteError::Conflict`), paginated listings, `Range` downloads, permanent delete for advisory leases, and the shared `aws-lc-rs` hybrid-PQC `ureq` TLS stack. Without resumable sessions it re-sends a whole pack (64 MiB target) after an interrupted `PUT`, and because `202` can mean the bytes have not reached Disk yet, every upload confirms the resource's size and MD5 via `GET /v1/disk/resources` before returning or creating a root record. WebDAV stays out of scope, and the 30-day upload allowance below remains a material constraint for write-heavy copy-on-write stores.
 
@@ -249,9 +247,9 @@ Sources:
 
 The consumer sync and quota behavior makes Yandex a poor default for a frequently written COW store:
 
-- Yandex says the desktop client uploads only the changed part of an ordinary modified file, but also warns that simultaneous multi-device edits can duplicate or lose files. V2 avoids in-place data-object replacement, yet concurrent `_root.age` publication still requires the one-writer rule and sibling preservation.
-- Free accounts accept files up to 1 GB and paid Yandex 360 plans up to 50 GB. V2's bounded chunks avoid this per-file limit.
-- The upload allowance is only twice the account's current storage capacity. Its 30-day accounting period begins with the first upload and resets every 30 days; it is not a continuously rolling window. Once reached, writes and uploads are disabled until the period resets. Creating immutable COW objects, migration output, and new evidence files consumes that allowance even when live plaintext size is unchanged; merely retaining old bytes consumes storage capacity rather than additional upload allowance.
+- Yandex says the desktop client uploads only the changed part of an ordinary modified file, but also warns that simultaneous multi-device edits can duplicate or lose files. The store avoids in-place data-object replacement, yet concurrent `_root.age` publication still requires the one-writer rule and sibling preservation.
+- Free accounts accept files up to 1 GB and paid Yandex 360 plans up to 50 GB. Bounded chunks avoid this per-file limit.
+- The upload allowance is only twice the account's current storage capacity. Its 30-day accounting period begins with the first upload and resets every 30 days; it is not a continuously rolling window. Once reached, writes and uploads are disabled until the period resets. Creating immutable COW objects, upgrade output, and new evidence files consumes that allowance even when live plaintext size is unchanged; merely retaining old bytes consumes storage capacity rather than additional upload allowance.
 - WebDAV has required a paid Yandex 360 plan since June 22, 2026. Yandex describes it as network-only, dependent on stable connectivity, and less capable than its desktop app. WebDAV deletion bypasses Trash permanently. It is unsuitable as the primary writable filesystem under `zerotrust-drive`; use a fully synchronized local folder instead.
 
 Sources:
@@ -352,57 +350,37 @@ A broader May 2025 Mac discussion contains both favorable and unfavorable experi
 
 Only one mounted `zerotrust-drive` instance may write a store at a time. Before moving to another computer, the user must unmount the first instance and wait until the provider explicitly reports that synchronization is complete.
 
-Provider conflict resolution is not a concurrency mechanism. In v1, encrypted index versions cannot be merged, and provider-generated sibling indexes can strand otherwise valid encrypted blobs. In v2, `_root.age` is the sole mutable visibility pointer and each authenticated generation names its parent, but two concurrent children of one parent are still divergent histories that require human reconciliation. The application fingerprints the complete active `_index.age` for v1 or `_root.age` for v2 and the exact `_kdf.json`, scans for alternate control artifacts, and refuses a local commit when a check indicates a competing or interrupted generation. Maintenance locks contain a hashed operating-system machine identity and PID so a lock synchronized from another device is not declared stale by probing its PID on the wrong host. These controls are detection, not a cross-machine lease or remote transaction, so the one-writer rule remains mandatory.
+Provider conflict resolution is not a concurrency mechanism. `_root.age` is the sole mutable visibility pointer and each authenticated generation names its parent, but two concurrent children of one parent are still divergent histories that require human reconciliation. The application fingerprints the active `_root.age` and the exact `_kdf.json`, scans for alternate control artifacts, and refuses a local commit when a check indicates a competing or interrupted generation. These controls are detection, not a cross-machine lease or remote transaction, so the one-writer rule remains mandatory.
 
 Native API replication adds remote checks without changing the rule. A push lists the remote root records first and refuses when the remote head is not the generation this replica last synced; two root records for one generation with different bytes are a fork, and every command then fails closed and preserves both. A mounted replica keeps an advisory lease (random replica id, two-minute heartbeat, fresh for ten minutes) and mounts read-only while another replica's lease is fresh. A change watcher latches a running mount read-only when another replica publishes. Drive has no conditional update, leases depend on clocks and listings can lag, so these narrow the window for a mistake rather than making concurrent writers safe.
 
-After a mounted instance detects such a conflict, it latches persistence off until remount. Writes return read-only errors and flush/fsync report the stored conflict even if the provider later removes or hides the sibling. V2 recovery moves only byte-for-byte verified transaction artifacts into transaction-bound evidence names after authenticating the intent and generation relationship; it does not unlink roots or manifests. A separately fsynced manifest anchor lets remount detect a provider replacement raced with that move. Exact directory pins and checks prevent a persistent replacement visible at a validation boundary from looking self-healed or silently discarding evidence. They cannot atomically exclude an ABA provider rename or a change in the final check-to-root-exchange interval, so the local old-or-new proof assumes a stable selected namespace during publication and does not claim a provider transaction.
+After a mounted instance detects such a conflict, it latches persistence off until remount. Writes return read-only errors and flush/fsync report the stored conflict even if the provider later removes or hides the sibling. Recovery moves only byte-for-byte verified transaction artifacts into transaction-bound evidence names after authenticating the intent and generation relationship; it does not unlink roots or manifests. A separately fsynced manifest anchor lets remount detect a provider replacement raced with that move. Exact directory pins and checks prevent a persistent replacement visible at a validation boundary from looking self-healed or silently discarding evidence. They cannot atomically exclude an ABA provider rename or a change in the final check-to-root-exchange interval, so the local old-or-new proof assumes a stable selected namespace during publication and does not claim a provider transaction.
 
-Remote partial materialization is also an error, not an empty store. If `_kdf.json`, `_root.age`, a v2 write manifest, or referenced immutable objects arrive without their required counterparts, do not delete the directory and do not initialize a replacement drive. Wait for synchronization, preserve every artifact, and retry with the same passphrase. A missing object, digest mismatch, unsupported root, or root that is neither the authenticated old nor new generation fails closed.
-
-The visible lock itself is also eventually synchronized. Two offline or partitioned machines can each believe they created it first, so machine-bound ownership does not make simultaneous maintenance safe. Foreign, legacy PID-only, and malformed locks are preserved for manual reconciliation rather than deleted automatically.
+Remote partial materialization is also an error, not an empty store. If `_kdf.json`, `_root.age`, a write manifest, or referenced immutable objects arrive without their required counterparts, do not delete the directory and do not initialize a replacement drive. Wait for synchronization, preserve every artifact, and retry with the same passphrase. A missing object, digest mismatch, unsupported root, or root that is neither the authenticated old nor new generation fails closed.
 
 ### Not a backup
 
-Cloud synchronization copies deletion, corruption, and a bad rekey result. Users need a separate versioned snapshot or backup outside the synchronized tree. Provider trash and revision history are recovery conveniences, not sufficient backup guarantees.
+Cloud synchronization copies deletion and corruption. Users need a separate versioned snapshot or backup outside the synchronized tree. Provider trash and revision history are recovery conveniences, not sufficient backup guarantees.
 
-The backup must include an exact copy of `_kdf.json`. Its Argon2id salt is not secret, but it is availability-critical: loss or corruption makes every encrypted object undecryptable even when the passphrase is known.
+The backup must include an exact copy of `_kdf.json`. It holds the encrypted data key: loss or corruption makes every encrypted object undecryptable even when the passphrase is known. Back it up again after a passphrase change.
 
-### Safe rekey or migration
+### Safe maintenance of a synchronized store
 
-The explicit `--migrate-v2` operation is resumable. It authenticates a migration plan, retains the v1 source ciphertext, records per-file progress, verifies the reachable immutable objects, and publishes `_root.age` through the normal root-last commit. Re-run it with the same passphrase after interruption; do not remove its plan, receipts, v1 blobs, or `_index.age` to force progress. V2 passphrase rotation is not implemented, so do not improvise an in-place cloud rekey for a v2 store.
+This applies to a format upgrade, compaction, and garbage collection. A passphrase change only replaces `_kdf.json`, but needs steps 1, 2 and 9 as well. The README describes the commands.
 
 1. Unmount the store on every device and confirm that no process is writing it.
 2. Wait for the provider to report fully synchronized.
 3. Create or verify an independent recoverable snapshot outside the synchronized tree.
 4. Pause Google Drive or Proton Drive sync. For iCloud beta, take the Mac offline after synchronization is complete because iCloud has no equivalent general Pause Sync control. For Yandex, stop the desktop application or Linux daemon only after its status reports complete.
-5. Run the complete rekey or migration locally.
-6. Validate that the migrated store opens and its expected contents are readable before removing the snapshot.
+5. Run the complete operation locally. If it is interrupted, run it again before anything else touches the store.
+6. Validate that the store opens and its expected contents are readable before removing the snapshot.
 7. Resume Google Drive, Proton Drive, or Yandex synchronization, or reconnect the iCloud Mac.
-8. For v1, wait until every changed blob and `_index.age` is fully uploaded. For v2, wait until every new immutable object, authenticated migration or write artifact, and `_root.age` is fully uploaded. Do not mount the store elsewhere during this interval.
+8. Wait until every new file and `_root.age` is fully uploaded. Do not mount the store elsewhere during this interval.
 9. Only after synchronization completes may another device download the complete store and mount it.
 
-### Safe offline v2 orphan quarantine
+`--confirm-sync-paused` records an operator assertion; it cannot pause a provider, exclude a remote writer, or prove that every replica has converged.
 
-Apply the same unmount, synchronization, independent-snapshot, and provider-pause sequence before
-GC. Run `--gc-v2` first; it does not modify the encrypted backing store or persist a plan and prints
-a deterministic plan ID. Use that exact ID with `--gc-v2-quarantine` and
-`--confirm-sync-paused`. Quarantine is resumable and moves exact object bytes without unlinking them.
-After validation, restore that exact plan when the objects should return to the live namespace.
-Physical purge is disabled. `--gc-v2-purge` authenticates the plan and then returns an error
-pointing to quarantine and restore without changing any byte or name. Any legacy purge artifacts
-are preserved and fail closed.
-
-Do not delete the authenticated GC operation directory by hand. Preview and quarantine stop on
-pending migration/rekey state, provider siblings, unknown or legacy purge evidence, or a stale
-live inventory. Restore is intentionally narrower and additive: it authenticates the current key,
-stored GC operation, and exact candidate state and remains available after unrelated live-root or
-evidence drift so it can put authenticated quarantined bytes back. Missing/corrupt planned
-objects, ambiguous source/quarantine copies, or legacy purge artifacts still fail closed. The
-confirmation flag records an operator assertion; it cannot pause a provider, exclude a remote
-writer, or prove that every replica has converged.
-
-V2 deliberately retains immutable objects from more than one generation, so a mixture of object generations in the cloud directory is expected and is not itself corruption. Only the authenticated `_root.age` selects the visible generation. A provider may nevertheless deliver that root before its dependencies; the receiving client must remain unavailable and fail closed until all authenticated objects materialize. The root-last proof applies to the local durability protocol and its recovery model, not to provider upload order. The one-writer rule and waiting for complete replication remain mandatory.
+A store deliberately retains immutable objects from more than one generation, so a mixture of object generations in the cloud directory is expected and is not itself corruption. Only the authenticated `_root.age` selects the visible generation. A provider may nevertheless deliver that root before its dependencies; the receiving client must remain unavailable and fail closed until all authenticated objects materialize. The one-writer rule and waiting for complete replication remain mandatory.
 
 ## Support wording
 

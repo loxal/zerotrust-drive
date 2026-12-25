@@ -63,6 +63,10 @@ script_dir=$(cd "$(dirname "$0")" && pwd)
 repo_root=$(cd "$script_dir/../.." && pwd)
 [ -f "$repo_root/LICENSE" ] || die "$repo_root/LICENSE is missing"
 [ -f "$repo_root/README.md" ] || die "$repo_root/README.md is missing"
+upgrade_files=(upgrade-store.rs upgrade-store.lock upgrade-settings.rs upgrade-settings.lock)
+for file in "${upgrade_files[@]}"; do
+    [ -f "$repo_root/upgrade/$file" ] || die "$repo_root/upgrade/$file is missing"
+done
 
 if [ -z "${SOURCE_DATE_EPOCH:-}" ]; then
     SOURCE_DATE_EPOCH=$(git -C "$repo_root" log -1 --format=%ct 2>/dev/null) ||
@@ -85,10 +89,11 @@ rm -rf "$work"
 trap 'rm -rf "$work"' EXIT
 stage="$work/debian/$package"
 doc="$stage/usr/share/doc/$package"
+upgrade="$stage/usr/share/$package/upgrade"
 
 umask 022
 # dpkg-shlibdeps finds the package root by its DEBIAN directory.
-install -d -m 0755 "$stage/DEBIAN" "$stage/usr/bin" "$doc"
+install -d -m 0755 "$stage/DEBIAN" "$stage/usr/bin" "$doc" "$upgrade"
 install -m 0755 "$binary" "$stage/usr/bin/zdrive"
 strip --remove-section=.comment --remove-section=.note "$stage/usr/bin/zdrive"
 
@@ -126,6 +131,9 @@ $package ($version) unstable; urgency=medium
 EOF
 } | gzip -9n >"$doc/changelog.gz"
 gzip -9n <"$repo_root/README.md" >"$doc/README.md.gz"
+for file in "${upgrade_files[@]}"; do
+    install -m 0644 "$repo_root/upgrade/$file" "$upgrade/$file"
+done
 
 find "$stage" -type d -exec chmod 0755 {} +
 find "$stage" -type f -exec chmod 0644 {} +
@@ -158,9 +166,9 @@ Priority: optional
 Homepage: $homepage
 Description: client-side encrypted FUSE drive with Google Drive sync
  ZeroTrust Drive (zdrive) mounts a FUSE filesystem whose files are encrypted
- on the client with XChaCha20-Poly1305 under an Argon2id-derived key before
- they reach the backing directory, so a sync folder or Google Drive only
- ever holds ciphertext.
+ on the client with XChaCha20-Poly1305 before they reach the backing
+ directory, so a sync folder or Google Drive only ever holds ciphertext. The
+ passphrase unlocks the key through Argon2id.
  .
  Google Drive sync through the Drive API is built in. Synchronized data is
  encrypted by default; plain, unencrypted sync is an explicit opt-in.

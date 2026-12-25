@@ -5,56 +5,38 @@
 <img src="assets/icon/zerotrust-drive.svg" width="96" alt="ZeroTrust Drive icon: a locked folder">
 
 FUSE-based encrypted overlay filesystem. You work with decrypted files in the mount directory
-while all data is stored encrypted at rest with XChaCha20-Poly1305 AEAD encryption, under a key
-derived from your passphrase with Argon2id (the `.age` file extension is a naming convention -
-not the age crate).
+while all data is stored encrypted at rest with XChaCha20-Poly1305 AEAD encryption, under a random
+key that only your passphrase unlocks, through Argon2id.
 
 The cloud storage service receives user content and filesystem metadata only as ciphertext through
-the backing directory. That store also exposes non-secret plaintext KDF parameters, object sizes,
-names, timing, and account metadata. A provider's desktop sync process still runs on the endpoint
-and may have local access to the separate plaintext mount, so ordinary endpoint security remains
-necessary. New stores use the v2 format:
-immutable authenticated chunks on a 4 MiB logical grid, sparse copy-on-write radix trees, immutable metadata
-generations, and a small authenticated `_root.age` visibility pointer. A plaintext `_kdf.json`
-holds only the key-derivation salt and bounded cost parameters (not secret - see
-[Encryption](#encryption)). The encrypted index stores the full directory tree, permissions,
-sizes, timestamps, and opaque file-root references. Without the correct passphrase, this metadata
-and every data object are unreadable.
+the backing directory. That store also exposes the non-secret passphrase settings and the encrypted
+data key in `_kdf.json`, object sizes and names, timing, and account metadata. A provider's desktop
+sync process still runs on the endpoint and may have local access to the separate plaintext mount,
+so ordinary endpoint security remains necessary.
+
+A store keeps file data in immutable encrypted chunks of at most 4 MiB and the directory tree,
+permissions, sizes and times in encrypted index pages. A small `_root.age` names the current
+generation and is the only file that changes. The [store format](docs/store-format-v3.md) has the
+details. Version 0.28 introduced this format; stores of older versions are upgraded with a
+script, see [Upgrading from an older version](#upgrading-from-an-older-version).
 
 Point `--encrypted-dir` at a fully local cloud-sync folder and its provider handles replication
 of the ciphertext. Placeholder/on-demand storage is not a safe backing filesystem for this tool.
 For Google Drive, `zdrive` can instead replicate a store outside any synced folder through the
 Drive API itself; see [Native Google Drive API sync](#native-google-drive-api-sync).
 
-V2 does not buffer complete open files. Read, write, and flush memory are bounded independently of
-logical file size: a bounded read decrypts at most one fixed-size chunk at a time in addition to
-the bounded response buffer, and flush contains metadata rather than complete file content. Sparse
-writes do not materialize holes. New, sparse, and short dirty tails retain only the bytes reached by
-a write, beginning with a 4 KiB reservation and growing geometrically up to the 4 MiB chunk ceiling.
-Changing an existing full base chunk still authenticates and retains that complete chunk. The
-sixteen-slot limit caps retained logical dirty bytes and requested steady-state capacities at
-64 MiB; allocator over-allocation and one transient old-plus-new buffer during growth add overhead.
-Existing v1 stores still mount for compatibility and retain their legacy whole-file RAM behavior
-until explicitly migrated with `--migrate-v2`.
+Memory for file contents does not depend on file sizes. A read decrypts one chunk at a time, and
+unsaved writes hold at most sixteen chunks (64 MiB). Holes in sparse files take no space. The index
+is held in memory, so memory does grow with the number of files: about 90 MB at 100,000 files.
 
-If the selected authenticated root (or legacy v1 index), exact KDF metadata, or pinned control
-topology changes externally while mounted, zerotrust-drive refuses the next local commit instead
-of overwriting the external generation. It also fails closed when it finds provider-generated sibling
-v1 blobs or indexes, the v2 root or object namespace, KDF metadata, or maintenance controls; iCloud
-index-placeholder names; ambiguous non-UTF-8 top-level, control, or evidence entries; an unreferenced canonical blob that
-could collide with future allocation; malformed or provider-conflicted staging names; or a stale
-temp from an interrupted write. Valid transaction-ready files left before authenticated intent
-publication remain unreferenced evidence: they are preserved, do not select a generation, and do
-not prevent a fresh retry.
-The mounted instance then latches read-only and persistence calls fail until remount, even if
-synchronization later hides the conflicting artifact. Preserve every copy before reconciling.
-Never mount the same store on two computers at once.
+If the store changes underneath a mounted drive, zerotrust-drive refuses the next commit instead of
+overwriting the other change. It also stops when it finds conflict copies made by a sync program,
+cloud placeholders, or unknown files where only its own belong. The drive is then read-only until
+it is mounted again, even if the conflicting file disappears. Preserve every copy before
+reconciling. Never mount the same store on two computers at once.
 
-Metadata changes flush after 5 seconds without another change and after at most 30 seconds of
-continuous dirty activity. Clean opens and clean `fsync` calls leave randomized ciphertext stable.
-V2 writes fresh immutable objects and publishes an authenticated copy-on-write generation; only
-the small `_root.age` pointer changes last. Updates atomically exchange it and retain the displaced
-root as transaction evidence; the first generation is published with atomic no-replace.
+Changes are saved after 5 seconds without another change, after at most 30 seconds of continuous
+work, and on every `fsync`. Opening files, or `fsync` without a change, writes nothing.
 
 ### Quick start
 
@@ -118,8 +100,8 @@ no-presenter `NSFileCoordinator` shim and capability-rooted storage boundary are
 tested. The shim is Swift over a minimal Objective-C exception guard; the guard stays
 Objective-C because Swift cannot catch the `NSException`s Foundation raises on misuse, and a
 regression test proves an exception raised beneath Swift frames is contained instead of
-aborting mid-commit. Pinned v2 immutable-object publication now uses the direct `StoreRoot` backend while
-retaining descriptor-rooted `openat` writes and the same write, file-fsync, and directory-fsync
+aborting mid-commit. Objects are published through the direct `StoreRoot` backend with
+descriptor-rooted `openat` writes and the same write, file-fsync, and directory-fsync
 checkpoints. Coordinated production mode and every remaining backing path family are still
 disabled and unwired; enabling only partial coordination would give a false guarantee and can
 introduce nested-coordination failures. A local `NSFilePresenter` probe verifies exact
@@ -130,10 +112,9 @@ iCloud folders in this change set.
 Apple says an individual iCloud Drive folder or file over 50 GB is usually marked Ineligible.
 Treat that as a conservative operational ceiling rather than a precisely specified recursive
 quota contract. The relevant planning number here is the complete accumulated ciphertext footprint,
-including unreachable copy-on-write objects and retained evidence, not the visible plaintext size. Offline v2 GC can authenticate and
-reversibly quarantine exact unreachable objects, but new physical purge is deliberately disabled:
-portable pathname APIs cannot exclude a final concurrent rename, write, or hard-link race without
-risking conflict evidence. Quarantine therefore does not reclaim space. Use iCloud only for stores
+including objects nothing uses any more and retained evidence, not the visible plaintext size.
+[Garbage collection](#garbage-collection) moves unused objects aside but does not delete them by
+itself. Use iCloud only for stores
 that remain comfortably below the limit, monitor the encrypted folder, and migrate away before it
 approaches 50 GB.
 
@@ -141,7 +122,7 @@ Proton Drive is an experimental macOS backing target. Use a dedicated folder und
 mark the complete encrypted folder **Make Available Offline**, and verify the client's last
 successful synchronization before mounting or moving to another device. Proton's macOS client
 uses Apple File Provider, and Proton officially warns that large numbers of small files can take
-substantially longer to synchronize. This is directly relevant to v2's immutable-object layout.
+substantially longer to synchronize. This is directly relevant to a store of many immutable objects.
 Proton's own end-to-end encryption is welcome defense in depth, but it is not part of this
 project's trust argument: `zerotrust-drive` must independently encrypt and authenticate the data
 before Proton receives it. Keep the ZeroTrust Drive passphrase separate, retain Proton's recovery
@@ -150,7 +131,7 @@ transfer tool rather than a mounted or continuously synchronized filesystem; rcl
 reverse-engineered Proton backend is not supported for a writable store.
 
 Yandex Disk is an experimental secondary target. Since 0.25.0 `zdrive` supports native Yandex Disk
-REST API replication for encrypted v2 stores (`zdrive remote auth --provider yandex`, using
+REST API replication for encrypted stores (`zdrive remote auth --provider yandex`, using
 `https://cloud-api.yandex.net/v1/disk` with `overwrite=false` uploads, size/MD5 confirmation, and
 listing-based fork detection; see [Yandex Disk REST API remote](#yandex-disk-rest-api-remote)). For
 folder-sync mode, prefer a fully local synchronized folder, not WebDAV. Yandex's documented upload
@@ -164,85 +145,31 @@ Use one active mount, wait for sync to finish before switching computers, and ke
 versioned snapshot. See the [2026 cloud backend and user-experience review](docs/cloud-storage-backends-2026-08.md)
 for the technical tradeoffs, vendor documentation, and reported failure modes.
 
-Normal v2 commits never overwrite a referenced data object. They publish every immutable chunk,
-tree node, file root, index, and generation first; publish an AEAD-authenticated normal-write
-manifest; then atomically switch `_root.age` last (exchange for an update, no-replace for the first
-root). Recovery accepts only the exact authenticated old or new root and never falls back around a
-corrupt object. Deterministic tests return an injected
-error after every write, file fsync, namespace publication/rename, directory fsync,
-evidence-retention, and recovery checkpoint, then retry recovery against that state. An opt-in
-subprocess matrix also uses real `SIGKILL` after every checkpoint and verifies recovery in a fresh
-process. The baseline 64-kill normal-write/recovery matrix passes on local APFS, local loopback
-ext4, hosted APFS, and hosted x86 loopback ext4. [GitHub PR #1](https://github.com/loxal/zerotrust-drive/pull/1) recorded the hosted unit job in
-2m19s, APFS in 1m17s, and x86 ext4 in 1m23s. Dedicated matrices also pass locally on APFS and in
-hosted APFS/x86_64 loopback ext4: 22 GC quarantine plus 14 quarantine-recovery deaths, 9 GC restore plus 8 restore-recovery deaths, and
-65 v1-to-v2 migration plus 29 pending-root recovery deaths. The migration matrix exposed and
-helped fix completed-migration and late-publication root-sibling bypasses. The final expanded
-[hosted run](https://github.com/loxal/zerotrust-drive/actions/runs/30805725643) passed the 216-test job in 1m58s,
-APFS in 1m19s, and x86_64 loopback ext4 in 1m06s. The harnesses exercise `ZeroTrustFs` and maintenance
-entrypoints directly; they are not live kernel-mounted FUSE tests. The maintenance suites repeat
-death from selected canonical post-rename and pending-root recovery states, not every synthetic
-malformed-artifact combination. Neither test emulates power loss,
-torn sectors, controller caches, remote-provider ordering, or a device that lies about `fsync`;
-the claim still relies on the documented filesystem contract. See the
-[store format and crash argument](docs/store-format-v3.md).
+#### Durability
 
-Each normal-write death is inspected in a fresh process before recovery: the
-crash-visible root must authenticate either the byte-identical old generation
-or the complete new generation and every reachable object. The matrices pin
-their audited checkpoint counts, fail when their opt-in environment is absent,
-and hosted CI verifies each exact test name before executing it.
+A commit writes all new objects first, then an authenticated record of what it is about to do, and
+switches `_root.age` last in one atomic step. After a crash the store holds exactly the old or
+the new state, and the next mount finishes or discards the interrupted commit. Damage is reported,
+never skipped. The [store format](docs/store-format-v3.md#why-a-crash-is-safe) explains why this
+holds and what the tests prove: an injected error after every write, sync and rename, and a real
+`SIGKILL` at the same points on APFS and ext4. Every push to `main` runs these tests, and mounts the
+real binary through the Linux kernel (`tests/live_fuse.rs`).
 
-The old-or-new proof is a local process-crash proof under the one-writer rule and a stable selected
-object namespace during the root-publication syscall. The mount retains exact namespace,
-`objects`, and `evidence` directory descriptors; immutable generation/index reads and writes use
-the pinned `objects` descriptor. The v2 immutable-object write family enters through a direct
-exact-path `StoreRoot` operation, requires that its parent descriptor is the same pinned directory,
-and verifies each newly published final name, inode, link count, length, and bytes. Evidence
-inventory, atomic no-replace moves, and durable manifest hard links use
-the pinned `evidence` descriptor. Commit, recovery, and migration revalidate the canonical
-directory identities around publication and evidence retention.
-Those checks fail closed for a replacement present at a validation boundary, but POSIX cannot
-atomically couple a child-directory identity check to the separate `_root.age` exchange. A provider
-replacement in that final interval can be detected only after the root became visible. This is a
-provider-concurrency beta limitation, not part of the process-crash proof; preserve all artifacts
-and remount only after synchronization has settled.
+Every mount first reads and authenticates everything the current generation and the retained
+history need. A partly synchronized store is therefore refused instead of extended, but mount time
+grows with the size of the store, and placeholders would be downloaded. Keep the complete encrypted
+folder local. Damage that happens after the mount is found by the next one.
 
-Writable v2 startup traverses and authenticates every file root, tree, and chunk reachable from
-the active generation. It authenticates the new-generation graph named by every retained manifest
-or manifest-ready artifact, and it authenticates each completed update's exact displaced root.
-Both sides are walked through their parent chains to the declared origin, validating every
-historical index and file graph. Provider replacement therefore cannot leave apparently valid but
-unusable conflict or lineage evidence. This prevents a partially synchronized machine from committing on top of
-incompleteness present at startup, but can make mount time proportional to live and retained history and can force
-placeholder downloads. The full scrub is not repeated before every commit; post-mount in-place
-object loss or corruption can be inherited by a later metadata generation. Keep the complete
-backing folder local before mounting.
+The guarantee covers process crashes with one writer. It does not cover power loss on a disk that
+lies about a finished sync, or a sync program that replaces directories during a commit: that is
+detected, but possibly only after the new root became visible.
 
-A pending canonical write manifest is checked the same way before recovery changes any name: its
-complete new lineage and its exact displaced old root and lineage must already be readable through
-the retained namespace. Recovery cannot make incomplete evidence look completed for one mount.
+The store is durability-focused beta. A small save writes two or three objects, 24 KB in a
+store of 100,000 files, so programs that `fsync` after every small write create many objects and
+uploads. Complete iCloud coordination, passing tests against real iCloud folders, and the order in
+which providers upload files remain open.
 
-V2 is currently a durability-focused beta. A bounded dirty overlay coalesces writes in up to sixteen
-4 MiB slots (64 MiB worst case) across the mount before a root-last flush; compact tails begin at
-4 KiB and grow only to the highest written byte. Pressure flushes the prior overlay before accepting
-another chunk. This removes complete-file buffering and repeated object creation for edits that
-remain in one dirty interval, but close/fsync-heavy workloads and many small files can still amplify
-copy-on-write object counts and uploads. Evidence-aware orphan handling is explicit and offline: preview does not
-modify the encrypted backing store or persist a plan, and quarantine is reversible. Physical
-purge is disabled and refused without modifying the store because no supported portable primitive makes
-it safe against concurrent inode mutation. The quarantine framework selects only authenticated objects proven
-unreachable, never committed history or conflict/recovery evidence, but currently reclaims no
-storage. Sustained write-heavy production use is not yet recommended.
-
-Every push to `main` runs the hosted APFS and x86 loopback-ext4 SIGKILL matrices; they have
-passed for every release since `0.13.0`. Since `0.16.0` the hosted Linux job also mounts the real
-binary through the kernel (`tests/live_fuse.rs`) and checks that SIGINT, SIGTERM and SIGHUP
-unmount, flush and exit cleanly, and that a busy mount keeps serving. The beta status is
-unchanged: live macOS mount coverage, complete File Provider coordination, passing real
-iCloud-backed tests, remote-provider ordering, and safe evidence retirement remain open.
-
-Retired evidence to recheck before changing the v2 beta status:
+Retired evidence to recheck before changing the beta status:
 
 - `docs/reliability-investigation-2026-08.md` - ZeroTrust Drive reliability investigation: v2
   durability findings, NSFileCoordinator and Proton Drive evaluations, the small-file measurement
@@ -267,7 +194,7 @@ synthetic siblings or recursively deletes a provider-managed child.
     set keep_downloaded_test macos_integration_tests::real_icloud_keep_downloaded_gate
     cargo test --locked -- --list | string match -q "$keep_downloaded_test: test"
     cargo test --locked "$keep_downloaded_test" -- --exact --ignored --nocapture
-    set sigkill_test v2::process_crash_tests::subprocess_sigkill_v2_durability_icloud
+    set sigkill_test store::process_crash_tests::subprocess_sigkill_store_durability_icloud
     cargo test --locked -- --list | string match -q "$sigkill_test: test"
     cargo test --locked "$sigkill_test" -- --exact --ignored --nocapture
 
@@ -306,24 +233,17 @@ local APFS/File Provider behavior and settled retention of the synthetic recogni
 siblings. It does not prove provider-generated conflict metadata handling, remote upload order, or
 atomic visibility on a second Mac.
 
-Legacy v1 commits still have the historical blob-before-index crash window. Migrate important v1
-stores before relying on root-last atomicity.
+A brand-new store publishes `_kdf.json` before its first root. If initialization stops in between,
+the directory has a key file but no root, which looks the same as a store that has not fully
+arrived from the cloud. zdrive therefore never sets such a directory up again as an empty drive.
+Delete it only when you know that no data was ever saved in it, or restore the missing files.
 
-A brand-new store publishes `_kdf.json` before its first authenticated root. If initialization stops
-between those publications, restart refuses the KDF-only directory because it is indistinguishable
-from incompletely synchronized existing data. Preserve and inspect the directory; delete it only
-when you can prove that no user data was ever committed, or restore the missing cloud generation.
-KDF creation rechecks for a provider-arriving v1 index, v2 root, or write manifest immediately
-before and after publication and retains its durable temp on conflict. POSIX still cannot
-atomically test three independent control names while creating a fourth; a provider arrival in the
-remaining interval can leave an incompatible canonical KDF beside preserved conflict evidence.
-Do not delete either side automatically.
-Back up `_kdf.json` separately with the encrypted store. Its salt is not secret, but losing or
-corrupting this single file makes every ciphertext undecryptable even with the correct passphrase.
+Back up `_kdf.json` separately with the encrypted store. It holds the encrypted data key: without
+this one file nothing can be decrypted, even with the correct passphrase.
 
 ### Native Google Drive API sync
 
-Since 0.17.0 `zdrive` can replicate a v2 store to Google Drive through the Drive REST API itself, as
+Since 0.17.0 `zdrive` can replicate a store to Google Drive through the Drive REST API itself, as
 rclone does for its encrypted remotes, instead of leaving the upload to Drive for desktop. The
 store stays a complete local directory, outside every folder a desktop client syncs, on each
 computer that uses it. `zdrive` uploads the objects it has already encrypted and authenticated, so
@@ -366,8 +286,8 @@ named remote:
   anywhere. `--account` is suggested to Google, and a sign-in with another account is refused.
 - The prompt asks for the store passphrase: it seals the refresh token with XChaCha20-Poly1305
   under an Argon2id key in `~/.config/zerotrust-drive/remotes/gdrive.json` (mode `0600`). Remote
-  commands never accept the built-in demo passphrase or an empty one. After a rekey, run
-  `zdrive remote auth` again. `--passphrase-file FILE` reads it from a file only you can read.
+  commands never accept the built-in demo passphrase or an empty one.
+  [`zdrive change-passphrase`](#changing-the-passphrase) seals it again. `--passphrase-file FILE` reads it from a file only you can read.
 
 A Google app password cannot reach Drive: app passwords serve older apps that sign in with a
 password, such as mail clients, while the Drive API accepts only OAuth. The one-time consent above takes its place;
@@ -406,7 +326,7 @@ the token.
 
 #### Yandex Disk REST API remote
 
-Since 0.25.0 `zdrive` also replicates encrypted v2 stores directly to Yandex Disk through its REST
+Since 0.25.0 `zdrive` also replicates encrypted stores directly to Yandex Disk through its REST
 API (`https://cloud-api.yandex.net/v1/disk`, never WebDAV), sharing the same `aws-lc-rs`
 hybrid-PQC TLS stack, append-only pack/root layout, and listing-based fork detection as Google
 Drive:
@@ -472,8 +392,7 @@ Keep the store out of synced folders, then mount it with `--remote`:
 
 `push` and `pull` take the store's transaction lock, so they refuse a mounted store; a mount with
 `--remote` already does both. `status` reports one of: in sync, local ahead (push), remote ahead
-(pull), no remote store, remote store without a generation, a different store (other key
-material), DIVERGED or FORKED, and exits with status 1 for the last three. A push resumes
+(pull), no remote store, remote store without a generation, a different store, DIVERGED or FORKED, and exits with status 1 for the last three. A push resumes
 interrupted uploads, including a resumable upload session that a killed process had begun.
 
 On both providers, `remote verify --full` downloads every pack afresh, even if a local copy
@@ -488,7 +407,7 @@ root/epoch records, or missing reachable objects, publishes a new authenticated 
 `epochs/` to fence concurrent pushers and competing GCs, and deletes pre-checkpoint root records
 before packs. By default it reclaims only strictly unreachable orphan packs and duplicate pack
 copies so lagging replicas can still fast-forward; pass `--prune-pre-checkpoint` after pushing a
-`--compact-v2` checkpoint to reclaim pre-checkpoint history, `--repack` to compact partially-live
+`--compact` checkpoint to reclaim pre-checkpoint history, `--repack` to compact partially-live
 packs into new verified packs before deleting the old ones, and `--permanent` on Google Drive to
 bypass the 30-day Drive bin (Yandex Disk deletes are always permanent).
 
@@ -528,8 +447,8 @@ store passphrase to unseal its credential.
 Inside the chosen Drive folder:
 
     zdrive-remote.json             plaintext marker: remote format, store format, creating version
-    _kdf.json                      exact copy of the store's non-secret KDF parameters
-    packs/<id>.zpk                 encrypted .z2 objects concatenated into packs of about 64 MiB
+    key-<store>-<number>-<md5>.json   exact copies of the store's _kdf.json, one per passphrase change
+    packs/<id>.zpk                 encrypted objects concatenated into packs of about 64 MiB
     roots/<generation>-<id>.zr     exact bytes of each uploaded _root.age
     leases/                        advisory leases of mounted replicas, named by random replica ids
     epochs/<epoch>-<id>.ze         append-only authenticated GC epoch fences (created lazily on first GC apply)
@@ -547,7 +466,8 @@ inside the store.
 
 #### What Google sees
 
-Google stores ciphertext, the non-secret KDF parameters, the number and sizes of packs, the
+Google stores ciphertext, the non-secret passphrase settings with the encrypted data key, a random
+store id, the number of passphrase changes, the number and sizes of packs, the
 generation numbers in root-record names, upload times, lease heartbeat times, and the OAuth
 client that uploaded them. It never receives a passphrase, a key, a file name, or plaintext
 content. Anyone holding the Google account can still delete or roll back the remote copy, so
@@ -588,7 +508,7 @@ this Mac, four rounds each, the median fell from 35.4 s to 6.0 s. Requests were 
 
 - Normal replication keeps every pack and root record append-only until you run `zdrive remote gc
   --apply --confirm-no-active-writers` (with `--prune-pre-checkpoint` after pushing a
-  `--compact-v2` checkpoint to reclaim old generations, and optionally `--repack` for partially-live
+  `--compact` checkpoint to reclaim old generations, and optionally `--repack` for partially-live
   packs). Replicas lagging behind a pruned checkpoint must re-bootstrap into an empty directory.
 - A pull downloads the missing packs before installing their objects, so it temporarily needs
   about twice the missing data in free disk space.
@@ -601,7 +521,8 @@ this Mac, four rounds each, the median fell from 35.4 s to 6.0 s. Requests were 
   marker has the smaller id wins and the other is refused. On Yandex Disk both write the same
   files; a computer that finds the other's store there stops before it uploads any data and says
   how to continue. This narrows the race but does not close it: create a store from one computer.
-- v1 stores are refused; run `--migrate-v2` first.
+- A remote folder of a version before 0.28 is refused and left alone. See
+  [Upgrading from an older version](#upgrading-from-an-older-version).
 
 ### Plain mode
 
@@ -695,7 +616,7 @@ complete local copy, nothing is streamed on demand, and changes on either side r
 **The files are not encrypted** - they are your existing Drive files, which Google can read. On
 Ubuntu:
 
-    sudo apt install ./zerotrust-drive_0.27.0_amd64.deb      # or _arm64.deb
+    sudo apt install ./zerotrust-drive_0.28.0_amd64.deb      # or _arm64.deb
     zdrive setup --mirror --account you@gmail.com
 
 Setup explains the plan and asks before it changes anything. It signs in with full Drive access:
@@ -779,8 +700,8 @@ into `services/<name>.cred`; systemd hands it to the drive only while it runs. E
 macOS and Ubuntu 24.04, it is kept in a file only you can read (`services/<name>.passphrase`, mode
 `0600`, or your own file through `--passphrase-file`). Anyone who can read that file, or a backup
 of it, can decrypt the drive, so keep the home directory protected. `--custody` selects the
-method explicitly; after a passphrase rotation, run `zdrive service install --name <name>
---replace-passphrase`.
+method explicitly. [`zdrive change-passphrase`](#changing-the-passphrase) also replaces the
+passphrase kept here.
 
 On stop, the drive flushes locally and then waits up to 60 seconds (`--final-push-wait SECS`) for
 its last upload. Data that missed it is durable locally and is uploaded first on the next start.
@@ -905,14 +826,14 @@ Ubuntu 22.04 and newer, and other distributions with glibc 2.34 or newer. On Deb
 download the `.deb` from the [releases page](https://github.com/loxal/zerotrust-drive/releases)
 and install it with apt, which also pulls in `fuse3`:
 
-    sudo apt install ./zerotrust-drive_0.27.0_amd64.deb    # or zerotrust-drive_0.27.0_arm64.deb
+    sudo apt install ./zerotrust-drive_0.28.0_amd64.deb    # or zerotrust-drive_0.28.0_arm64.deb
     zdrive --version
 
 On other distributions, install `fuse3` with the package manager (it provides `fusermount3`,
 which mounts the drive for a regular user) and unpack the tarball instead:
 
-    tar -xzf zdrive-0.27.0-linux-x86_64.tar.gz             # or zdrive-0.27.0-linux-aarch64.tar.gz
-    sudo install -m 0755 zdrive-0.27.0-linux-x86_64/zdrive /usr/local/bin/zdrive
+    tar -xzf zdrive-0.28.0-linux-x86_64.tar.gz             # or zdrive-0.28.0-linux-aarch64.tar.gz
+    sudo install -m 0755 zdrive-0.28.0-linux-x86_64/zdrive /usr/local/bin/zdrive
 
 Each release also lists `SHA256SUMS`; check the downloads with
 `sha256sum --check --ignore-missing SHA256SUMS`. Building from source (see
@@ -932,7 +853,7 @@ Access** and enable access for the terminal or application using the mount.
 
 ### Directory Layout
 
-    ~/.local/share/zerotrust-drive/store/   encrypted store of a bare `zdrive` ($XDG_DATA_HOME; ciphertext + non-secret KDF salt)
+    ~/.local/share/zerotrust-drive/store/   encrypted store of a bare `zdrive` (below $XDG_DATA_HOME)
     ~/z.drive/                              FUSE mount point of a bare `zdrive` - local (you work here)
     ~/.local/share/zerotrust-drive/<name>/  store of a drive set up with `zdrive setup --name <name>`
     ~/.config/zerotrust-drive/              remotes, service definitions, telemetry level (all 0600)
@@ -941,11 +862,9 @@ Access** and enable access for the terminal or application using the mount.
 The encrypted directory is auto-managed by zerotrust-drive. Do not modify its contents directly.
 Both paths are overridable via justfile variables or CLI flags `--encrypted-dir` / `--decrypted-dir`.
 
-**Changed in 0.18:** a bare `zdrive` used to keep its store in
-`~/g.drive/.zerotrust.drive.encrypted`, inside a Drive for desktop folder. If that store exists and
-the new default does not, zdrive refuses to start rather than create an empty drive beside it, and
-names both choices: mount the old store with `--encrypted-dir ~/g.drive/.zerotrust.drive.encrypted`,
-or move it, while it is not mounted, to `~/.local/share/zerotrust-drive/store`.
+Before 0.18 a bare `zdrive` kept its store in `~/g.drive/.zerotrust.drive.encrypted`. It no longer
+looks there: pass that directory with `--encrypted-dir`, or move it, while it is not mounted, to
+`~/.local/share/zerotrust-drive/store`.
 
 ### Usage
 
@@ -953,7 +872,6 @@ or move it, while it is not mounted, to `~/.local/share/zerotrust-drive/store`.
     just populate                                       # create test files on the mounted filesystem
     just umount                                         # unmount (decrypted dir becomes empty)
     just mount                                          # remount - files reappear from encrypted storage
-    cargo run -- --migrate-v2                           # explicitly migrate a v1 store, resumably
     just test                                           # run unit tests
     just release                                        # build optimized release binary
     just clean                                          # remove build artifacts (never the store)
@@ -970,76 +888,100 @@ signal, so it retries the unmount every second by itself until the file is close
 received before the drive is mounted, for example at the passphrase prompt, restores the terminal
 and terminates as usual.
 
-### Offline v2 compaction (`--compact-v2`)
+### Upgrading from an older version
 
-While mounted, active `_zdrive-v2/evidence/` entries are automatically folded into a hash-chained,
-AEAD-authenticated replica-local evidence ledger (`_zdrive-v2/ledger/`) once the watermark (4,096
-entries) is reached, moving retired per-transaction evidence into `_zdrive-v2/ledger/archive/`
-without unlinking any file.
+Version 0.28 reads only its own store format. It recognises older data, changes nothing, and
+prints the commands that upgrade it: `zdrive doctor` prints them for everything it knows,
+and so does every command that meets old data. A background drive stops with the same message
+instead of starting again and again.
 
-To bound generation lineage growth and make superseded pre-checkpoint generations eligible for
-reversible offline GC quarantine, unmount the store everywhere, pause cloud sync, and run:
+The upgrades are scripts, not part of `zdrive`. You need [Rust](https://rustup.rs). The printed
+commands download the script and its lock file from the release, check both against the SHA-256
+values built into `zdrive`, install the Rust version the script needs, and run it. The Linux
+packages contain the same files, the `.deb` in `/usr/share/zerotrust-drive/upgrade`.
 
-    zerotrust-drive --encrypted-dir /fully/local/store --compact-v2 --confirm-sync-paused
+**An encrypted store** (`upgrade-store.rs`, from every earlier version):
 
-Optional flags for `--compact-v2`:
+1. Unmount it on every computer: `zdrive service uninstall NAME` for a background drive, which
+   keeps its settings, or Ctrl+C where it runs. If the store lies in a folder that a sync program
+   watches, wait until it is up to date, then pause the program.
+2. Run the printed commands. With `--dry-run` before the path the script only checks the store and
+   reports the space it needs. It asks for the passphrase, or reads `ZEROTRUST_PASSPHRASE`.
+3. Mount as before, with the same passphrase, and check your files. A background drive starts again
+   with `zdrive service install --name NAME`.
+4. Delete the old store when you no longer need it. It stays unchanged beside the new one, as
+   `store.v2-backup` for example. In a synced folder, both are uploaded until you delete it.
 
-- `--keep-generations N`: keep the last `N` pre-checkpoint generations protected in local GC via
-  the replica-local ledger tip (default `0`).
-- `--evidence-only`: fold and archive completed evidence into `_zdrive-v2/ledger/` without
-  advancing `_root.age` or publishing an origin checkpoint (also rescues a store that exceeded
-  250,000 active evidence entries on an older binary).
-- `--allow-behind-remote`: allow compacting past generations not yet confirmed pushed to a locally
-  tracked remote. Prefer `zdrive remote push NAME` first: compaction and local GC can remove the only
-  objects that can repair an interrupted push.
+The script builds the new store beside the old one, reads everything back, compares it, and swaps
+the two in one step. It can be stopped at any time and run again. Until you delete the old store,
+you need space for both, except on file systems that share copied data, such as APFS and btrfs.
+Older generations are not carried over; they stay in the old store. The script refuses a store
+whose last migration or passphrase change by an older version is unfinished: open the store once
+with 0.27.0 to finish it.
 
-Multi-device remote users should upgrade `zdrive` on all replicas before running `--compact-v2`,
-because older binaries intentionally fail closed on origin-checkpoint generations and
-`_zdrive-v2/ledger/`.
+**Google Drive and Yandex Disk folders of encrypted stores** are not converted. Upload the upgraded
+store to a new folder, from the computer with the newest files:
 
-### Offline v2 orphan quarantine
+    zdrive remote auth   --remote NEW --folder-name "ZeroTrust Drive 2"     # Yandex: --folder-path
+    zdrive remote push   --remote NEW --encrypted-dir DIR
+    zdrive remote verify --remote NEW --encrypted-dir DIR --full
 
-Unmount the store everywhere, wait for every provider to report synchronization complete, make an
-independent snapshot, and pause synchronization on every device. Preview does not modify the
-encrypted backing store or persist a GC plan; it only acquires a local advisory process lock outside
-that store:
+On every other computer, sign in to the same folder and pull into an empty directory. Do not
+upgrade the store there too: two upgraded copies count as two different stores.
 
-    zerotrust-drive --encrypted-dir /fully/local/store --gc-v2
+    zdrive remote auth   --remote NEW --folder-name "ZeroTrust Drive 2"
+    zdrive remote pull   --remote NEW --encrypted-dir EMPTY_DIR
 
-Copy the exact plan ID from that preview. Quarantine moves only the named, still-unreachable
-immutable object bytes into its plan directory without unlinking those bytes; it is resumable and
-reversible:
+Then point the background drive at the new remote with `zdrive service install --name NAME ...`,
+forget the old one with `zdrive remote remove OLD`, and move its folder to the Drive bin yourself.
 
-    zerotrust-drive --encrypted-dir /fully/local/store --gc-v2-quarantine PLAN_ID --confirm-sync-paused
-    zerotrust-drive --encrypted-dir /fully/local/store --gc-v2-restore PLAN_ID --confirm-sync-paused
+**Settings** (`upgrade-settings.rs`): remotes with your own Google OAuth client, and plain or mirror
+folders first synced by 0.18. The script converts all of them at once and takes no path. A
+plain folder upgraded this way does not yet know which Drive folder it was synced with, so if
+files are missing on one side, the next sync holds the deletions until you confirm them.
 
-Physical purge is disabled because no portable primitive can atomically authenticate an inode and
-exclude concurrent rename, write, or hard-link mutation. The `--gc-v2-purge` flag remains
-parseable; it authenticates the plan and returns an error naming quarantine and restore without
-changing any name or byte:
+**Going back.** Move the new store aside, give the old one its name back, and use 0.27.0. Changes
+made since the upgrade are only in the new store. 0.27.0 refuses new stores and folders and does not
+change them. One exception is worth knowing: a computer that mirrors all of My Drive with 0.27.0
+does not recognise the new encrypted folder as one, so update all computers of an account.
 
-    zerotrust-drive --encrypted-dir /fully/local/store --gc-v2-purge PLAN_ID --confirm-sync-paused
+Renamed in 0.28: `--compact-v2` is `--compact`, `--gc-v2` is `--gc`, `--gc-v2-quarantine` is
+`--gc-quarantine`, and `--gc-v2-restore` is `--gc-restore`. `--rekey` is now
+`zdrive change-passphrase`. `--gc-v2-purge`, which always refused, is gone.
 
-Every plan-consuming operation re-authenticates the plan, and every GC action holds the one-writer
-process lock. Preview and quarantine reject pending maintenance, provider siblings, unknown or
-legacy purge evidence, and stale live roots or object inventory. Restore is deliberately narrower
-and additive: it authenticates the current key, stored plan, GC controls, and exact candidate
-state, then puts the planned objects back even if unrelated live roots or evidence changed after
-quarantine. Missing planned bytes, ambiguous source/quarantine copies, or legacy purge artifacts
-fail closed and stay untouched. Compact authenticated GC records and append-only staged-control
-evidence remain. Plans use portable authenticated store identity rather than a host-local absolute
-path; old path-bearing plans remain readable after relocation. V1 preview does not modify the
-encrypted backing store or persist GC state. This collector does not retire committed generations
-or recognized conflict/recovery evidence, and it cannot prove that a remote provider replica is
-current.
+### Compaction
 
-GC uses a 250,000-entry budget across metadata and control directories (namespace, ready controls,
-active uncompacted evidence, migration receipts, GC operations, controls, quarantines, and ledger
-metadata), while scanning immutable objects in `_zdrive-v2/objects/` in bounded prefix-bucketed
-streaming passes (at most 65,536 objects in RAM per pass). New plans use `gc_version = 2`
-digest-anchored summaries and cap each batch to 50,000 orphan candidates (64 MiB ciphertext cap);
-when more orphans exist, preview reports the total and subsequent `--gc-v2` + `--gc-v2-quarantine`
-runs process the remaining batches. Legacy `gc_version = 1` plans remain readable and restorable.
+Every save keeps the state before it, so a store grows with each change. Compaction makes the
+current state the oldest one that is needed. Unmount the store everywhere, pause cloud sync, and
+run:
+
+    zdrive --encrypted-dir DIR --compact --confirm-sync-paused
+
+- `--keep-generations N` keeps the last `N` states before it as well (default `0`).
+- `--evidence-only` only folds the records of finished commits into the authenticated ledger. A
+  mounted drive does this by itself from 4,096 records on; the option helps a store that has
+  more than 250,000.
+- `--allow-behind-remote` compacts states that a remote of this store has not received yet. Prefer
+  `zdrive remote push` first: later garbage collection can remove the only objects that can
+  complete an interrupted push.
+
+### Garbage collection
+
+After a compaction, `--gc` finds the objects nothing uses any more. Unmount the store everywhere,
+wait until cloud sync is complete, make an independent copy, and pause the sync on every
+device. The first command changes nothing and prints a plan id:
+
+    zdrive --encrypted-dir DIR --gc
+    zdrive --encrypted-dir DIR --gc-quarantine PLAN_ID --confirm-sync-paused
+    zdrive --encrypted-dir DIR --gc-restore PLAN_ID --confirm-sync-paused
+
+Quarantine moves exactly the objects of that plan to `_zdrive-v3/gc/PLAN_ID/`, and refuses if
+anything changed since the preview. It can be interrupted and run again, and `--gc-restore` moves
+the objects back. A plan covers at most 50,000 objects; repeat both commands for more.
+
+zdrive never deletes the quarantined objects, because it cannot rule out that a sync program
+replaces one of them at that moment. To free the space, check your files and then delete
+`_zdrive-v3/gc/PLAN_ID` yourself while the store is not mounted.
 
 ### Passphrase
 
@@ -1057,8 +999,8 @@ The passphrase comes from the first available source:
    empty passphrase unless `--allow-default-passphrase` is passed, and `--service` and `zdrive
    remote` never fall back to it.
 
-The legacy `--passphrase` flag is refused with exit code 2 because command-line arguments are
-visible to other local users in the process list. The explicit `--allow-default-passphrase`
+There is no option that takes the passphrase itself, because other local users can see command
+lines. The explicit `--allow-default-passphrase`
 override skips the prompt and exists only for throwaway tests. An existing store created with
 either insecure value remains accessible but prints a warning.
 
@@ -1070,107 +1012,39 @@ either insecure value remains accessible but prints a warning.
 The justfile never passes passphrases itself; it leaves the environment and the prompt to the
 binary.
 
-### Passphrase Rotation (Rekey)
+### Changing the passphrase
 
-This operation currently supports v1 only. V2 refuses passphrase rotation rather than risk a
-non-atomic `_kdf.json`/`_root.age` pair. Until a root-last v2 rekey transaction is implemented,
-export the decrypted data into a new v2 store created with the new passphrase.
+Unmount the drive, then run:
 
-Change the encryption passphrase for all files:
+    zdrive change-passphrase --encrypted-dir DIR
 
-    just rekey                                          # prompts for the current and new passphrase
-    just mount                                          # then mount with the new passphrase
+It asks for the current passphrase and twice for the new one, which needs at least 12 characters.
+Unattended, the new one comes from `ZEROTRUST_NEW_PASSPHRASE`. No file is encrypted again: the
+passphrase only unlocks the store's random data key, so this takes a moment and nothing is
+uploaded again.
 
-Or directly:
+It also updates the saved sign-ins of this store's remotes and the passphrases `zdrive service`
+keeps for it. A passphrase file of your own is only named, so change it yourself. If anything could
+not be updated, or the command was interrupted, run it again with the same two passphrases.
 
-    zdrive --rekey
+**Other computers.** The next push publishes the change. Another computer keeps working with the
+old passphrase, says that it was changed elsewhere, and never switches by itself: run the
+same command there with the same two passphrases.
 
-The new passphrase comes from `ZEROTRUST_NEW_PASSPHRASE`, or a confirmed terminal prompt. Only
-`--rekey` or `--continue-rekey` starts a rotation; an exported `ZEROTRUST_NEW_PASSPHRASE` alone is
-ignored with a note. The legacy `--new-passphrase` flag is refused with exit code 2 because
-command-line arguments are visible to other local users in the process list. Rotating to an empty
-or demo passphrase is refused.
-
-During rotation the filesystem mounts read-only - existing files are readable but writes
-return EROFS. Once re-encryption finishes the filesystem becomes read-write again. Ctrl+C
-unmounts as usual; if re-encryption is still running it then finishes in the foreground, and a
-second Ctrl+C stops it so `--continue-rekey` can resume it later.
-
-#### How rekey works
-
-The rekey process has two phases. Originals are not replaced until staging is complete, and
-post-commit recovery evidence is preserved when an operation cannot finish automatically.
-
-**Phase 1 - Staging**: Each file is decrypted with the old passphrase, re-encrypted with
-the new passphrase, and written into a hidden `.rekey_staging/` directory. The original
-files remain untouched throughout this phase.
-
-**Phase 2 - Rename pass**: Once every file has been staged, an immutable `_rekey.manifest`
-is written (the commit point). It records a compact fingerprint for every staged ciphertext.
-Each staged file is then atomically renamed over its original via a single `rename()` syscall.
-After a crash, recovery uses the fingerprint to distinguish a completed rename from a missing
-file without rewriting the whole manifest after every item. The encrypted index (`_index.age`)
-is always renamed last - until that final rename, the old passphrase can still open the drive.
-
-After all renames complete, `.rekey_staging/`, `_rekey.manifest`, and `_rekey.lock` are
-removed.
-
-#### Failure handling
-
-| Scenario | What happens | Recovery |
-|---|---|---|
-| **Ctrl+C / crash during Phase 1** (staging) | Originals untouched. `.rekey_staging/` contains partial re-encrypted files. | Next `--rekey` wipes the partial staging and starts fresh. Use `--continue-rekey` to resume instead (see below). |
-| **Ctrl+C / crash during Phase 2** (rename pass) | Some files may already be renamed; immutable fingerprints identify them. | **Automatic** - on next startup `recover_interrupted_rekey()` verifies the manifest and completes the remaining renames. No user action needed. |
-| **Wrong old passphrase** | Decryption of `_index.age` fails immediately. | Lock file removed, clear error shown. No files modified. |
-| **Disk full during staging** | Write fails, no manifest written. | `.rekey_staging/` cleaned up on next run. Originals intact. |
-| **Lock file exists** (`_rekey.lock`) | Another rekey may be in progress locally or on a synced device. | Machine-bound locks distinguish this host from a foreign owner and fail closed for foreign, legacy PID-only, or malformed records. Remove one manually only after verifying that no migration or rekey is active on any synced device. |
-| **New passphrase same as old** | Rejected before any work begins. | - |
-
-#### Resuming an interrupted rekey
-
-By default, if a `.rekey_staging/` directory exists from a previous cancelled run, a fresh
-`--rekey` invocation **wipes it and starts over**. This prevents mixed-key
-corruption if you changed your mind about the new passphrase.
-
-To resume where you left off (skipping already-staged files), use `--continue-rekey` and supply
-the same new passphrase again:
-
-    just rekey-resume                                   # resume interrupted staging
-
-Or directly:
-
-    zdrive --continue-rekey
-
-Before resuming, the passphrase is cryptographically probed against the staged index or one staged
-blob. Each staged item is then reused only if it decrypts to the current plaintext; otherwise that
-item is regenerated. ZeroTrust Drive does not persist the passphrase in the encrypted backing
-store. The terminal prompts keep both passphrases out of shell history and the process list;
-`--passphrase` and `--new-passphrase` are refused for that reason. When injecting
-`ZEROTRUST_PASSPHRASE` or `ZEROTRUST_NEW_PASSPHRASE` instead, use a protected method and clear the
-variables after use.
+**This does not lock out someone who already has your old passphrase** and an old copy of
+`_kdf.json`, for example from the cloud provider's history. After a real leak, create a new drive
+and copy your files into it.
 
 ### Limits
 
 Filenames are limited by this implementation to **255 UTF-8 bytes** on its POSIX targets.
 Operations that exceed this limit (create, mkdir, rename) return `ENAMETOOLONG`.
 
-V2 content uses a 4 MiB logical chunk grid and short random 128-bit object IDs. A tail or sparse
-chunk stores only its meaningful prefix rather than padding every ciphertext object to 4 MiB.
-Tree nodes have at most 256 children and file roots have a bounded radix height. Referenced object names are never overwritten.
-V1 disk filenames begin with a 6-digit hex counter (`000001.age` through `ffffff.age`) and grow
-beyond 6 digits when needed. The counter increases monotonically and is not reused after normal
-deletions. Rekey and format-migration transactions currently support at most **100,000 manifest
-entries** and a 64 MiB manifest. Live encrypted metadata indexes are capped at 64 MiB before decryption.
-The same cap is enforced before writing a new index, and authenticated index graph/blob/counter
-invariants are validated before mount and persistence. If acknowledged live mutations push the index
-over the cap, persistence latches read-only; those uncommitted mutations are not automatically
-rolled back, so operate comfortably below the limit. These explicit bounds prevent malformed
-cloud-supplied metadata from causing unbounded allocation.
+There is no fixed limit on the number of files, but the whole index is held in memory and a mount
+reads all of it. The [format](docs/store-format-v3.md#limits) lists every other limit.
 
-Maintenance locks carry a hashed operating-system machine identity and PID. This prevents a lock
-synced from another computer from being deleted merely because its PID is absent locally. It is
-still detection, not a distributed lease: eventual consistency can hide simultaneous lock creation,
-so concurrent computers remain unsupported.
+One process at a time can open a store. That lock works on one computer only: concurrent computers
+remain unsupported, because a cloud folder has no lock that both would see in time.
 
 ### Encryption
 
@@ -1182,20 +1056,19 @@ protocols. Random 192-bit nonces make accidental collision negligibly probable e
 long-lived per-drive key encrypts millions of objects and index generations.
 
 AEAD provides both confidentiality and integrity: if a file is tampered with or corrupted (e.g.
-during cloud sync), decryption fails rather than silently returning garbage. V2 associated data
+during cloud sync), decryption fails rather than silently returning garbage. Associated data
 binds each ciphertext to its object role and random object ID, while every authenticated parent
-stores the complete BLAKE2s-256 ciphertext digest of its child. V1 blobs remain bound to their
-stable on-disk filename. An attacker cannot swap a chunk, tree, index, or generation into another
+stores the complete BLAKE2s-256 ciphertext digest of its child. An attacker cannot swap a chunk, tree, index, or generation into another
 role without authentication failing. Whole-store rollback to an internally consistent old root is
 not defended against; that requires a trusted monotonic anchor outside the synchronized store.
 
-The passphrase is never used as a key directly. It is stretched into the 256-bit key with
-**Argon2id**, the memory-hard KDF that won the Password Hashing Competition, using a per-drive
+Files are encrypted with a random 256-bit data key. The passphrase only unlocks that key: it is
+stretched with **Argon2id**, the memory-hard KDF that won the Password Hashing Competition, using a per-drive
 random 16-byte salt and OWASP-baseline cost parameters (19 MiB memory, 2 iterations). The salt
-and parameters are stored in plaintext in `_kdf.json` - a salt is not a secret; its job is to
+and parameters are stored in plaintext in `_kdf.json`, next to the encrypted data key. A salt is not a secret; its job is to
 defeat precomputation and to make two drives with the same passphrase derive different keys.
 Memory-hardness is the primary defense against offline brute-forcing of the passphrase against
-the cloud-stored ciphertext. The salt is nevertheless availability-critical: preserve an
+the cloud-stored ciphertext. The file is nevertheless essential: preserve an
 independent exact copy of `_kdf.json` with every backup.
 
 Apple FileVault uses AES-XTS, which is designed for fixed-size disk sectors and does not
@@ -1204,42 +1077,15 @@ because its built-in authentication detects corruption or tampering automaticall
 
 #### On-disk format versions
 
-| Version | Drives | Key derivation | Cipher |
-|---|---|---|---|
-| **v2** | current new stores - have `_root.age` | Argon2id + per-drive salt | XChaCha20-Poly1305 immutable chunks, trees, generations, and root |
-| **v1** | 0.7+ - have a `_kdf.json` | Argon2id + per-drive salt | XChaCha20-Poly1305 (24-byte nonce) |
-| **v0** | pre-0.7 - no `_kdf.json` | homemade iterative KDF, no salt | ChaCha20-Poly1305 (12-byte nonce) |
+| Version | Written by | How to recognise it |
+|---|---|---|
+| **3** | 0.28 and later | `_kdf.json` with `"format_version": 2` |
+| **2** | 0.10 to 0.27 | `_root.age`, and `_kdf.json` with `"format_version": 1` |
+| **1** | 0.7 and later | `_index.age` and `_kdf.json`, but no `_root.age` |
+| **0** | before 0.7 | `_index.age` but no `_kdf.json` |
 
-The v1 format fixes two weaknesses in v0: a custom KDF with no memory-hardness (cheap to
-brute-force offline against the at-rest blobs) and a 96-bit nonce (random nonces risk a
-birthday-bound collision under a single long-lived key, which is catastrophic for a stream
-cipher). A pre-0.7 drive refuses to mount until it is upgraded in place with the current
-passphrase:
-
-    zerotrust-drive --migrate-format
-
-The migration re-encrypts every blob, so a cloud-sync backend will re-upload the whole drive.
-It is crash-safe - re-run the same command to resume an interrupted migration.
-
-After reaching v1, migrate explicitly to v2:
-
-    zerotrust-drive --migrate-v2
-
-The authenticated migration plan pins the complete v1 source generation and per-inode receipts
-make conversion resumable. The v2 root is published last through the same normal-write transaction.
-V1 blobs, the v1 index, the migration plan, and receipts are retained as recovery evidence; no
-automatic garbage collection runs. Because v1 has one authentication tag per complete blob, this
-one-time conversion still needs memory for the largest v1 file. Normal v2 operation is bounded.
-
-#### Cloud-backed rekey and migration
-
-Before either maintenance operation, unmount this store on every device, wait until cloud sync
-reports complete, and create an independent recoverable snapshot. Pause Google Drive sync while
-the local operation runs. For the iCloud beta target, first confirm the folder is fully downloaded
-and synchronized, then disconnect the Mac from the network because iCloud has no equivalent
-general Pause Sync control. Validate the transformed store locally before reconnecting or resuming
-sync. Do not mount it on another device until every immutable object and `_root.age` has uploaded.
-For Yandex Disk, also preflight the current 30-day upload allowance before migration.
+zdrive opens only version 3. The older ones are recognised, left unchanged, and upgraded by a
+script; see [Upgrading from an older version](#upgrading-from-an-older-version).
 
 ### Building
 

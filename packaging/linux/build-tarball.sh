@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
 #
-# Pack a Linux release binary with its README and license:
+# Pack a Linux release binary with its README, license and upgrade scripts:
 #
 #   packaging/linux/build-tarball.sh VERSION ARCH BINARY OUTDIR
 #
 # ARCH is x86_64 or aarch64. Writes OUTDIR/zdrive-VERSION-linux-ARCH.tar.gz
-# with one top-level directory of the same name holding zdrive, README.md and
-# LICENSE*. With GNU tar the archive is byte-reproducible for a fixed
+# with one top-level directory of the same name holding zdrive, README.md,
+# LICENSE* and upgrade/. With GNU tar the archive is byte-reproducible for a fixed
 # SOURCE_DATE_EPOCH (default: the last commit's time).
 set -euo pipefail
 
@@ -76,6 +76,11 @@ for license in "$repo_root"/LICENSE*; do
     licenses=$((licenses + 1))
 done
 [ "$licenses" -gt 0 ] || die "no LICENSE* file in $repo_root"
+install -d -m 0755 "$work/$name/upgrade"
+for file in upgrade-store.rs upgrade-store.lock upgrade-settings.rs upgrade-settings.lock; do
+    [ -f "$repo_root/upgrade/$file" ] || die "$repo_root/upgrade/$file is missing"
+    install -m 0644 "$repo_root/upgrade/$file" "$work/$name/upgrade/$file"
+done
 
 tar_version=$(tar --version 2>/dev/null || true)
 case "$tar_version" in

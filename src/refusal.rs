@@ -187,13 +187,17 @@ pub(crate) fn refuse(paths: Option<&Paths>, name: &str, class: Class, message: &
     let _ = crate::service::notify::status(&format!(
         "refused ({}): {}",
         class.tag(),
-        one_line(message)
+        one_line(message).0
     ));
     exit_code()
 }
 
-fn one_line(text: &str) -> String {
-    text.chars()
+/// `text` as one line of at most 200 characters, and whether that is all of
+/// it. A longer text ends after its last whole sentence or word.
+fn one_line(text: &str) -> (String, bool) {
+    const LIMIT: usize = 200;
+    let line = text
+        .chars()
         .map(|character| {
             if character.is_control() {
                 ' '
@@ -201,8 +205,17 @@ fn one_line(text: &str) -> String {
                 character
             }
         })
-        .take(200)
-        .collect()
+        .collect::<String>();
+    let Some((limit, _)) = line.char_indices().nth(LIMIT) else {
+        return (line, true);
+    };
+    let kept = &line[..limit];
+    let end = kept
+        .rfind(". ")
+        .map(|dot| dot + 1)
+        .or_else(|| kept.rfind(' '))
+        .unwrap_or(limit);
+    (kept[..end].to_string(), false)
 }
 
 /// The durable record of the last refusal of one service instance.
@@ -225,13 +238,31 @@ impl Record {
         }
     }
 
-    /// One line for `service status` and `doctor`.
+    /// One line for `service status`.
     pub(crate) fn describe(&self, name: &str) -> String {
+        let (message, complete) = one_line(&self.message);
+        let next = if complete {
+            "; fix that"
+        } else {
+            " `zdrive doctor` has the details; fix that"
+        };
         format!(
-            "refused at {} ({}): {}; fix that, then run: zdrive service install --name {name}",
+            "refused at {} ({}): {message}{next}, then run: zdrive service install --name {name}",
             utc_text(self.at),
             self.class,
-            one_line(&self.message)
+        )
+    }
+
+    /// The same with the whole message, for `doctor`.
+    pub(crate) fn explain(&self, name: &str) -> String {
+        if one_line(&self.message).1 {
+            return self.describe(name);
+        }
+        format!(
+            "refused at {} ({}): {}\nThen run: zdrive service install --name {name}",
+            utc_text(self.at),
+            self.class,
+            self.message.trim_end()
         )
     }
 }
@@ -394,7 +425,25 @@ mod tests {
             "{line}"
         );
         assert!(!line.contains('\n'));
+        assert_eq!(record.explain("home"), line);
         assert_eq!(read(&paths, "other").unwrap(), None);
+
+        // A long message is cut after a sentence, and `doctor` has all of it.
+        let steps = format!(
+            "The store is old. Run this:\n\nupgrade {}\n",
+            "x".repeat(200)
+        );
+        let record = Record::new(Class::Store, &steps);
+        let line = record.describe("home");
+        assert!(
+            line.ends_with(
+                "(store): The store is old. `zdrive doctor` has the details; fix that, then run: zdrive service install --name home"
+            ),
+            "{line}"
+        );
+        let all = record.explain("home");
+        assert!(all.contains(steps.trim_end()), "{all}");
+        assert!(all.ends_with("\nThen run: zdrive service install --name home"));
 
         // A record others can read is refused rather than trusted.
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();

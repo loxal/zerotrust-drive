@@ -6,9 +6,8 @@
 # here would print them, expose them in the process list and let shell
 # metacharacters in a passphrase run commands.
 
-# Empty selects zdrive's own default store, $XDG_DATA_HOME/zerotrust-drive/store,
-# which also refuses to start over a pre-0.18 store in ~/g.drive. Override
-# with `just encrypted_dir=DIR mount`.
+# Empty selects zdrive's own default store, $XDG_DATA_HOME/zerotrust-drive/store.
+# Override with `just encrypted_dir=DIR mount`.
 encrypted_dir := ""
 store_flag := if encrypted_dir != "" { "--encrypted-dir " + encrypted_dir } else { "" }
 decrypted_dir := "~/z.drive"
@@ -33,14 +32,9 @@ umount:
 run: build
     cargo run -- {{store_flag}} --decrypted-dir {{decrypted_dir}}
 
-rekey: build
-    cargo run -- {{store_flag}} --decrypted-dir {{decrypted_dir}} --rekey
-
-rekey-resume: build
-    cargo run -- {{store_flag}} --decrypted-dir {{decrypted_dir}} --rekey --continue-rekey
-
-migrate-v2: build
-    cargo run -- {{store_flag}} --migrate-v2
+# The store must not be mounted.
+change-passphrase: build
+    cargo run -- change-passphrase {{store_flag}}
 
 populate:
     #!/usr/bin/env bash

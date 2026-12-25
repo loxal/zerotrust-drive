@@ -58,7 +58,8 @@ fresh salt, which is why its data chunks stay valid.
 
 A wrong passphrase fails to open `locked_data_key`. Nothing else is tried.
 
-Changing the passphrase replaces `_kdf.json` atomically and touches no object.
+Changing the passphrase locks the same data key under a new salt, replaces
+`_kdf.json` atomically, and touches no object.
 Records that must belong to this store carry `store_id`, not the bytes of
 `_kdf.json`, so a passphrase change does not invalidate them. Someone who has
 the old passphrase and an old copy of `_kdf.json` can still open the data. After
@@ -355,6 +356,14 @@ cannot be detected from the files alone.
 `zdrive remote` avoids these problems: it uploads objects first, checks them,
 and only then publishes the new root. Its layout is described in
 `src/remote/format.rs`.
+
+A remote keeps `_kdf.json` as numbered key records that are never overwritten:
+`key-<store_id>-<number>-<md5>.json`, one per passphrase change. The highest
+number counts, and if two computers published the same number, the smaller MD5.
+A push publishes the local key file when it is newer and only then deletes the
+older records. No command switches the local key file by itself. A computer that
+sees a newer record says so, and `zdrive change-passphrase` there takes over
+exactly those published bytes, provided the same two passphrases are given.
 
 ## What the tests prove
 

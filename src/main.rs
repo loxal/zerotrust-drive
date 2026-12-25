@@ -53,7 +53,7 @@ struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
 
-    /// Directory for encrypted .age files (storage backend, auto-managed - do
+    /// Directory for the encrypted store (storage backend, auto-managed - do
     /// not modify directly) [default: $XDG_DATA_HOME/zerotrust-drive/store,
     /// that is ~/.local/share/zerotrust-drive/store]
     #[arg(long)]
