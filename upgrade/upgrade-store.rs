@@ -1003,8 +1003,19 @@ impl OldStore {
                 }
                 .ok_or_else(|| format!("{} is damaged", path.display()))?;
                 drop(wire);
-                // 0.6.0 left the old bytes behind when it shortened a file.
-                bytes.truncate(usize::try_from(entry.size).unwrap_or(usize::MAX));
+                if self.format == Format::V0 {
+                    // 0.6.0 left the old bytes behind when it shortened a file
+                    // and stored no zeros when it made one longer.
+                    bytes.truncate(usize::try_from(entry.size).unwrap_or(usize::MAX));
+                } else if bytes.len() as u64 != entry.size {
+                    return Err(format!(
+                        "{name} holds {} bytes, but the file index says {}. A sync program or a \
+                         backup may have put an older file back. Restore the right one, or delete \
+                         this file with zerotrust-drive 0.27.0, then run this again",
+                        bytes.len(),
+                        entry.size
+                    ));
+                }
                 for (number, chunk) in bytes.chunks(CHUNK).enumerate() {
                     let trimmed = trim_zeros(chunk);
                     if !trimmed.is_empty() {
@@ -1107,7 +1118,10 @@ fn check_names(store: &Path, format: Format) -> Result<Vec<String>> {
         let known = match name {
             "_index.age" => true,
             "_kdf.json" => format != Format::V0,
-            "_root.age" | "_write.manifest" | "_zdrive-v2" | ".zdrive-v2" => format == Format::V2,
+            "_root.age" | "_write.manifest" => format == Format::V2,
+            // An upgrade to format 2 that stopped before its plan was written
+            // left this directory behind. The store is still format 1.
+            "_zdrive-v2" | ".zdrive-v2" => format != Format::V0,
             MIGRATION_PLAN | MIGRATION_DONE | ".v2_migrate_progress" => true,
             _ => is_blob_name(name) || is_ready_name(name),
         };
@@ -1137,7 +1151,7 @@ fn check_names(store: &Path, format: Format) -> Result<Vec<String>> {
         ));
     }
     let has = |name: &str| names.contains(name);
-    if has("_zdrive-v2") && has(".zdrive-v2") {
+    if format == Format::V2 && has("_zdrive-v2") && has(".zdrive-v2") {
         return Err("both _zdrive-v2 and .zdrive-v2 exist; only one of them is the store".into());
     }
     let (plan, done) = (has(MIGRATION_PLAN), has(MIGRATION_DONE));
@@ -1245,6 +1259,14 @@ struct OldManifest {
     root_ready_name: String,
 }
 
+/// The parts of the record of older saves that show how many there were.
+#[derive(Deserialize)]
+struct OldLedgerTip {
+    ledger_version: u32,
+    folded_through_generation: u64,
+    active_origin_number: u64,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 enum OldFingerprint {
@@ -1289,14 +1311,17 @@ impl OldStore {
         if generation.format_version != 2 {
             return Err("the generation record is damaged".into());
         }
-        let newest = self.newest_recorded_generation()?;
-        if newest > generation.number && !accept_older_state {
-            return Err(format!(
-                "_root.age holds save number {}, but the history of the store already names save \
-                 number {newest}. A sync program or a backup may have put an older _root.age back. \
-                 Restore the newest one, or add --accept-older-state to upgrade what is there now",
-                generation.number
-            ));
+        if !accept_older_state {
+            let newest = self.newest_recorded_generation()?;
+            if newest > generation.number {
+                return Err(format!(
+                    "_root.age holds save number {}, but the history of the store already names \
+                     save number {newest}. A sync program or a backup may have put an older \
+                     _root.age back. Restore the newest one, or add --accept-older-state to \
+                     upgrade what is there now",
+                    generation.number
+                ));
+            }
         }
         self.object("index", &generation.index, MAX_INDEX)
     }
@@ -1338,11 +1363,11 @@ impl OldStore {
     }
 
     fn newest_recorded_generation(&self) -> Result<u64> {
+        let mut newest = self.newest_folded_generation()?;
         let evidence = self.namespace.join("evidence");
         if !exists(&evidence)? {
-            return Ok(0);
+            return Ok(newest);
         }
-        let mut newest = 0;
         for entry in fs::read_dir(&evidence).map_err(|error| at(&evidence, error))? {
             let entry = entry.map_err(|error| at(&evidence, error))?;
             if entry.file_name().to_string_lossy().contains("-manifest.")
@@ -1353,6 +1378,32 @@ impl OldStore {
             }
         }
         Ok(newest)
+    }
+
+    /// Compaction and long use move the records of saves into a ledger, whose
+    /// tip names the last of them.
+    fn newest_folded_generation(&self) -> Result<u64> {
+        let path = self.namespace.join("ledger/_tip.age");
+        if !exists(&path)? {
+            return Ok(0);
+        }
+        let wire = read_bounded(&path, MAX_METADATA + (NONCE + TAG) as u64)?;
+        open(
+            &self.key,
+            b"zerotrust-drive\0v2\0evidence-ledger-tip\0",
+            &wire,
+        )
+        .and_then(|plaintext| serde_json::from_slice::<OldLedgerTip>(&plaintext).ok())
+        .filter(|tip| tip.ledger_version == 1)
+        .map(|tip| tip.folded_through_generation.max(tip.active_origin_number))
+        .ok_or_else(|| {
+            format!(
+                "{} is damaged, so an older _root.age that a sync program put back would go \
+                 unnoticed. Restore this file, or add --accept-older-state to upgrade what is \
+                 there now",
+                path.display()
+            )
+        })
     }
 
     fn object_path(&self, reference: &ObjectRef) -> PathBuf {
@@ -3083,6 +3134,12 @@ mod tests {
             assert!(error.contains(expected), "{name}: {error}");
         }
 
+        // 0.27.0 made the directory of format 2 before the plan of the upgrade.
+        let scene = Scene::fixture("v1");
+        fs::create_dir_all(scene.path("_zdrive-v2/objects")).unwrap();
+        fs::write(scene.path("_v2_migrate.plan.age"), "x").unwrap();
+        assert!(scene.refused(PASSPHRASE).contains("--migrate-v2"));
+
         let scene = Scene::fixture("v1");
         fs::remove_file(scene.path("_index.age")).unwrap();
         assert!(scene.refused(PASSPHRASE).contains("_index.age is missing"));
@@ -3100,6 +3157,35 @@ mod tests {
         fs::create_dir(scene.store()).unwrap();
         fs::write(scene.path("letter"), "x").unwrap();
         assert!(scene.refused(PASSPHRASE).contains("not an encrypted"));
+    }
+
+    #[test]
+    fn a_format_1_store_with_an_upgrade_that_never_began_is_upgraded() {
+        for name in ["_zdrive-v2", ".zdrive-v2"] {
+            let scene = Scene::fixture("v1");
+            fs::create_dir_all(scene.path(name).join("objects")).unwrap();
+            fs::write(scene.path(name).join("objects/left-over"), "x").unwrap();
+            scene.upgrade(PASSPHRASE).unwrap();
+            check_upgraded(&scene, "v1", PASSPHRASE);
+        }
+    }
+
+    #[test]
+    fn a_format_1_file_of_another_length_is_refused() {
+        let scene = Scene::fixture("v1");
+        let old = OldStore::open(&scene.store(), Format::V1, PASSPHRASE, false).unwrap();
+        let wrong = b"an older state";
+        let associated = b"zerotrust-drive\0v1\0blob\0000001.age";
+        let wire = seal(&old.key, associated, wrong).unwrap();
+        fs::write(scene.path("000001.age"), wire).unwrap();
+        for dry_run in [true, false] {
+            let error = scene.upgrade_with(PASSPHRASE, dry_run, false).unwrap_err();
+            assert!(
+                error.contains("/hello.txt") && error.contains("holds 14 bytes"),
+                "{error}"
+            );
+        }
+        assert!(scene.path("_index.age").exists());
     }
 
     #[test]
@@ -3140,6 +3226,44 @@ mod tests {
         assert!(error.contains("--accept-older-state"), "{error}");
         scene.upgrade_with(PASSPHRASE, false, true).unwrap();
         check_upgraded(&scene, "v2", PASSPHRASE);
+    }
+
+    #[test]
+    fn an_older_state_is_noticed_after_a_compaction() {
+        let tip = |folded: u64, origin: u64| {
+            serde_json::json!({
+                "ledger_version": 1,
+                "tip_sequence": 1,
+                "folded_through_generation": folded,
+                "active_origin_number": origin,
+            })
+            .to_string()
+            .into_bytes()
+        };
+        for (plaintext, expected) in [
+            (tip(1, 1), None),
+            (tip(1_000_000, 1), Some("save number 1000000")),
+            (tip(1, 1_000_000), Some("save number 1000000")),
+            (b"not a tip".to_vec(), Some("_tip.age is damaged")),
+        ] {
+            let scene = Scene::fixture("v2");
+            let store = OldStore::open(&scene.store(), Format::V2, PASSPHRASE, false).unwrap();
+            let label = b"zerotrust-drive\0v2\0evidence-ledger-tip\0";
+            let wire = seal(&store.key, label, &plaintext).unwrap();
+            fs::create_dir(scene.path("_zdrive-v2/ledger")).unwrap();
+            fs::write(scene.path("_zdrive-v2/ledger/_tip.age"), wire).unwrap();
+            if let Some(expected) = expected {
+                let error = scene.refused(PASSPHRASE);
+                assert!(
+                    error.contains(expected) && error.contains("--accept-older-state"),
+                    "{error}"
+                );
+            }
+            scene
+                .upgrade_with(PASSPHRASE, false, expected.is_some())
+                .unwrap();
+            check_upgraded(&scene, "v2", PASSPHRASE);
+        }
     }
 
     #[test]

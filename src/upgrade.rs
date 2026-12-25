@@ -28,7 +28,7 @@ struct Script {
 
 const UPGRADE_STORE: Script = Script {
     name: "upgrade-store",
-    source: "072ac8275498369e340642672e2b80b59b6b90d5ff24368459ff80eefeed9145",
+    source: "d607defa1e499aa6d22ef5bd858645fbdc32d0cf73a289c9a50cc281063a0131",
     lock: "84370fff55c973f215bfb74047f86a8eacbd93d7731fffd12f0748531a1d1d95",
 };
 
