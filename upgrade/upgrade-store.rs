@@ -83,11 +83,13 @@ fn main() -> ExitCode {
 const USAGE: &str = "\
 Upgrades an encrypted zerotrust-drive store of format 0, 1 or 2 to format 3.
 
-Usage: upgrade-store.rs [--dry-run] [--accept-older-state] STORE
+Usage: upgrade-store.rs [OPTIONS] STORE
 
-  --dry-run             Read and check the whole store, but write nothing.
-  --accept-older-state  Upgrade a store whose history names a newer state than
-                        the one it now holds.
+  --dry-run               Read and check the whole store, but write nothing.
+  --accept-older-state    Upgrade a store whose history names a newer state than
+                          the one it now holds.
+  --accept-other-lengths  Upgrade files that are longer or shorter than the file
+                          index says (format 1). All their stored bytes are kept.
 
 Unmount the store first. If it lies in a folder that a sync program watches,
 pause that program first. The passphrase is read from ZEROTRUST_PASSPHRASE or
@@ -97,14 +99,21 @@ asked for.";
 struct Options {
     store: PathBuf,
     dry_run: bool,
-    accept_older_state: bool,
+    accept: Accept,
+}
+
+/// What the user has looked at and wants upgraded as it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Accept {
+    older_state: bool,
+    other_lengths: bool,
 }
 
 impl Options {
     fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Option<Self>> {
         let mut store = None;
         let mut dry_run = false;
-        let mut accept_older_state = false;
+        let mut accept = Accept::default();
         let mut only_paths = false;
         // `cargo -Zscript FILE -- ARGUMENTS` hands over the `--` as well.
         let mut arguments = arguments.peekable();
@@ -113,7 +122,8 @@ impl Options {
             match argument.to_str() {
                 Some("--help" | "-h") if !only_paths => return Ok(None),
                 Some("--dry-run") if !only_paths => dry_run = true,
-                Some("--accept-older-state") if !only_paths => accept_older_state = true,
+                Some("--accept-older-state") if !only_paths => accept.older_state = true,
+                Some("--accept-other-lengths") if !only_paths => accept.other_lengths = true,
                 Some("--") if !only_paths => only_paths = true,
                 Some(option) if option.starts_with('-') && !only_paths => {
                     return Err(format!("unknown option {option}"));
@@ -125,7 +135,7 @@ impl Options {
         Ok(Some(Self {
             store: store.ok_or("give the path of the store")?,
             dry_run,
-            accept_older_state,
+            accept,
         }))
     }
 }
@@ -183,7 +193,7 @@ fn upgrade(options: &Options, passphrase: impl FnOnce() -> Result<String>) -> Re
         store.display(),
         format.number()
     );
-    let old = OldStore::open(&store, format, &passphrase, options.accept_older_state)?;
+    let old = OldStore::open(&store, format, &passphrase, options.accept)?;
     let files = old.entries.values().filter(|entry| entry.is_file()).count();
     println!(
         "It holds {files} files and {} directories.",
@@ -814,12 +824,7 @@ struct OldChild {
 type Visitor<'a> = dyn FnMut(u64, &[u8], Option<ObjectRef>) -> Result<()> + 'a;
 
 impl OldStore {
-    fn open(
-        path: &Path,
-        format: Format,
-        passphrase: &str,
-        accept_older_state: bool,
-    ) -> Result<Self> {
+    fn open(path: &Path, format: Format, passphrase: &str, accept: Accept) -> Result<Self> {
         let unknown = check_names(path, format)?;
         let mut store = Self {
             format,
@@ -866,10 +871,67 @@ impl OldStore {
                 let wire = store.read_head("_index.age", MAX_INDEX)?;
                 open(&store.key, b"zerotrust-drive\0v1\0index", &wire).ok_or(WRONG_PASSPHRASE)?
             }
-            Format::V2 => store.open_v2(&key_file_bytes, accept_older_state)?,
+            Format::V2 => store.open_v2(&key_file_bytes, accept.older_state)?,
         };
         store.read_index(&index)?;
+        if format == Format::V1 {
+            store.use_stored_lengths(accept.other_lengths)?;
+        }
         Ok(store)
+    }
+
+    /// Format 1 replaces the file before the index, so a crash between the two
+    /// leaves the index with the old length. 0.6.0 also kept the old bytes of a
+    /// file that it shortened, and `--migrate-format` took them over.
+    fn use_stored_lengths(&mut self, accepted: bool) -> Result<()> {
+        const SHOWN: usize = 20;
+        let mut differing = Vec::new();
+        for (&inode, entry) in &self.entries {
+            let OldContent::Blob(name) = &entry.content else {
+                continue;
+            };
+            let path = self.path.join(name);
+            let wire = fs::symlink_metadata(&path)
+                .map_err(|error| at(&path, error))?
+                .len();
+            // A shorter file cannot be opened at all, which is reported later.
+            if let Some(stored) = wire.checked_sub((NONCE + TAG) as u64)
+                && stored != entry.size
+            {
+                differing.push((inode, stored));
+            }
+        }
+        if differing.is_empty() {
+            return Ok(());
+        }
+        let mut lines = String::new();
+        for &(inode, stored) in differing.iter().take(SHOWN) {
+            lines += &format!(
+                "\n  {}: {stored} bytes are stored, the index says {}",
+                self.path_of(inode),
+                self.entries[&inode].size
+            );
+        }
+        if differing.len() > SHOWN {
+            lines += &format!("\n  and {} more", differing.len() - SHOWN);
+        }
+        if !accepted {
+            return Err(format!(
+                "these files have another length than the file index says:{lines}\n\
+                 This happens when the computer stopped while a file was being saved, when \
+                 version 0.6.0 shortened a file, and when a sync program or a backup put an older \
+                 file back. In the last case restore the newer file first. Otherwise add \
+                 --accept-other-lengths, which keeps everything that is stored for these files, \
+                 and check them after the upgrade"
+            ));
+        }
+        println!("Taking these files with all their stored bytes:{lines}");
+        for (inode, stored) in differing {
+            let entry = self.entries.get_mut(&inode).expect("listed above");
+            self.data_bytes += stored.saturating_sub(entry.size);
+            entry.size = stored;
+        }
+        Ok(())
     }
 
     fn read_head(&mut self, name: &str, limit: u64) -> Result<Vec<u8>> {
@@ -1009,11 +1071,9 @@ impl OldStore {
                     bytes.truncate(usize::try_from(entry.size).unwrap_or(usize::MAX));
                 } else if bytes.len() as u64 != entry.size {
                     return Err(format!(
-                        "{name} holds {} bytes, but the file index says {}. A sync program or a \
-                         backup may have put an older file back. Restore the right one, or delete \
-                         this file with zerotrust-drive 0.27.0, then run this again",
-                        bytes.len(),
-                        entry.size
+                        "{} changed during the upgrade. Unmount the store, pause sync programs and \
+                         run this again",
+                        path.display()
                     ));
                 }
                 for (number, chunk) in bytes.chunks(CHUNK).enumerate() {
@@ -2685,19 +2745,14 @@ mod tests {
         }
 
         fn upgrade(&self, passphrase: &str) -> Result<()> {
-            self.upgrade_with(passphrase, false, false)
+            self.upgrade_with(passphrase, false, Accept::default())
         }
 
-        fn upgrade_with(
-            &self,
-            passphrase: &str,
-            dry_run: bool,
-            accept_older_state: bool,
-        ) -> Result<()> {
+        fn upgrade_with(&self, passphrase: &str, dry_run: bool, accept: Accept) -> Result<()> {
             let options = Options {
                 store: self.store(),
                 dry_run,
-                accept_older_state,
+                accept,
             };
             upgrade(&options, || Ok(passphrase.to_string()))
         }
@@ -2785,8 +2840,21 @@ mod tests {
         files
     }
 
+    const OLDER: Accept = Accept {
+        older_state: true,
+        other_lengths: false,
+    };
+
     /// Opens an upgraded store and checks it against the known files.
     fn check_upgraded(scene: &Scene, name: &str, passphrase: &str) -> NewStore {
+        check_files(scene, fixture_files(name), passphrase)
+    }
+
+    fn check_files(
+        scene: &Scene,
+        mut files: BTreeMap<String, Vec<u8>>,
+        passphrase: &str,
+    ) -> NewStore {
         let new = NewStore::open(&scene.store(), passphrase).unwrap();
         let path_of = |inode: u64| {
             let mut path = String::new();
@@ -2798,7 +2866,6 @@ mod tests {
             }
             path
         };
-        let mut files = fixture_files(name);
         let mut objects = HashSet::new();
         for (&inode, record) in &new.records {
             if record.entry.is_file() {
@@ -2871,7 +2938,8 @@ mod tests {
     /// Puts one large sparse file in place of the contents of the format 2
     /// fixture. Its chunk list needs two levels.
     fn put_large_file(scene: &Scene, chunks: &[(u64, &[u8])], size: u64) {
-        let store = OldStore::open(&scene.store(), Format::V2, PASSPHRASE, false).unwrap();
+        let store =
+            OldStore::open(&scene.store(), Format::V2, PASSPHRASE, Accept::default()).unwrap();
         let put = |kind: &str, plaintext: &[u8]| {
             let id: [u8; 16] = random().unwrap();
             let wire = seal(&store.key, &object_label("v2", kind, &id), plaintext).unwrap();
@@ -2973,7 +3041,9 @@ mod tests {
         ] {
             let scene = Scene::fixture("v2");
             put_large_file(&scene, damaged, size);
-            scene.upgrade_with(PASSPHRASE, true, false).unwrap_err();
+            scene
+                .upgrade_with(PASSPHRASE, true, Accept::default())
+                .unwrap_err();
         }
     }
 
@@ -3010,7 +3080,9 @@ mod tests {
         for (name, passphrase) in FIXTURES {
             let scene = Scene::fixture(name);
             let before = snapshot(&scene.directory);
-            scene.upgrade_with(passphrase, true, false).unwrap();
+            scene
+                .upgrade_with(passphrase, true, Accept::default())
+                .unwrap();
             assert_eq!(snapshot(&scene.directory), before);
         }
     }
@@ -3022,7 +3094,7 @@ mod tests {
         let options = Options {
             store: std::env::var_os("UPGRADE_TEST_STORE").unwrap().into(),
             dry_run: false,
-            accept_older_state: false,
+            accept: Accept::default(),
         };
         upgrade(&options, || {
             Ok(std::env::var("UPGRADE_TEST_PASSPHRASE").unwrap())
@@ -3099,7 +3171,9 @@ mod tests {
             .max_by_key(|entry| entry.metadata().unwrap().len())
             .unwrap();
         flip_last_byte(&largest.path());
-        let error = scene.upgrade_with(PASSPHRASE, true, false).unwrap_err();
+        let error = scene
+            .upgrade_with(PASSPHRASE, true, Accept::default())
+            .unwrap_err();
         assert!(error.contains("damaged"), "{error}");
         assert!(scene.path("_root.age").exists());
     }
@@ -3171,21 +3245,58 @@ mod tests {
     }
 
     #[test]
-    fn a_format_1_file_of_another_length_is_refused() {
+    fn format_1_files_of_another_length_need_consent() {
         let scene = Scene::fixture("v1");
-        let old = OldStore::open(&scene.store(), Format::V1, PASSPHRASE, false).unwrap();
-        let wrong = b"an older state";
-        let associated = b"zerotrust-drive\0v1\0blob\0000001.age";
-        let wire = seal(&old.key, associated, wrong).unwrap();
-        fs::write(scene.path("000001.age"), wire).unwrap();
-        for dry_run in [true, false] {
-            let error = scene.upgrade_with(PASSPHRASE, dry_run, false).unwrap_err();
-            assert!(
-                error.contains("/hello.txt") && error.contains("holds 14 bytes"),
-                "{error}"
-            );
+        let old =
+            OldStore::open(&scene.store(), Format::V1, PASSPHRASE, Accept::default()).unwrap();
+        let save = |name: &str, bytes: &[u8]| {
+            let associated = [b"zerotrust-drive\0v1\0blob\0", name.as_bytes()].concat();
+            let wire = seal(&old.key, &associated, bytes).unwrap();
+            fs::write(scene.path(name), wire).unwrap();
+        };
+        // A second file, as a crash during its first save leaves it.
+        let label = b"zerotrust-drive\0v1\0index";
+        let wire = fs::read(scene.path("_index.age")).unwrap();
+        let mut index: serde_json::Value =
+            serde_json::from_slice(&open(&old.key, label, &wire).unwrap()).unwrap();
+        let next = index["next_inode"].as_u64().unwrap();
+        let hello = index["children"]["1"][0].clone();
+        let mut inode = index["inodes"][hello["inode"].to_string()].clone();
+        inode["name"] = "new".into();
+        inode["inode"] = next.into();
+        inode["size"] = 0.into();
+        inode["disk_filename"] = "000777.age".into();
+        let mut child = hello.clone();
+        child["name"] = "new".into();
+        child["inode"] = next.into();
+        index["inodes"][next.to_string()] = inode;
+        index["children"]["1"].as_array_mut().unwrap().push(child);
+        index["next_inode"] = (next + 1).into();
+        let wire = seal(&old.key, label, index.to_string().as_bytes()).unwrap();
+        fs::write(scene.path("_index.age"), wire).unwrap();
+
+        let hello = b"zerotrust-drive format fixture\n";
+        let new = generated("new", CHUNK + 5);
+        save("000001.age", &hello[..9]);
+        save("000777.age", &new);
+
+        let error = scene.refused(PASSPHRASE);
+        for expected in [
+            "/hello.txt: 9 bytes are stored, the index says 31",
+            "/new: 4194309 bytes are stored, the index says 0",
+            "--accept-other-lengths",
+        ] {
+            assert!(error.contains(expected), "{error}");
         }
-        assert!(scene.path("_index.age").exists());
+        let accept = Accept {
+            other_lengths: true,
+            ..Accept::default()
+        };
+        scene.upgrade_with(PASSPHRASE, true, accept).unwrap();
+        scene.upgrade_with(PASSPHRASE, false, accept).unwrap();
+        let files = [("/hello.txt", hello[..9].to_vec()), ("/new", new)];
+        let files = files.map(|(path, bytes)| (path.to_string(), bytes));
+        check_files(&scene, files.into(), PASSPHRASE);
     }
 
     #[test]
@@ -3201,7 +3312,8 @@ mod tests {
     fn an_older_state_needs_consent() {
         let scene = Scene::fixture("v2");
         let evidence = scene.path("_zdrive-v2/evidence");
-        let store = OldStore::open(&scene.store(), Format::V2, PASSPHRASE, false).unwrap();
+        let store =
+            OldStore::open(&scene.store(), Format::V2, PASSPHRASE, Accept::default()).unwrap();
         // A record of a later save, as a sync program leaves it behind when it
         // puts an older `_root.age` back.
         let exact = |byte: u8| serde_json::json!({"kind": "exact", "bytes": [byte]});
@@ -3224,7 +3336,7 @@ mod tests {
 
         let error = scene.refused(PASSPHRASE);
         assert!(error.contains("--accept-older-state"), "{error}");
-        scene.upgrade_with(PASSPHRASE, false, true).unwrap();
+        scene.upgrade_with(PASSPHRASE, false, OLDER).unwrap();
         check_upgraded(&scene, "v2", PASSPHRASE);
     }
 
@@ -3247,7 +3359,8 @@ mod tests {
             (b"not a tip".to_vec(), Some("_tip.age is damaged")),
         ] {
             let scene = Scene::fixture("v2");
-            let store = OldStore::open(&scene.store(), Format::V2, PASSPHRASE, false).unwrap();
+            let store =
+                OldStore::open(&scene.store(), Format::V2, PASSPHRASE, Accept::default()).unwrap();
             let label = b"zerotrust-drive\0v2\0evidence-ledger-tip\0";
             let wire = seal(&store.key, label, &plaintext).unwrap();
             fs::create_dir(scene.path("_zdrive-v2/ledger")).unwrap();
@@ -3260,7 +3373,11 @@ mod tests {
                 );
             }
             scene
-                .upgrade_with(PASSPHRASE, false, expected.is_some())
+                .upgrade_with(
+                    PASSPHRASE,
+                    false,
+                    expected.map_or(Accept::default(), |_| OLDER),
+                )
                 .unwrap();
             check_upgraded(&scene, "v2", PASSPHRASE);
         }
@@ -3271,7 +3388,8 @@ mod tests {
         // The state after a crash between the record of a save and the new
         // root: the old root is still in place, the new one lies beside it.
         let scene = Scene::fixture("v2");
-        let store = OldStore::open(&scene.store(), Format::V2, PASSPHRASE, false).unwrap();
+        let store =
+            OldStore::open(&scene.store(), Format::V2, PASSPHRASE, Accept::default()).unwrap();
         let newer = fs::read(scene.path("_root.age")).unwrap();
         let older = seal(&store.key, b"zerotrust-drive\0v2\0root\0", b"older").unwrap();
         let ready = "_z2-head-000102030405060708090a0b0c0d0e0f.ready";
@@ -3495,12 +3613,12 @@ mod tests {
     fn arguments() {
         let parse = |arguments: &[&str]| Options::parse(arguments.iter().map(OsString::from));
         let options = parse(&["--", "--dry-run", "/store"]).unwrap().unwrap();
-        assert!(options.dry_run && !options.accept_older_state);
+        assert!(options.dry_run && options.accept == Accept::default());
         assert_eq!(options.store, Path::new("/store"));
         let options = parse(&["--accept-older-state", "--", "--store"])
             .unwrap()
             .unwrap();
-        assert!(options.accept_older_state && options.store == Path::new("--store"));
+        assert!(options.accept == OLDER && options.store == Path::new("--store"));
         assert!(parse(&["--help"]).unwrap().is_none());
         for wrong in [&[][..], &["--"], &["a", "b"], &["--force", "a"]] {
             parse(wrong).unwrap_err();
