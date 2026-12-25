@@ -2583,7 +2583,7 @@ fn ensure_checkpoint(
             Ok(window)
         })
         .map_err(|error| {
-            if created {
+            if created || !gc::is_missing_object(&error) {
                 return error;
             }
             io_invalid(format!(

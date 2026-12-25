@@ -2278,6 +2278,62 @@ fn a_compaction_elsewhere_does_not_stop_garbage_collection_here() {
     assert!(error.contains("a smaller --keep-generations"), "{error}");
 }
 
+/// A second remote is behind, and the computer that compacts does not know it.
+#[test]
+fn garbage_collection_keeps_what_a_remote_behind_needs_after_a_compaction_elsewhere() {
+    let compact = |store: &Store, keep_generations, evidence_only| {
+        let options = crate::store::CompactOptions {
+            keep_generations,
+            evidence_only,
+            allow_behind_remote: false,
+        };
+        crate::store::compact(&store.base, PASSPHRASE, options).unwrap()
+    };
+    let env = Env::new();
+    let second = env.fake.insert(ROOT_ID, "second", Some(FOLDER_MIME), b"");
+    let push_to_second = |store: &Store| {
+        let remote = Remote {
+            folder_id: &second,
+            ..env.remote()
+        };
+        let report = push(&remote, &store.local(), &mut store.state(&second));
+        report.unwrap().number
+    };
+    let mut here = Store::create("behind-here", &[("shared.txt", content(1, 2048))]);
+    here.write("shared.txt", content(2, 2048));
+    here.write("shared.txt", content(3, 2048));
+    assert_eq!(push_to_second(&here), 3);
+    here.write("shared.txt", content(4, 2048));
+    let window = compact(&here, 2, false).retained_prior_window;
+    assert_eq!(window, Some((3, 4)));
+    here.reload();
+    here.write("shared.txt", content(6, 2048));
+    here.write("shared.txt", content(7, 2048));
+    assert_eq!(env.push(&here).unwrap().number, 7);
+
+    let mut elsewhere = env
+        .bootstrap_into(TestDir::new("behind-elsewhere"), PASSPHRASE)
+        .unwrap_or_else(|(_, error)| panic!("{error}"));
+    compact(&elsewhere, 0, false);
+    elsewhere.reload();
+    assert_eq!(env.push(&elsewhere).unwrap().number, 8);
+
+    env.pull(&mut here).unwrap();
+    compact(&here, 0, true);
+    let plan = crate::store::gc_preview(&here.base, PASSPHRASE).unwrap();
+    assert!(plan.candidate_objects > 0);
+    crate::store::gc_quarantine(&here.base, PASSPHRASE, &plan.plan_id).unwrap();
+    here.reload();
+    here.write("shared.txt", content(9, 2048));
+    assert_eq!(push_to_second(&here), 9);
+
+    // With every remote up to date, the next compaction gives all of it up.
+    env.push(&here).unwrap();
+    compact(&here, 0, false);
+    let next = crate::store::gc_preview(&here.base, PASSPHRASE).unwrap();
+    assert!(next.candidate_objects > plan.candidate_objects);
+}
+
 #[test]
 fn compacted_lineage_push_pull_bootstrap_verify_and_behind_preflight() {
     let env = Env::new();

@@ -331,9 +331,12 @@ Both are offline commands. They take the store's lock and need
   the last `N` of them, together with their objects and the records of their
   commits. This window is stored in `ledger/_tip.age` before the checkpoint is
   published, so an interrupted run protects it too. A later run can widen it only
-  while every object of the added generations still exists. It refuses to give up a generation that a remote of this store still
-  needs, whether it is newly replaced or was protected by an earlier compaction,
-  unless `--allow-behind-remote` is given.
+  while every object of the added generations still exists. If another computer
+  has compacted since, the generations between the window and that checkpoint stay
+  protected too, until the next compaction here. A compaction refuses to give up
+  a generation that a remote of this store still needs, whether it is newly
+  replaced or was protected by an earlier compaction, unless
+  `--allow-behind-remote` is given.
 - `--gc` lists the objects that nothing reaches, and changes nothing. The plan
   covers at most 50,000 objects. Its id is the digest of the plan, which names
   the store, every control file, and digests of all object names, lengths and

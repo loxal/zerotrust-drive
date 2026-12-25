@@ -1367,6 +1367,17 @@ fn a_window_grows_only_while_its_generations_are_complete() {
         compact_keeping(&untouched, 3).retained_prior_window,
         Some((2, 4))
     );
+    // Damage is no reason to give up history.
+    let (_, current) = load(&untouched, &key).unwrap();
+    let kept = current.link.checkpoint.unwrap().prior_head;
+    fs::write(object_path(&untouched, &kept), b"damaged").unwrap();
+    let options = ledger::CompactOptions {
+        keep_generations: 3,
+        evidence_only: false,
+        allow_behind_remote: false,
+    };
+    let error = ledger::compact(&untouched, PASSPHRASE, options).unwrap_err();
+    assert!(!error.contains("--keep-generations"), "{error}");
     fs::remove_dir_all(untouched).unwrap();
 
     assert!(collect_once(&directory).candidate_objects > 0);

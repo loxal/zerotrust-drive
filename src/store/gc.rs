@@ -342,15 +342,42 @@ struct GraphWalker<'a> {
     given_up: Option<GivenUpHistory>,
 }
 
+/// A referenced object that is not there, unlike one that is damaged or cannot
+/// be read.
+#[derive(Debug)]
+struct MissingObject(String);
+
+impl std::fmt::Display for MissingObject {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "authenticated graph references missing object {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for MissingObject {}
+
+pub(super) fn is_missing_object(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound
+        || error
+            .get_ref()
+            .is_some_and(|inner| inner.is::<MissingObject>())
+}
+
 fn verify_object_file_regular(path: &Path) -> std::io::Result<()> {
     let metadata = fs::symlink_metadata(path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
-            io_invalid(format!(
-                "authenticated graph references missing object {}",
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("<unknown>")
-            ))
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                MissingObject(
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("<unknown>")
+                        .to_owned(),
+                ),
+            )
         } else {
             error
         }
@@ -538,6 +565,30 @@ impl<'a> GraphWalker<'a> {
             }
         } else {
             self.validated_orphans.extend(chain);
+        }
+        Ok(())
+    }
+
+    /// Protects the generations between `window` and a newer checkpoint, which
+    /// another computer made. A remote that the window was kept for needs them
+    /// too. They end where this computer does not have one completely.
+    fn protect_since_window(
+        &mut self,
+        window: &ledger::RetainedPriorWindow,
+        checkpoint: &OriginCheckpoint,
+    ) -> std::io::Result<()> {
+        let mut reference = checkpoint.prior_head;
+        for number in (window.head_number + 1..=checkpoint.prior_head_number).rev() {
+            match self.walk_generation_chain_until(reference, true, Some((reference, number))) {
+                Err(error) if is_missing_object(&error) => break,
+                result => result?,
+            }
+            let link = self.objects.read_generation(reference)?.link;
+            let prior_head = link.checkpoint.map(|checkpoint| checkpoint.prior_head);
+            let Some(previous) = link.previous.or(prior_head) else {
+                break;
+            };
+            reference = previous;
         }
         Ok(())
     }
@@ -1093,7 +1144,8 @@ fn collect_live_walk_with_budget(
         return Err(io_invalid("duplicate GC anchor path"));
     }
 
-    let given_up = active_origin_checkpoint(objects, &current)?.map(|checkpoint| GivenUpHistory {
+    let checkpoint = active_origin_checkpoint(objects, &current)?;
+    let given_up = checkpoint.as_ref().map(|checkpoint| GivenUpHistory {
         lineage_id: current.link.lineage_id,
         last_number: checkpoint.prior_head_number,
     });
@@ -1116,6 +1168,9 @@ fn collect_live_walk_with_budget(
                 true,
                 Some((window.floor_generation, window.floor_number)),
             )?;
+            if let Some(checkpoint) = &checkpoint {
+                walker.protect_since_window(&window, checkpoint)?;
+            }
         }
     }
 
