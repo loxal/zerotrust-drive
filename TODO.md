@@ -1,10 +1,9 @@
 <!-- SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com> -->
 
-* Before 0.28.0 becomes the Latest release: run the live Google Drive tests with the new store
-  format (`src/remote/live_tests.rs` and the live mount test in `src/remote/mount_tests.rs`), a
-  passphrase change seen by a second computer, an upgraded store pushed to a new folder, and 0.27.0
-  against such a folder, which it must refuse. They need one Google sign-in. Then update the
-  product page, which still describes 0.25.0.
+* Before 0.30.0 becomes the Latest release: run the live Google Drive tests with store format 4
+  (`src/remote/live_tests.rs` and the live mount test in `src/remote/mount_tests.rs`), a passphrase
+  change seen by a second computer, an upgraded store pushed to a new folder, and 0.27.0 and 0.28.0
+  against such a folder, which they must refuse. They need one Google sign-in.
 * Before 0.30.0 is released: mount on macOS 27 with macFUSE 5.5.0 and its FSKit module enabled. The
   test Mac had 5.4.0, so only the refusal was tested. Check a write and read back, an unmount with
   an open file by signal and by `umount`, a killed drive restarted as a service, and a first mount
@@ -29,5 +28,10 @@
 * macOS volume icon for the mount: macFUSE's `volicon` is a high-level libfuse module that fuser's
   low-level mount never runs. Serving a virtual `/.VolumeIcon.icns` plus the root FinderInfo xattr
   from `ZeroTrustFs` would need xattr support and a live macOS mount check.
-* FUSE performance with fuser 0.23: measure W2/W3 through macFUSE's FSKit module, and on both
-  platforms whether more than one request thread (`FUSE_THREADS` in `src/main.rs`) helps.
+* FUSE performance on macOS: measure a mount through macFUSE's FSKit module.
+* Other requests, also reads, wait while a save is written: `flush_state_locked` in `src/fs.rs`
+  holds the locks of the unsaved data and of the index during all of its I/O. A program that wants
+  one 4 KiB block every 4 ms next to constant one-byte syncs gets only one or two per save. On the
+  Linux test server, where a save takes about 16 ms, it was up to 5.3 s late after 8 s (0.29.0:
+  11.2 s); without the syncs it was never more than 1 ms late. Saving from a snapshot would let
+  reads go on; more request threads (`FUSE_THREADS` in `src/main.rs`) only help after that.

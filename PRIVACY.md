@@ -55,7 +55,7 @@ data.
 - The OAuth refresh token and the remote configuration are kept under
   `$XDG_CONFIG_HOME/zerotrust-drive/remotes/` (by default
   `~/.config/zerotrust-drive/remotes/`), readable only by your user.
-- In encrypted mode, the refresh token is sealed with XChaCha20-Poly1305
+- In encrypted mode, the refresh token is sealed with AES-256-GCM
   under a key derived with Argon2id from your passphrase. In plain mode,
   which has no passphrase, it is kept in a separate file readable only by
   your user.

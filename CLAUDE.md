@@ -4,11 +4,11 @@
 
 ## Overview
 
-FUSE-based encrypted overlay filesystem. Files are stored encrypted at rest using
-XChaCha20-Poly1305 AEAD with keys derived via Argon2id. Point `--encrypted-dir` at a
-Google Drive sync folder for transparent cloud backup of encrypted content, or keep it
-local and let `--remote` / `zdrive remote` replicate the ciphertext through the Google
-Drive or Yandex Disk REST API.
+FUSE-based encrypted overlay filesystem. Files are stored encrypted at rest with
+AES-256-GCM under a random data key, which a key derived from the passphrase with Argon2id
+locks. Point `--encrypted-dir` at a Google Drive sync folder for transparent cloud backup of
+encrypted content, or keep it local and let `--remote` / `zdrive remote` replicate the ciphertext
+through the Google Drive or Yandex Disk REST API.
 
 ## Build & Run
 
@@ -17,7 +17,7 @@ just build                  # cargo build
 just mount                  # Build + mount (prompts for passphrase)
 just mount-release          # Mount using installed binary
 just umount                 # Unmount (Ctrl+C in the mounting terminal also unmounts and flushes)
-just rekey                  # Rotate a v1 passphrase (prompts, or ZEROTRUST_NEW_PASSPHRASE)
+just change-passphrase      # Change the passphrase (prompts, or ZEROTRUST_NEW_PASSPHRASE)
 just clean                  # cargo clean only; never touches the store or mount point
 just icons                  # rebuild assets/icon/zerotrust-drive.icns from its SVG (rsvg-convert + iconutil)
 just deb                    # Linux .deb + tarballs (amd64, arm64) in dist/ via podman (Ubuntu 22.04 glibc baseline)
@@ -37,18 +37,19 @@ environment or prompts on `/dev/tty`.
 
 ## Architecture
 
-- **Encrypted storage**: `$XDG_DATA_HOME/zerotrust-drive/store/` by default since 0.18 (`~/.local/share/...`; `zdrive setup` uses `.../zerotrust-drive/<name>/store`; a pre-0.18 store in `~/g.drive/.zerotrust.drive.encrypted` is refused, never silently mounted) (v2 immutable authenticated objects + `_root.age` + plaintext `_kdf.json`; legacy v1 stores retain opaque `.age` blobs + `_index.age`)
-- **Decrypted mount**: `~/z.drive/` (FUSE mount; v2 file I/O is chunked, while legacy v1 open files are RAM-backed)
-- **Index**: v2 stores an immutable encrypted metadata snapshot referenced through an authenticated generation and `_root.age`; v1 uses mutable `_index.age`. Both describe the directory tree, permissions, sizes, timestamps, and opaque backing references.
-- **KDF metadata**: `_kdf.json` (plaintext, salts are not secret) holds the per-drive Argon2id salt + cost params. Its presence marks a v1 (0.7+) drive
-- **On-disk format**: v2 = immutable XChaCha20-Poly1305 chunks and sparse copy-on-write trees, immutable metadata generations (with optional `OriginCheckpoint` lineage compaction via `--compact-v2`), a replica-local hash-chained authenticated evidence ledger (`_zdrive-v2/ledger/`), and an authenticated root switched last by atomic exchange/no-replace. Offline `--gc-v2` streams objects in bounded prefix-bucketed passes and emits digest-anchored `gc_version = 2` plans. V1 reads remain supported and explicit `--migrate-v2` is resumable without deleting the source. V1 = Argon2id + XChaCha20-Poly1305 whole-file blobs. V0 (pre-0.7) = legacy KDF + ChaCha20-Poly1305; upgrade it first with `--migrate-format`.
-- **Memory**: normal v2 read, write, and flush memory is bounded independently of complete file size. A mount-wide overlay coalesces at most sixteen dirty 4 MiB slots and tracks at most 256 dirty inodes before pressure flush. V1 reads/writes and the one-time v1 migration still authenticate a complete legacy blob in memory.
+- **Encrypted storage**: `$XDG_DATA_HOME/zerotrust-drive/store/` by default (`~/.local/share/...`; `zdrive setup` uses `.../zerotrust-drive/<name>/store`; a pre-0.18 store in `~/g.drive/.zerotrust.drive.encrypted` is refused, never silently mounted)
+- **Decrypted mount**: `~/z.drive/` (FUSE)
+- **On-disk format 4** ([docs/store-format-v4.md](docs/store-format-v4.md) is authoritative): plaintext `_kdf.json` (Argon2id settings, store id, locked data key) and `_zdrive-v4/saves/<number>-<id>`. Each save is one new, immutable file: changed data, changed index pages, and a record with the ids of all earlier saves. The newest complete save is the current state.
+- **What a mount checks**: the whole index, and that every needed save exists with the right length. Contents are authenticated on every read, by a slow background check, and by `zdrive verify`.
+- **The newest save this computer knows** is noted outside the store. A store that lost it is refused (`--accept-older-state`), and only the computer that created a store may make its first save.
+- **Old formats** (v0-v3) are recognized in `src/upgrade.rs`, which only prints the commands. The conversion lives in the Rust Zscripts in `upgrade/`, never in the binary. After a change to a script or its lock, update the SHA-256 constants in `src/upgrade.rs`.
+- **Memory**: unsaved data is limited to 64 MiB and 4,096 changed inodes for the whole mount, independent of file size. The index of all inodes stays in memory.
 
 ## Key Files
 
 | File | Purpose |
 |------|---------|
-| `src/main.rs` | CLI entry point (clap); `--migrate-format` v0→v1 upgrade; mounts through `fuser::Session` |
+| `src/main.rs` | CLI entry point (clap), start order of a mount, `fuser::Session` |
 | `src/shutdown.rs` | SIGINT/SIGTERM/SIGHUP via a `sigwait` thread: non-lazy unmount while mounted so `destroy` flushes; default action otherwise |
 | `src/prompt.rs` | No-echo `/dev/tty` passphrase prompt and source precedence (env, `$CREDENTIALS_DIRECTORY`, `--passphrase-file`, prompt, demo fallback) |
 | `src/setup.rs` | `zdrive setup`: guided sign-in, Drive folder create/join, first sync, auto-start; every prompt has a flag |
@@ -58,16 +59,18 @@ environment or prompts on `/dev/tty`.
 | `src/macfuse.rs` | What a mount needs on macOS (macOS 27, macFUSE 5.5.0 and its FSKit module): version check, the fix, installed version for `doctor` |
 | `src/plain/` | Opt-in plain two-way sync (`zdrive sync`, no FUSE), and the mirror of all of My Drive (`setup --mirror`, full scope): `engine` (cycle, watch, backoff, root id, stop grace, parking), `watch` (event-driven Linux inotify / macOS FSEvents local watcher with debounce and full-scan fallback), `pull` (changes feed, safe downloads, conflicts, mirror names and exclusions), `prefetch` (parallel mirror downloads), `push` (scan, uploads, moves, mass-deletion guard, Drive bin), `local` (ignore rules, conflict and mirror names, local trash), `state` (versioned locked index bound to folder, Drive id and `.zdrive-root-id`), `cli` |
 | `src/telemetry/` | Local-only JSONL telemetry (`off`/`standard`/`full`): FUSE op histograms, snapshots, events, retention and caps, `zdrive telemetry status\|report\|export\|level\|purge` |
-| `src/fs.rs` | FUSE filesystem + encrypted directory index (InodeEntry tree) |
-| `src/crypto.rs` | Argon2id KDF + XChaCha20-Poly1305 encrypt/decrypt (+ retained v0 legacy readers for migration) |
-| `src/v2.rs` | Immutable chunk/tree objects, copy-on-write generations, authenticated root-last commit and recovery |
-| `src/v2_gc.rs` | Evidence-aware offline v2 streaming preview (`gc_version = 2` digest-anchored plans), reversible quarantine/restore, and authenticated refusal for disabled physical purge |
-| `src/v2_ledger.rs` | Authenticated replica-local evidence ledger (online auto-fold, non-destructive archive moves) and offline `--compact-v2` origin-checkpoint compaction |
-| `src/v2_migrate.rs` | Explicit resumable v1-to-v2 migration with authenticated plan and per-file receipts |
+| `src/fs.rs` | FUSE filesystem: inodes, unsaved changes, when to save |
+| `src/crypto.rs` | Argon2id, `_kdf.json` (key file), saved sign-ins |
+| `src/sealed.rs` | AES-256-GCM in pages of 64 KiB, one HKDF-SHA256 key per file |
+| `src/store/` | Store format 4: `saves` (write, publish, read), `index`, `content`, `history`, `graph` (what is needed), `install` (downloads, all or nothing), `compact`, `check` (find damage), `note` (newest known save), `wire` (binary encoding), `dir` |
+| `src/store/process_crash_tests.rs` | Subprocess SIGKILL at every step of creating, saving, downloading, recovering and compacting |
+| `src/maintenance.rs` | `zdrive verify` and `zdrive --compact` |
+| `src/background_check.rs` | Slow monthly read of all data of a mounted drive |
+| `src/change_passphrase.rs` | `zdrive change-passphrase`: locks the same data key with another passphrase, then the saved sign-ins |
+| `src/upgrade.rs` | Recognizes data of older versions and prints the upgrade commands |
+| `upgrade/` | `upgrade-store.rs` (v0-v3 to v4) and `upgrade-settings.rs`: Rust Zscripts with their own locks, run with the pinned nightly |
 | `src/fault.rs` | Deterministic returned-error and test-only real-process kill injection at durability boundaries |
-| `src/migrate.rs` | Crash-safe v0→v1 on-disk format migration |
-| `src/rekey.rs` | Passphrase re-keying (keeps the drive salt; new passphrase → new key) |
-| `src/remote/mod.rs` | Native cloud REST API replication of v2 stores: typed `RemoteError`, private config/state file helpers |
+| `src/remote/mod.rs` | Replication of a store through a cloud API: typed `RemoteError`, private config/state file helpers |
 | `src/remote/provider.rs` | Provider-neutral `RemoteProvider` trait, `RemoteFile`, `ProviderCapabilities`, `RetryPolicy`, and `UploadCheckpoint` |
 | `src/remote/cli.rs` | `zdrive remote auth\|tls\|push\|pull\|status\|verify\|gc` (Google Drive and Yandex Disk); never falls back to the demo passphrase |
 | `src/remote/remove.rs` | `zdrive remote remove`: forget a remote on this computer, optional `--revoke` (Google Drive; ends the grant for every install of the account) |
@@ -76,8 +79,10 @@ environment or prompts on `/dev/tty`.
 | `src/remote/tls.rs` | TLS policy of every HTTPS request: X25519MLKEM768 over TLS 1.3 only, `--allow-classical-tls` per remote, permanent refusal, record of the negotiated group and version |
 | `src/remote/gdrive.rs` | Blocking `ureq` Drive v3 client: GCRA pacer, jittered backoff, pre-generated ids, resumable uploads, md5 checks |
 | `src/remote/yandex.rs` | Blocking `ureq` Yandex Disk REST v1 client implementing `RemoteProvider`: `OAuth` auth, `overwrite=false` uploads with 409 conflict mapping and 202 confirmation, paginated listings, Range downloads, permanent delete for leases |
-| `src/remote/format.rs` | Remote layout: marker, `_kdf.json` copy, append-only `packs/*.zpk`, `roots/*.zr`, `leases/`, lazy authenticated `epochs/*.ze` |
-| `src/remote/gc.rs` | Fail-closed, epoch-fenced remote GC (`zdrive remote gc`): dry-run preview, whole-pack reclamation, `--prune-pre-checkpoint`, optional bounded `--repack`, and `--permanent` deletion |
+| `src/remote/format.rs` | Remote layout 3: marker, append-only `packs/*.zpk` of whole save files, `roots/*.zr`, lazy authenticated `epochs/*.ze` |
+| `src/remote/keys.rs` | Exact copies of `_kdf.json` in the remote folder |
+| `src/remote/reader.rs` | Reads saves out of remote packs, and downloads them into a store |
+| `src/remote/gc.rs` | Fail-closed, epoch-fenced remote GC (`zdrive remote gc`): dry-run preview, whole-pack reclamation, optional bounded `--repack`, and `--permanent` deletion |
 | `src/remote/sync.rs` | Checkpointed push (packs first, epoch-fenced root record last, fork/writer refusal), fast-forward pull, status, verify |
 | `src/remote/state.rs` | Per-replica sync state and resumable upload sessions under `~/.local/state/zerotrust-drive/` |
 | `src/remote/mount.rs` | `--remote` mount: catch-up pull, replicator thread, 60 s remote-head watcher, read-only latch, final push (exit 75) |
@@ -86,7 +91,8 @@ environment or prompts on `/dev/tty`.
 | `src/remote/yandex_fake.rs` | In-process fake Yandex Disk REST server with fault injection and end-to-end hermetic tests |
 | `src/remote/crash_tests.rs` | Subprocess SIGKILL matrix at every push and pull checkpoint |
 | `tests/live_fuse.rs` | Opt-in Linux live-mount tests: signals unmount, flush and exit 0; a busy mount keeps serving, and under `--service` retries the unmount by itself |
-| `tests/fixtures/format/` | Committed v1/v2 stores pinning the on-disk format (with KATs in `crypto.rs`) |
+| `tests/old_formats.rs` | Every older format is refused, and the printed commands upgrade it |
+| `tests/fixtures/format/` | Committed stores of formats 0 to 4 |
 | `assets/icon/` | ZeroTrust Drive icon: SVG source and the committed `.icns` built by `just icons` |
 | `packaging/` | `.deb` and tarball assembly (`just deb`, `just deb-test`), bundled-client release check |
 | `PRIVACY.md` | Privacy policy the OAuth consent screen links to; keep it in sync with what telemetry and the remote store |
@@ -97,7 +103,7 @@ environment or prompts on `/dev/tty`.
 - License: AGPL-3.0-only
 - CI: GitHub Actions
 - Passphrase precedence: `ZEROTRUST_PASSPHRASE`, `$CREDENTIALS_DIRECTORY/zdrive-passphrase`, `--passphrase-file` (owner-only), then a no-echo terminal prompt (confirmed for a new store); without a terminal the demo fallback applies and a new store refuses it (`--passphrase` is refused with exit 2)
-- Rotation needs `--rekey` (or `--continue-rekey`); the new passphrase comes from `ZEROTRUST_NEW_PASSPHRASE` or a confirmed prompt (`--new-passphrase` is refused with exit 2)
+- `zdrive change-passphrase` takes the new passphrase from `ZEROTRUST_NEW_PASSPHRASE` or a confirmed prompt (`--new-passphrase` is refused with exit 2)
 
 ## Finish with reconciled Git state
 
