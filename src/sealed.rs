@@ -23,7 +23,7 @@ pub(crate) const SEALED_PAGE_LEN: usize = PAGE_LEN + TAG_LEN;
 const MESSAGE_ID_LEN: usize = 16;
 
 /// Length of an encrypted file that holds `plain` bytes.
-pub(crate) fn sealed_len(plain: u64) -> u64 {
+pub(crate) const fn sealed_len(plain: u64) -> u64 {
     plain + plain.div_ceil(PAGE_LEN as u64) * TAG_LEN as u64
 }
 
@@ -59,7 +59,7 @@ fn expand(prk: &Prk, info: &[&[u8]]) -> [u8; 32] {
     key
 }
 
-/// Makes the keys of all files of one store.
+/// Makes the keys of all files of one store, or of one saved sign-in.
 #[derive(Clone)]
 pub(crate) struct KeySource {
     prk: Prk,
@@ -73,23 +73,41 @@ impl std::fmt::Debug for KeySource {
 
 impl KeySource {
     pub(crate) fn new(key: &StoreKey) -> Self {
+        Self::from_secret(&key.data_key, &key.store_id)
+    }
+
+    pub(crate) fn from_secret(secret: &[u8; 32], salt: &[u8; 16]) -> Self {
         Self {
-            prk: Salt::new(HKDF_SHA256, &key.store_id).extract(&key.data_key),
+            prk: Salt::new(HKDF_SHA256, salt).extract(secret),
         }
     }
 
     /// The key for one file. `info` must name its purpose and contain an id that
     /// is drawn anew for every attempt to write it.
     pub(crate) fn page_key(&self, info: &[&[u8]]) -> PageKey {
-        PageKey::new(&expand(&self.prk, info))
+        PageKey::new(&self.derive(info))
+    }
+
+    /// 32 bytes that prove knowledge of the secret.
+    pub(crate) fn derive(&self, info: &[&[u8]]) -> [u8; 32] {
+        expand(&self.prk, info)
     }
 
     /// Encrypts a small message. `purpose` says what it is and where it belongs,
     /// and only the same words open it again.
     pub(crate) fn seal_message(&self, purpose: &[&[u8]], plain: &[u8]) -> Vec<u8> {
-        assert!(!plain.is_empty(), "an encrypted message is never empty");
         let mut id = [0; MESSAGE_ID_LEN];
         fill_random(&mut id);
+        self.seal_message_with_id(purpose, id, plain)
+    }
+
+    fn seal_message_with_id(
+        &self,
+        purpose: &[&[u8]],
+        id: [u8; MESSAGE_ID_LEN],
+        plain: &[u8],
+    ) -> Vec<u8> {
+        assert!(!plain.is_empty(), "an encrypted message is never empty");
         let key = self.message_key(purpose, &id);
         let mut sealed = Vec::with_capacity(id.len() + sealed_len(plain.len() as u64) as usize);
         sealed.extend_from_slice(&id);
@@ -317,9 +335,92 @@ mod tests {
         assert_eq!(hex(&tag), KAT_LAST_TAG);
     }
 
+    #[test]
+    fn messages_match_the_format() {
+        let id = std::array::from_fn(|i| 0x40 + i as u8);
+        let argon2id_output = crate::remote::unhex(
+            "6d9d4cd2bf048c1f142287a80b105d85f868b75b4e15f51ba23c513f1ffb4cb1",
+        )
+        .unwrap();
+        let epoch = 5u64.to_le_bytes();
+        for (source, purpose, plain, expected) in [
+            (
+                KeySource::from_secret(&[0x33; 32], &[0x44; 16]),
+                vec![&b"zerotrust-drive v4 remote epoch"[..], &epoch, &[0x66; 16]],
+                &b"epoch record"[..],
+                KAT_EPOCH_RECORD,
+            ),
+            (
+                KeySource::from_secret(&argon2id_output, &[7; 16]),
+                vec![b"zerotrust-drive v4 sign-in ", b"gdrive"],
+                b"1//refresh",
+                KAT_SIGN_IN,
+            ),
+        ] {
+            let sealed = source.seal_message_with_id(&purpose, id, plain);
+            assert_eq!(hex(&sealed), expected);
+            assert_eq!(source.open_message(&purpose, &sealed).unwrap(), plain);
+        }
+    }
+
+    const KAT_EPOCH_RECORD: &str =
+        "404142434445464748494a4b4c4d4e4fac1d8855663e586592209e2d1d4254d82a9410f84d2886d01ca47f28";
+    const KAT_SIGN_IN: &str =
+        "404142434445464748494a4b4c4d4e4fed60027540ad4ee9f1f003c0f6a5983f3450deba80322ed16619";
+
     const KAT_KEY: &str = "63f13fb2580a708e0d5f48dc0e236be0de2ff99b5d3b379f2f3db423d2d01bd0";
     const KAT_FIRST_PAGE: &str = "3326da63be78fc42ee5245f7b6d94fd7";
     const KAT_FIRST_TAG: &str = "c5f40d7c9801205b81d908ffab9c9fa9";
     const KAT_LAST_PAGE: &str = "cc8e95b8b7630e169c9a53719d02c3ee0b01";
     const KAT_LAST_TAG: &str = "403b2734817cb709402912ce43fdaffa";
+
+    /// What the 256-bit key costs against a 128-bit one, in pages as saves use
+    /// them.
+    #[test]
+    #[ignore = "benchmark; run explicitly with --ignored in a release build"]
+    fn bench_key_lengths() {
+        use aws_lc_rs::aead::AES_128_GCM;
+
+        let keys = [
+            PageKey(LessSafeKey::new(
+                UnboundKey::new(&AES_256_GCM, &[7; 32]).unwrap(),
+            )),
+            PageKey(LessSafeKey::new(
+                UnboundKey::new(&AES_128_GCM, &[7; 16]).unwrap(),
+            )),
+        ];
+        let mut page = vec![0x5a; PAGE_LEN];
+        let mut plain = vec![0; PAGE_LEN];
+        let mut times: [[Vec<f64>; 2]; 2] = Default::default();
+        const PAGES: u64 = 1024;
+        for round in 0..60 {
+            for mode in [round % 2, 1 - round % 2] {
+                let key = &keys[mode];
+                let started = std::time::Instant::now();
+                for number in 0..PAGES {
+                    std::hint::black_box(key.seal(number, false, &mut page));
+                }
+                let sealing = started.elapsed();
+                let mut sealed = page.clone();
+                let tag = key.seal(0, true, &mut sealed);
+                sealed.extend_from_slice(&tag);
+                let started = std::time::Instant::now();
+                for _ in 0..PAGES {
+                    key.open_into(0, true, &sealed, &mut plain).unwrap();
+                    std::hint::black_box(&plain);
+                }
+                times[mode][0].push(sealing.as_secs_f64());
+                times[mode][1].push(started.elapsed().as_secs_f64());
+            }
+        }
+        for (mode, bits) in [256, 128].into_iter().enumerate() {
+            for (kind, label) in ["encrypt", "decrypt"].into_iter().enumerate() {
+                let values = &mut times[mode][kind];
+                values.sort_by(f64::total_cmp);
+                let median = values[values.len() / 2];
+                let speed = (PAGES as usize * PAGE_LEN) as f64 / median / 1e6;
+                println!("AES-{bits}-GCM {label}: {speed:.0} MB/s");
+            }
+        }
+    }
 }

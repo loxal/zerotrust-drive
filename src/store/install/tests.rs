@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
 
 use std::fs;
-use std::io::Write as _;
+use std::os::unix::fs::FileExt as _;
 
 use super::super::testing::TestStore;
 use super::*;
-use crate::fault::{FaultInjectionGuard, is_injected_crash};
+use crate::fault::{DurabilityCheckpoint, FaultInjectionGuard, is_injected_crash};
 
 /// A store and a newer copy of it.
 struct Pair {
@@ -43,11 +43,24 @@ impl Pair {
     fn download(&self, saves: &[SaveId]) -> io::Result<State> {
         let incoming = Incoming::start(&self.old.store)?;
         for save in saves {
-            let mut file = incoming.create(save)?;
-            file.write_all(&fs::read(self.new.save_path(save))?)?;
-            file.sync_all()?;
+            if !incoming.saves()?.contains(save)? {
+                assert!(self.receive(&incoming, save)?);
+            }
         }
         incoming.publish(&self.new.head())
+    }
+
+    fn receive(&self, incoming: &Incoming, save: &SaveId) -> io::Result<bool> {
+        let file = fs::File::open(self.new.save_path(save))?;
+        let len = file.metadata()?.len();
+        incoming.add(save, len, &mut |start, bytes| {
+            file.read_exact_at(bytes, start)
+        })
+    }
+
+    /// The files of the unfinished download.
+    fn received(&self) -> Vec<String> {
+        super::super::testing::names(&self.old.root().join(PARTIAL_DIR))
     }
 
     fn assert_clean(&self) {
@@ -120,6 +133,7 @@ fn a_download_that_does_not_fit_changes_nothing() {
     let error = pair.download(others).unwrap_err().to_string();
     assert!(error.contains("does not end with"), "{error}");
     // Data that the newest save needs is not there.
+    pair.old.mount().unwrap();
     let error = pair.download(&[*head]).unwrap_err().to_string();
     assert!(error.contains("missing"), "{error}");
     // This computer has saved something else in the meantime.
@@ -132,6 +146,84 @@ fn a_download_that_does_not_fit_changes_nothing() {
     pair.assert_clean();
     assert_eq!(pair.old.read(2).unwrap(), b"local change");
     assert_eq!(pair.old.save_files(), after);
+}
+
+#[test]
+fn a_repeated_download_keeps_what_is_intact() {
+    let mut pair = Pair::new("install-resume");
+    let added = pair.added();
+    let [first, second, ..] = added[..] else {
+        panic!("{added:?}")
+    };
+    {
+        let _fault = FaultInjectionGuard::fail_at_matching(
+            DurabilityCheckpoint::new(DurabilityEvent::FileSync, "received save"),
+            2,
+        );
+        pair.download(&added).unwrap_err();
+    }
+    let partial = second.file_name() + PARTIAL_SUFFIX;
+    assert_eq!(pair.received(), [first.file_name(), partial]);
+
+    let incoming = Incoming::start(&pair.old.store).unwrap();
+    assert_eq!(pair.received(), [first.file_name()]);
+    assert!(incoming.saves().unwrap().contains(&first).unwrap());
+
+    // A file that was damaged in the meantime is downloaded again.
+    let path = pair.old.root().join(PARTIAL_DIR).join(first.file_name());
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[0] ^= 1;
+    fs::write(&path, &bytes).unwrap();
+    let incoming = Incoming::start(&pair.old.store).unwrap();
+    assert!(!incoming.saves().unwrap().contains(&first).unwrap());
+    assert!(pair.received().is_empty());
+
+    // So is one that is already in the store.
+    let known = pair.old.head();
+    fs::copy(
+        pair.old.save_path(&known),
+        pair.old.root().join(PARTIAL_DIR).join(known.file_name()),
+    )
+    .unwrap();
+    pair.download(&added).unwrap();
+    pair.old.mount().unwrap();
+    pair.assert_clean();
+    assert_eq!(pair.old.files(), pair.new.files());
+}
+
+#[test]
+fn damaged_saves_are_not_received() {
+    let pair = Pair::new("install-damaged");
+    let save = pair.new.head();
+    let intact = fs::read(pair.new.save_path(&save)).unwrap();
+    let incoming = Incoming::start(&pair.old.store).unwrap();
+    let add = |bytes: &[u8]| {
+        incoming.add(&save, bytes.len() as u64, &mut |start, page| {
+            page.copy_from_slice(&bytes[start as usize..][..page.len()]);
+            Ok(())
+        })
+    };
+    let mut flipped = intact.clone();
+    *flipped.last_mut().unwrap() ^= 1;
+    for bytes in [&flipped, &intact[1..], &intact[..intact.len() - 1], &[]] {
+        assert!(!add(bytes).unwrap());
+        assert!(pair.received().is_empty());
+    }
+    assert!(add(&intact).unwrap());
+    assert_eq!(pair.received(), [save.file_name()]);
+}
+
+#[test]
+fn saves_that_are_no_longer_needed_do_not_stay() {
+    let pair = Pair::new("install-unneeded");
+    let added = pair.added();
+    let incoming = Incoming::start(&pair.old.store).unwrap();
+    for save in &added {
+        assert!(pair.receive(&incoming, save).unwrap());
+    }
+    let state = pair.old.store.load().unwrap().unwrap();
+    incoming.keep_only(&state.usage).unwrap();
+    assert!(pair.received().is_empty());
 }
 
 #[test]

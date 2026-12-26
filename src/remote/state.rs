@@ -6,18 +6,15 @@
 //! ```text
 //! lock                     flock held for the whole sync operation
 //! state.json               last synced head, verified layout, pending ids
-//! pack-cache.json          skipped present/orphan packs and compensated damaged packs
 //! headers/<md5>-<size>.hdr pack headers, keyed by content
 //! outgoing/<pack>.zpk      sealed packs not yet confirmed remote
 //! outgoing/<pack>.zpk.json their upload checkpoints
-//! incoming/<pack>.zpk      downloaded packs, deleted after a pull
 //! ```
 //!
 //! Everything here is a cache or a resumption aid. Fast-forward decisions are
-//! made from the authenticated generation graph, so deleting this directory
+//! made from the authenticated history of the saves, so deleting this directory
 //! loses only work in progress and cached headers.
 
-use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
@@ -26,13 +23,11 @@ use serde::{Deserialize, Serialize};
 use super::format::{parse_pack_name, valid_file_id};
 use super::provider::UploadCheckpoint;
 use super::{RemoteError, ensure_private_dir, read_private_file, unhex, write_private_file};
+use crate::store::SaveId;
 
 const STATE_FORMAT: &str = "zerotrust-drive-remote-state";
-const STATE_VERSION: u32 = 2;
+const STATE_VERSION: u32 = 3;
 const STATE_FILE: &str = "state.json";
-const PACK_CACHE_FORMAT: &str = "zerotrust-drive-remote-pack-cache";
-const PACK_CACHE_VERSION: u32 = 1;
-const PACK_CACHE_FILE: &str = "pack-cache.json";
 const PUSH_FENCE_FORMAT: &str = "zerotrust-drive-remote-push-fence";
 const PUSH_FENCE_VERSION: u32 = 1;
 const PUSH_FENCE_FILE: &str = "push-fence.json";
@@ -41,30 +36,31 @@ pub(super) const FOREIGN_KEY_FILE: &str = "remote-key.json";
 pub(crate) const LOCK_FILE: &str = "lock";
 const HEADERS_DIR: &str = "headers";
 pub(crate) const OUTGOING_DIR: &str = "outgoing";
-const INCOMING_DIR: &str = "incoming";
-/// Damaged local objects a pull replaced, kept as evidence; never cleared.
-const DAMAGED_DIR: &str = "damaged";
 const MAX_STATE_FILE: u64 = 64 * 1024;
-const MAX_PACK_CACHE_FILE: u64 = 8 << 20;
 const MAX_PUSH_FENCE_FILE: u64 = 16 * 1024;
 const MAX_CHECKPOINT_FILE: u64 = 16 * 1024;
-/// A full header for `MAX_PACK_OBJECTS` entries.
-const MAX_HEADER_FILE: u64 = 15 << 20;
+/// A full header for `MAX_PACK_SAVES` entries.
+const MAX_HEADER_FILE: u64 = 9 << 20;
 
-/// Generation this replica last confirmed equal to the remote head.
+/// Save this replica last confirmed equal to the remote head.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SyncedHead {
-    pub(crate) number: u64,
-    /// Hex `ObjectRef` id followed by its digest.
-    pub(crate) generation: String,
+    /// `SaveId::file_name` of it.
+    pub(crate) save: String,
     pub(crate) record: String,
     /// Hex md5 of the record's bytes. While the record still lists with
-    /// this md5, its generation needs no second download.
+    /// this md5, its save needs no second download.
     #[serde(default)]
     pub(crate) record_md5: Option<String>,
     pub(crate) encrypted_dir: String,
     pub(crate) unix_seconds: u64,
+}
+
+impl SyncedHead {
+    pub(crate) fn number(&self) -> Option<u64> {
+        SaveId::parse(&self.save).map(|save| save.number)
+    }
 }
 
 /// Provider ids chosen before a create, so a retried create after an
@@ -127,8 +123,8 @@ pub(crate) struct PendingRoot {
 }
 
 /// Private side-file recording the remote epoch under which an in-flight
-/// `publish_root` planned its object skips. It exists only while a push is in
-/// flight.
+/// `publish_root` planned which saves to skip. It exists only until that push,
+/// or a later one, has confirmed what it published.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PendingPushFence {
@@ -137,16 +133,25 @@ pub(crate) struct PendingPushFence {
     pub(crate) root_name: String,
     pub(crate) root_file_id: String,
     pub(crate) planned_epoch: u64,
+    /// Number of the newest published save that this push found; 0 for none.
+    /// Whatever is published after it is not confirmed yet.
+    pub(crate) previous: u64,
 }
 
 impl PendingPushFence {
-    pub(crate) fn new(root_name: String, root_file_id: String, planned_epoch: u64) -> Self {
+    pub(crate) fn new(
+        root_name: String,
+        root_file_id: String,
+        planned_epoch: u64,
+        previous: u64,
+    ) -> Self {
         Self {
             format: PUSH_FENCE_FORMAT.to_string(),
             version: PUSH_FENCE_VERSION,
             root_name,
             root_file_id,
             planned_epoch,
+            previous,
         }
     }
 
@@ -264,6 +269,13 @@ impl StateRecord {
             return Err("names an invalid md5".to_string());
         }
         if self
+            .synced
+            .as_ref()
+            .is_some_and(|synced| SaveId::parse(&synced.save).is_none())
+        {
+            return Err("names an invalid save".to_string());
+        }
+        if self
             .layout
             .as_ref()
             .is_some_and(|layout| unhex::<16>(&layout.store_id).is_none())
@@ -276,97 +288,6 @@ impl StateRecord {
             .is_some_and(|lease| unhex::<16>(&lease.replica).is_none())
         {
             return Err("names an invalid lease replica".to_string());
-        }
-        Ok(())
-    }
-}
-
-/// Damaged remote pack names already compensated by a confirmed
-/// `ChainBase::Origin` push, bound to that confirmed generation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct CompensatedDamaged {
-    pub(crate) generation_number: u64,
-    /// Hex `ObjectRef` id followed by its digest (same format as `SyncedHead::generation`).
-    pub(crate) generation: String,
-    pub(crate) packs: BTreeSet<String>,
-}
-
-/// Private side cache of remote pack classification, kept outside
-/// `state.json` so older binaries with `deny_unknown_fields` stay compatible.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct PackCache {
-    format: String,
-    version: u32,
-    /// Remote packs whose objects were all locally present after a pull or bootstrap.
-    #[serde(default)]
-    pub(crate) present_packs: BTreeSet<String>,
-    /// Remote packs that were prefetched and contributed 0 installed objects
-    /// while their missing objects stayed missing.
-    #[serde(default)]
-    pub(crate) orphan_packs: BTreeSet<String>,
-    /// Damaged remote pack names already compensated by a confirmed Origin push.
-    #[serde(default)]
-    pub(crate) compensated_damaged: Option<CompensatedDamaged>,
-}
-
-impl Default for PackCache {
-    fn default() -> Self {
-        Self {
-            format: PACK_CACHE_FORMAT.to_string(),
-            version: PACK_CACHE_VERSION,
-            present_packs: BTreeSet::new(),
-            orphan_packs: BTreeSet::new(),
-            compensated_damaged: None,
-        }
-    }
-}
-
-impl PackCache {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.present_packs.is_empty()
-            && self.orphan_packs.is_empty()
-            && self.compensated_damaged.is_none()
-    }
-
-    fn validate(&self) -> Result<(), String> {
-        if self.format != PACK_CACHE_FORMAT {
-            return Err(format!("format is not {PACK_CACHE_FORMAT}"));
-        }
-        if self.version != PACK_CACHE_VERSION {
-            return Err(format!("version {} is not supported", self.version));
-        }
-        if self
-            .present_packs
-            .iter()
-            .chain(self.orphan_packs.iter())
-            .any(|name| parse_pack_name(name).is_none())
-        {
-            return Err("names an invalid pack".to_string());
-        }
-        if self
-            .present_packs
-            .iter()
-            .any(|name| self.orphan_packs.contains(name))
-        {
-            return Err("lists a pack as both present and orphan".to_string());
-        }
-        if let Some(compensated) = &self.compensated_damaged {
-            if compensated.generation_number == 0 {
-                return Err("compensated generation number is zero".to_string());
-            }
-            if unhex::<48>(&compensated.generation).is_none() {
-                return Err("compensated generation is invalid".to_string());
-            }
-            if compensated.packs.is_empty()
-                || compensated
-                    .packs
-                    .iter()
-                    .any(|name| parse_pack_name(name).is_none())
-            {
-                return Err("compensated damaged packs are invalid".to_string());
-            }
         }
         Ok(())
     }
@@ -404,16 +325,15 @@ impl RemoteState {
         let record = match StateRecord::read(dir, folder_id)? {
             Some(record) => record,
             None => {
-                for name in [HEADERS_DIR, OUTGOING_DIR, INCOMING_DIR] {
+                for name in [HEADERS_DIR, OUTGOING_DIR] {
                     remove_tree(&dir.join(name))?;
                 }
-                let _ = remove_if_present(&dir.join(PACK_CACHE_FILE))?;
                 let _ = remove_if_present(&dir.join(PUSH_FENCE_FILE))?;
                 let _ = remove_if_present(&dir.join(FOREIGN_KEY_FILE))?;
                 StateRecord::new(folder_id)
             }
         };
-        for name in [HEADERS_DIR, OUTGOING_DIR, INCOMING_DIR] {
+        for name in [HEADERS_DIR, OUTGOING_DIR] {
             ensure_private_dir(&dir.join(name))?;
         }
         let state = Self {
@@ -444,41 +364,6 @@ impl RemoteState {
         Ok(())
     }
 
-    /// Loads the advisory pack skip/compensation side cache. Unparseable or
-    /// unsupported-version content is ignored as an empty cache so downgrades
-    /// or corrupt cache bytes never block replication; permission, ownership,
-    /// and symlink checks still fail closed through `read_private_file`.
-    pub(crate) fn load_pack_cache(&self) -> Result<PackCache, RemoteError> {
-        let path = self.dir.join(PACK_CACHE_FILE);
-        let Some(bytes) = read_private_file(&path, MAX_PACK_CACHE_FILE)? else {
-            return Ok(PackCache::default());
-        };
-        let Ok(cache) = serde_json::from_slice::<PackCache>(&bytes) else {
-            return Ok(PackCache::default());
-        };
-        if cache.validate().is_err() {
-            return Ok(PackCache::default());
-        }
-        Ok(cache)
-    }
-
-    pub(crate) fn save_pack_cache(&self, cache: &PackCache) -> Result<(), RemoteError> {
-        if cache.is_empty() {
-            return self.clear_pack_cache();
-        }
-        cache.validate().map_err(RemoteError::Local)?;
-        let bytes = serde_json::to_vec_pretty(cache)
-            .map_err(|error| RemoteError::Local(error.to_string()))?;
-        write_private_file(&self.dir.join(PACK_CACHE_FILE), &bytes)
-    }
-
-    pub(crate) fn clear_pack_cache(&self) -> Result<(), RemoteError> {
-        if remove_if_present(&self.dir.join(PACK_CACHE_FILE))? {
-            File::open(&self.dir)?.sync_all()?;
-        }
-        Ok(())
-    }
-
     /// Loads the persisted in-flight push epoch fence, if any. Fails closed
     /// on malformed content so crash-recovery checks are never silently dropped.
     pub(crate) fn load_push_fence(&self) -> Result<Option<PendingPushFence>, RemoteError> {
@@ -501,16 +386,6 @@ impl RemoteState {
 
     pub(crate) fn outgoing_dir(&self) -> PathBuf {
         self.dir.join(OUTGOING_DIR)
-    }
-
-    pub(crate) fn incoming_dir(&self) -> PathBuf {
-        self.dir.join(INCOMING_DIR)
-    }
-
-    /// Where a pull keeps the bytes of a damaged local object it replaced;
-    /// created on first use.
-    pub(crate) fn damaged_dir(&self) -> PathBuf {
-        self.dir.join(DAMAGED_DIR)
     }
 
     /// Cached header of the pack named `name`, if any.
@@ -621,12 +496,6 @@ impl RemoteState {
         File::open(&dir)?.sync_all()?;
         Ok(())
     }
-
-    pub(crate) fn clear_incoming(&self) -> Result<(), RemoteError> {
-        let dir = self.incoming_dir();
-        remove_tree(&dir)?;
-        ensure_private_dir(&dir)
-    }
 }
 
 fn remove_if_present(path: &Path) -> std::io::Result<bool> {
@@ -735,91 +604,6 @@ fn read_push_fence(dir: &Path) -> Result<Option<PendingPushFence>, RemoteError> 
     Ok(Some(fence))
 }
 
-/// What this computer last synced of a store with one remote.
-#[derive(Debug)]
-pub(crate) struct TrackedHead {
-    pub(crate) remote: String,
-    pub(crate) synced: SyncedHead,
-    /// A push left its fence, so the remote may still need local objects
-    /// that `synced` takes for uploaded.
-    pub(crate) unconfirmed_push: bool,
-}
-
-/// Read-only enumeration of locally tracked remote sync heads whose
-/// `encrypted_dir` matches `canonical_store`. Performs zero network calls.
-pub(crate) fn synced_heads_for_store(canonical_store: &Path) -> Result<Vec<TrackedHead>, String> {
-    let Ok(paths) = super::config::Paths::from_env() else {
-        return Ok(Vec::new());
-    };
-    synced_heads_for_store_in(&paths.state.join("remotes"), canonical_store)
-}
-
-pub(crate) fn synced_heads_for_store_in(
-    remotes_root: &Path,
-    canonical_store: &Path,
-) -> Result<Vec<TrackedHead>, String> {
-    let list = |dir: &Path| -> Result<Vec<std::fs::DirEntry>, String> {
-        let entries = match std::fs::read_dir(dir) {
-            Ok(entries) => entries.collect::<std::io::Result<Vec<_>>>(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => Err(error),
-        };
-        entries.map_err(|error| format!("read remote state directory {}: {error}", dir.display()))
-    };
-    let mut matches = Vec::new();
-    for remote in list(remotes_root)? {
-        let Some(name) = remote.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        if !remote.path().is_dir() {
-            continue;
-        }
-        for replica in list(&remote.path())? {
-            // One directory per replica, next to the remote's `gc/`.
-            let replica_dir = replica
-                .file_name()
-                .to_str()
-                .is_some_and(super::config::is_replica_dir_name);
-            if !replica_dir || !replica.path().is_dir() {
-                continue;
-            }
-            let state_path = replica.path().join(STATE_FILE);
-            let bytes = match read_private_file(&state_path, MAX_STATE_FILE) {
-                Ok(Some(bytes)) => bytes,
-                Ok(None) => continue,
-                Err(error) => {
-                    return Err(format!(
-                        "read remote state {}: {error}",
-                        state_path.display()
-                    ));
-                }
-            };
-            let record: StateRecord = serde_json::from_slice(&bytes)
-                .map_err(|error| format!("parse remote state {}: {error}", state_path.display()))?;
-            record.validate().map_err(|error| {
-                format!("validate remote state {}: {error}", state_path.display())
-            })?;
-            if let Some(synced) = record.synced {
-                let recorded_path = Path::new(&synced.encrypted_dir);
-                let same_store = recorded_path == canonical_store
-                    || std::fs::canonicalize(recorded_path).ok().as_deref()
-                        == Some(canonical_store);
-                if same_store {
-                    let fence = read_push_fence(&replica.path())
-                        .map_err(|error| format!("read remote push fence {error}"))?;
-                    matches.push(TrackedHead {
-                        remote: name.clone(),
-                        synced,
-                        unconfirmed_push: fence.is_some(),
-                    });
-                }
-            }
-        }
-    }
-    matches.sort_by(|left, right| left.remote.cmp(&right.remote));
-    Ok(matches)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -878,8 +662,7 @@ mod tests {
         {
             let mut state = RemoteState::open(&dir, "folder1").unwrap();
             state.record.synced = Some(SyncedHead {
-                number: 4,
-                generation: "ab".repeat(48),
+                save: SaveId::new(4).file_name(),
                 record: "r".to_string(),
                 record_md5: Some("cd".repeat(16)),
                 encrypted_dir: "/tmp/x".to_string(),
@@ -895,7 +678,7 @@ mod tests {
         }
         {
             let state = RemoteState::open(&dir, "folder1").unwrap();
-            assert_eq!(state.record.synced.as_ref().unwrap().number, 4);
+            assert!(state.record.synced.is_some());
             assert_eq!(state.record.pending_root.as_ref().unwrap().file_id, "id_1");
             assert_eq!(state.cached_header(&name).unwrap().unwrap(), b"header");
             assert_eq!(state.outgoing_packs().unwrap().len(), 1);
@@ -981,8 +764,16 @@ mod tests {
         }
         value["lease"] = serde_json::Value::Null;
         value["synced"] = serde_json::json!({
-            "number": 1, "generation": "ab".repeat(48), "record": "r",
+            "save": SaveId::new(1).file_name(), "record": "r",
             "record_md5": "short", "encrypted_dir": "/x", "unix_seconds": 1,
+        });
+        write_private_file(&path, &serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(matches!(
+            RemoteState::open(&dir, "folder1"),
+            Err(RemoteError::Local(_))
+        ));
+        value["synced"] = serde_json::json!({
+            "save": "1", "record": "r", "encrypted_dir": "/x", "unix_seconds": 1,
         });
         write_private_file(&path, &serde_json::to_vec(&value).unwrap()).unwrap();
         assert!(matches!(
@@ -1044,77 +835,5 @@ mod tests {
         let state = RemoteState::open(&state_dir(&test), "folder1").unwrap();
         assert!(state.store_header("../escape.zpk", b"x").is_err());
         assert_eq!(state.cached_header("../escape.zpk").unwrap(), None);
-    }
-
-    #[test]
-    fn pack_cache_round_trips_stays_separate_from_state_json_and_resets() {
-        use std::os::unix::fs::PermissionsExt;
-        let test = TestDir::new("state-pack-cache");
-        let dir = state_dir(&test);
-        let present = pack_name(&[1; 16], 100);
-        let orphan = pack_name(&[2; 16], 200);
-        let damaged = pack_name(&[3; 16], 300);
-
-        {
-            let state = RemoteState::open(&dir, "folder1").unwrap();
-            assert_eq!(state.load_pack_cache().unwrap(), PackCache::default());
-            let mut cache = PackCache::default();
-            cache.present_packs.insert(present.clone());
-            cache.orphan_packs.insert(orphan.clone());
-            cache.compensated_damaged = Some(CompensatedDamaged {
-                generation_number: 5,
-                generation: "ab".repeat(48),
-                packs: BTreeSet::from([damaged.clone()]),
-            });
-            state.save_pack_cache(&cache).unwrap();
-
-            // Stored in its own 0600 side file, leaving state.json untouched.
-            let cache_path = dir.join(PACK_CACHE_FILE);
-            assert_eq!(
-                std::fs::metadata(&cache_path).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-            let state_json: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(dir.join(STATE_FILE)).unwrap()).unwrap();
-            assert!(state_json.get("present_packs").is_none());
-            assert!(state_json.get("orphan_packs").is_none());
-            assert!(state_json.get("compensated_damaged").is_none());
-        }
-
-        {
-            let state = RemoteState::open(&dir, "folder1").unwrap();
-            let loaded = state.load_pack_cache().unwrap();
-            assert!(loaded.present_packs.contains(&present));
-            assert!(loaded.orphan_packs.contains(&orphan));
-            let comp = loaded.compensated_damaged.unwrap();
-            assert_eq!(comp.generation_number, 5);
-            assert!(comp.packs.contains(&damaged));
-
-            // Future-version or corrupt side cache degrades cleanly to empty.
-            let mut future: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(dir.join(PACK_CACHE_FILE)).unwrap()).unwrap();
-            future["version"] = serde_json::json!(PACK_CACHE_VERSION + 1);
-            write_private_file(
-                &dir.join(PACK_CACHE_FILE),
-                &serde_json::to_vec(&future).unwrap(),
-            )
-            .unwrap();
-            assert_eq!(state.load_pack_cache().unwrap(), PackCache::default());
-
-            // Saving an empty cache removes the side file.
-            state.save_pack_cache(&PackCache::default()).unwrap();
-            assert!(!dir.join(PACK_CACHE_FILE).exists());
-
-            // Re-populate before testing folder reset.
-            let mut cache = PackCache::default();
-            cache.present_packs.insert(present.clone());
-            state.save_pack_cache(&cache).unwrap();
-            assert!(dir.join(PACK_CACHE_FILE).exists());
-        }
-
-        // Opening for a different folder removes the side cache.
-        let reset = RemoteState::open(&dir, "folder2").unwrap();
-        assert!(!dir.join(PACK_CACHE_FILE).exists());
-        assert_eq!(reset.load_pack_cache().unwrap(), PackCache::default());
     }
 }

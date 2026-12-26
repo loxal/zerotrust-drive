@@ -1,70 +1,72 @@
 // SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
 
-use super::super::testing::{prepare_store, test_key};
-use super::super::{
-    NamespacePin, ObjectReadCounterGuard, ObjectWriteCounterGuard, canonical_chunk_digest,
-    object_path,
-};
-use super::*;
-use crate::crypto::StoreKey;
-use crate::fault::{DurabilityEvent, FaultInjectionGuard};
+use std::cell::Cell;
 use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-static TEST_ID: AtomicU64 = AtomicU64::new(0);
+use super::super::dir::Dir;
+use super::super::testing::{pattern, test_key};
+use super::*;
+use crate::remote::TestDir;
 
-struct Store {
-    directory: PathBuf,
-    key: StoreKey,
-    pin: NamespacePin,
+/// Every write is one save with nothing but file contents.
+struct Contents {
+    dir: TestDir,
+    saves: Saves,
+    last: Cell<u64>,
 }
 
-impl Store {
+impl Contents {
     fn new(label: &str) -> Self {
-        let directory = std::env::temp_dir().join(format!(
-            "zerotrust-drive-content-{label}-{}-{}",
-            std::process::id(),
-            TEST_ID.fetch_add(1, Ordering::Relaxed)
-        ));
-        let key = test_key();
-        prepare_store(&directory, &key);
-        let pin = NamespacePin::capture(&directory).unwrap();
+        let dir = TestDir::new(label);
+        let saves = Saves::new(Dir::open(dir.path()).unwrap(), &test_key());
+        saves.list().unwrap();
         Self {
-            directory,
-            key,
-            pin,
+            dir,
+            saves,
+            last: Cell::new(0),
         }
     }
 
-    fn objects(&self) -> Objects<'_> {
-        Objects {
-            base_path: &self.directory,
-            key: &self.key,
-            pin: &self.pin,
-        }
+    fn save<T>(&self, write: impl FnOnce(&mut SaveWriter<'_>) -> io::Result<T>) -> (SaveId, T) {
+        self.last.set(self.last.get() + 1);
+        let mut writer = self.saves.begin(self.last.get()).unwrap();
+        let result = write(&mut writer).unwrap();
+        (writer.finish(b"x").unwrap(), result)
     }
 
+    /// Returns the new content, and how many data chunks and tree nodes were
+    /// written for it.
     fn write_chunks(
         &self,
         (base, base_size): (&FileContent, u64),
         size: u64,
         discard_from: Option<u64>,
-        updates: Vec<DirtyChunkUpdate<'_>>,
-    ) -> FileContent {
-        let content = write_chunks(
-            self.objects(),
-            base,
-            base_size,
-            size,
-            discard_from,
-            updates,
-            ObjectDurability::Deferred,
-        )
+        chunks: &[(u64, &[u8])],
+    ) -> (FileContent, (usize, usize)) {
+        let updates = chunks
+            .iter()
+            .map(|&(chunk, bytes)| ChunkUpdate { chunk, bytes });
+        let (save, content) =
+            self.save(|writer| write_chunks(writer, base, base_size, size, discard_from, updates));
+        let mut written = Vec::new();
+        visit(&self.saves, &content, size, &mut |reference| {
+            if reference.save == save {
+                written.push(reference);
+            }
+            Ok(())
+        })
         .unwrap();
-        self.barrier();
-        self.validate(&content, size);
-        content
+        // Nothing else may be in the file.
+        let used: u64 = written.iter().map(|object| u64::from(object.len)).sum();
+        assert_eq!(self.saves.plain_len(&save).unwrap(), used + 1 + 4);
+        let nodes = written
+            .iter()
+            .filter(|object| {
+                let bytes = self.saves.read(object).unwrap();
+                (1..=6).any(|level| TreeNode::parse(level, &bytes).is_ok())
+            })
+            .count();
+        (content, (written.len() - nodes, nodes))
     }
 
     fn write(
@@ -73,17 +75,24 @@ impl Store {
         offset: u64,
         bytes: &[u8],
     ) -> (FileContent, u64) {
-        let (content, size) = super::super::testing::write_file_range(
-            &self.directory,
-            &self.key,
-            base,
-            size,
-            offset,
-            bytes,
-        )
-        .unwrap();
-        self.validate(&content, size);
-        (content, size)
+        let end = offset + bytes.len() as u64;
+        let new_size = size.max(end);
+        let mut chunks = Vec::new();
+        for chunk in offset / CHUNK..end.div_ceil(CHUNK) {
+            let start = chunk * CHUNK;
+            let mut data = self.read((base, new_size), start, CHUNK_SIZE);
+            let from = offset.max(start);
+            let to = end.min(start + CHUNK);
+            data[(from - start) as usize..(to - start) as usize]
+                .copy_from_slice(&bytes[(from - offset) as usize..(to - offset) as usize]);
+            chunks.push((chunk, data));
+        }
+        let chunks: Vec<_> = chunks
+            .iter()
+            .map(|(chunk, data)| (*chunk, data.as_slice()))
+            .collect();
+        let (content, _) = self.write_chunks((base, size), new_size, None, &chunks);
+        (content, new_size)
     }
 
     fn create(&self, offset: u64, bytes: &[u8]) -> (FileContent, u64) {
@@ -91,84 +100,29 @@ impl Store {
     }
 
     fn truncate(&self, (base, size): (&FileContent, u64), new_size: u64) -> FileContent {
-        let content =
-            super::super::testing::truncate_file(&self.directory, &self.key, base, size, new_size)
-                .unwrap();
-        self.validate(&content, new_size);
-        content
+        self.write_chunks((base, size), new_size, None, &[]).0
     }
 
     fn read(&self, (content, size): (&FileContent, u64), offset: u64, len: usize) -> Vec<u8> {
-        self.try_read((content, size), offset, len, None).unwrap()
+        read_range(&self.saves, content, size, offset, len).unwrap()
     }
 
-    fn try_read(
-        &self,
-        (content, size): (&FileContent, u64),
-        offset: u64,
-        len: usize,
-        cache: Option<&ReadCache>,
-    ) -> std::io::Result<Vec<u8>> {
-        read_range(self.objects(), content, size, offset, len, cache)
-    }
-
-    fn validate(&self, content: &FileContent, size: u64) {
-        validate(
-            self.objects(),
-            content,
-            size,
-            &mut ValidatedObjectCache::default(),
-        )
-        .unwrap();
-    }
-
-    fn barrier(&self) {
-        self.pin
-            .sync_pending_objects(&self.directory, "content test barrier")
-            .unwrap();
-    }
-
-    fn object_files(&self) -> usize {
-        fs::read_dir(
-            super::super::namespace_directory(&self.directory)
-                .join(super::super::OBJECTS_DIRECTORY),
-        )
-        .unwrap()
-        .count()
-    }
-
-    fn write_node(&self, level: u8, slots: Vec<Slot>) -> ObjectRef {
+    fn node(&self, level: u8, slots: Vec<Slot>) -> FileContent {
         let node = TreeNode {
             version: FORMAT_VERSION,
             level,
             slots,
         };
-        self.objects()
-            .write(
-                ObjectKind::Tree,
-                &super::super::wire::to_bytes(&node),
-                ObjectDurability::Immediate,
-            )
-            .unwrap()
+        let (_, reference) =
+            self.save(|writer| writer.append(&super::super::wire::to_bytes(&node)));
+        FileContent::Stored {
+            levels: level,
+            reference,
+        }
     }
 
-    fn corrupt(&self, reference: &ObjectRef) -> Vec<u8> {
-        let path = object_path(&self.directory, reference);
-        let original = fs::read(&path).unwrap();
-        let mut damaged = original.clone();
-        damaged[0] ^= 0xff;
-        fs::write(&path, damaged).unwrap();
-        original
-    }
-
-    fn restore(&self, reference: &ObjectRef, original: &[u8]) {
-        fs::write(object_path(&self.directory, reference), original).unwrap();
-    }
-}
-
-impl Drop for Store {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.directory);
+    fn check(&self, content: &FileContent, size: u64) -> Result<(), String> {
+        visit(&self.saves, content, size, &mut |_| Ok(())).map_err(|error| error.to_string())
     }
 }
 
@@ -176,21 +130,17 @@ fn levels(content: &FileContent) -> Option<u8> {
     content.object().map(|(levels, _)| levels)
 }
 
-fn update(chunk_index: u64, bytes: &[u8]) -> DirtyChunkUpdate<'_> {
-    DirtyChunkUpdate {
-        chunk_index,
-        bytes,
-        base_canonical_digest: None,
+fn some_reference(len: u32) -> ObjectRef {
+    ObjectRef {
+        save: SaveId::new(1),
+        offset: 0,
+        len,
     }
-}
-
-fn count(events: &[DurabilityEvent], wanted: DurabilityEvent) -> usize {
-    events.iter().filter(|&&event| event == wanted).count()
 }
 
 #[test]
 fn random_io_and_truncate_do_not_depend_on_the_file_size() {
-    let store = Store::new("random-io");
+    let store = Contents::new("content-random-io");
 
     let (head, head_size) = store.create(0, b"head");
     let far = 256 * CHUNK + 4;
@@ -225,14 +175,8 @@ fn random_io_and_truncate_do_not_depend_on_the_file_size() {
     assert_eq!(size, offset + 4);
     assert_eq!(store.read((&content, size), offset - 3, 7), b"\0\0\0tail");
     let (content, size) = store.write((&content, size), CHUNK - 2, b"abcdef");
-    let files = store.object_files();
     let same = store.write((&content, size), CHUNK - 2, b"abcdef");
     assert_eq!(same, (content.clone(), size));
-    assert_eq!(
-        store.object_files(),
-        files,
-        "an identical write must not create objects"
-    );
     assert_eq!(
         store.read((&content, size), CHUNK - 4, 10),
         b"\0\0abcdef\0\0"
@@ -250,27 +194,21 @@ fn random_io_and_truncate_do_not_depend_on_the_file_size() {
 
 #[test]
 fn small_contents_move_between_inline_and_object_storage() {
-    let store = Store::new("inline");
-    let files = store.object_files();
+    let store = Contents::new("content-inline");
     let full = vec![b'x'; INLINE_LIMIT];
+    let limit = INLINE_LIMIT as u64;
 
     let (inline, size) = store.create(0, &full);
     assert_eq!(inline, FileContent::Inline(full.clone().into()));
-    assert_eq!(store.object_files(), files, "inline bytes need no object");
     assert_eq!(store.read((&inline, size), 250, 100), full[250..]);
 
-    let (stored, size) = store.write((&inline, size), INLINE_LIMIT as u64, b"y");
+    let (stored, size) = store.write((&inline, size), limit, b"y");
     assert_eq!(levels(&stored), Some(0));
-    assert_eq!(
-        store.object_files(),
-        files + 1,
-        "one object holds one chunk"
-    );
     assert_eq!(store.read((&stored, size), 255, 10), b"xy");
 
-    let back = store.truncate((&stored, size), INLINE_LIMIT as u64);
+    let back = store.truncate((&stored, size), limit);
     assert_eq!(back, inline);
-    let shorter = store.truncate((&inline, INLINE_LIMIT as u64), 3);
+    let shorter = store.truncate((&inline, limit), 3);
     assert_eq!(shorter, FileContent::Inline(b"xxx"[..].into()));
     let grown = store.truncate((&shorter, 3), 10);
     assert_eq!(store.read((&grown, 10), 0, 10), b"xxx\0\0\0\0\0\0\0");
@@ -284,11 +222,10 @@ fn small_contents_move_between_inline_and_object_storage() {
 
 #[test]
 fn a_record_that_contradicts_its_file_size_is_refused() {
-    let reference = ObjectRef {
-        id: [1; 16],
-        digest: [2; 32],
+    let stored = |levels| FileContent::Stored {
+        levels,
+        reference: some_reference(1),
     };
-    let stored = |levels| FileContent::Stored { levels, reference };
     for (content, size) in [
         (FileContent::Inline(b""[..].into()), 4),
         (FileContent::Inline(b"ab\0"[..].into()), 4),
@@ -315,70 +252,34 @@ fn a_record_that_contradicts_its_file_size_is_refused() {
 
 #[test]
 fn one_read_fills_a_request_across_a_chunk_boundary() {
-    let store = Store::new("cross-chunk");
-    let first = vec![0x5a; CHUNK_SIZE];
-    let tail = vec![0xa5; 8 * 1024];
+    let store = Contents::new("content-cross-chunk");
+    let first = pattern(CHUNK_SIZE, 1);
+    let tail = pattern(8 * 1024, 2);
     let (content, size) = store.create(0, &first);
     let (content, size) = store.write((&content, size), CHUNK, &tail);
 
     let data = store.read((&content, size), 0, CHUNK_SIZE + tail.len());
-    assert_eq!(data.len(), CHUNK_SIZE + tail.len());
-    assert_eq!(&data[..CHUNK_SIZE], first.as_slice());
-    assert_eq!(&data[CHUNK_SIZE..], tail.as_slice());
+    assert_eq!(data, [first, tail].concat());
 
-    let oversized = MAX_FUSE_READ_SIZE + 1;
+    let oversized = MAX_READ + 1;
     let grown = store.truncate((&content, size), oversized as u64);
-    let error = store
-        .try_read((&grown, oversized as u64), 0, oversized, None)
-        .unwrap_err();
+    let error = read_range(&store.saves, &grown, oversized as u64, 0, oversized).unwrap_err();
     assert_eq!(error.raw_os_error(), Some(libc::EFBIG));
 }
 
 #[test]
-fn validation_reads_each_object_once_until_its_cache_is_full() {
-    let store = Store::new("validation-cache");
-    let (mut content, mut size) = store.create(0, &[b'1'; 300]);
-    for chunk in 1..3u8 {
-        (content, size) = store.write((&content, size), u64::from(chunk) * CHUNK, &[chunk; 300]);
-    }
-    let reads = ObjectReadCounterGuard::start();
-    let validate_three_times = |cache: &mut ValidatedObjectCache| {
-        reads.reset();
-        for _ in 0..3 {
-            validate(store.objects(), &content, size, cache).unwrap();
-        }
-        (reads.snapshot().data, reads.snapshot().tree)
-    };
-
-    assert_eq!(
-        validate_three_times(&mut ValidatedObjectCache::default()),
-        (3, 1)
-    );
-    let mut none = ValidatedObjectCache::with_max_entries(0);
-    assert_eq!(validate_three_times(&mut none), (9, 3));
-    assert_eq!(none.len(), 0);
-    let mut two = ValidatedObjectCache::with_max_entries(2);
-    assert_eq!(validate_three_times(&mut two), (5, 3));
-    assert_eq!(two.len(), 2);
-}
-
-#[test]
-fn already_checked_objects_are_still_refused_in_the_wrong_place() {
-    let store = Store::new("validation-misuse");
+fn objects_in_the_wrong_place_are_refused() {
+    let store = Contents::new("content-misuse");
     let (content, size) = store.create(0, &[b'X'; 1000]);
     let (content, size) = store.write((&content, size), CHUNK, &[b'Y'; 800]);
-    let mut cache = ValidatedObjectCache::default();
-    let mut check = |content: &FileContent, size: u64| {
-        validate(store.objects(), content, size, &mut cache).map_err(|error| error.to_string())
-    };
-    check(&content, size).unwrap();
-    check(&content, size + 1).unwrap();
+    store.check(&content, size).unwrap();
+    store.check(&content, size + 1).unwrap();
 
     let beyond = Err("file content reaches beyond the end of file".to_string());
-    assert_eq!(check(&content, size - 1), beyond);
+    assert_eq!(store.check(&content, size - 1), beyond);
 
     let (_, top) = content.object().unwrap();
-    let node = read_tree(store.objects(), &top, 1, None).unwrap();
+    let node = store.saves.read_tree(&top, 1).unwrap();
     let [first, second] = node.slots[..] else {
         panic!("expected two chunks");
     };
@@ -386,140 +287,84 @@ fn already_checked_objects_are_still_refused_in_the_wrong_place() {
         levels: 0,
         reference: child,
     };
-    check(&single(first.child), 1000).unwrap();
-    assert_eq!(check(&single(first.child), 999), beyond);
-
-    let tall = store.write_node(1, vec![first]);
-    let tall = FileContent::Stored {
-        levels: 1,
-        reference: tall,
+    store.check(&single(first.child), 1000).unwrap();
+    assert_eq!(store.check(&single(first.child), 999), beyond);
+    let too_long = ObjectRef {
+        len: CHUNK_SIZE as u32 + 1,
+        ..first.child
     };
     assert_eq!(
-        check(&tall, 2 * CHUNK),
-        Err("file content has unneeded tree levels".to_string())
+        store.check(&single(too_long), 2 * CHUNK),
+        Err("a data chunk is too long".to_string())
     );
 
+    let tall = store.node(1, vec![first]);
+    assert_eq!(
+        store.check(&tall, 2 * CHUNK),
+        Err("file content has unneeded tree levels".to_string())
+    );
     let wrong_level = FileContent::Stored {
         levels: 2,
         reference: top,
     };
-    assert_eq!(
-        check(&wrong_level, 300 * CHUNK),
-        Err("tree node has the wrong version or level".to_string())
-    );
-
-    let swapped = store.write_node(1, vec![second, first]);
-    let swapped = FileContent::Stored {
-        levels: 1,
-        reference: swapped,
-    };
-    assert!(check(&swapped, size).is_err());
-
-    let zeros = store
-        .objects()
-        .write(ObjectKind::Data, &[0; 300], ObjectDurability::Immediate)
-        .unwrap();
-    assert_eq!(
-        check(&single(zeros), 300),
-        Err("a data chunk is empty or holds only zeros".to_string())
-    );
+    let wrong = Err("tree node has the wrong version or level".to_string());
+    assert_eq!(store.check(&wrong_level, 300 * CHUNK), wrong);
+    // The node is in the cache now, and still has the wrong level.
+    assert_eq!(store.check(&wrong_level, 300 * CHUNK), wrong);
+    let swapped = store.node(1, vec![second, first]);
+    assert!(store.check(&swapped, size).is_err());
 }
 
 #[test]
-fn a_batch_writes_every_chunk_and_node_once_before_one_barrier() {
-    let store = Store::new("batch");
+fn a_batch_writes_every_chunk_and_node_once() {
+    let store = Contents::new("content-batch");
     let size = 15 * CHUNK + 300;
-    let first: Vec<Vec<u8>> = (0..16u8).map(|index| vec![index + 1; 300]).collect();
-    let second: Vec<Vec<u8>> = (0..16u8).map(|index| vec![index + 100; 300]).collect();
-    let write = |base: (&FileContent, u64), new: &[Vec<u8>], old: &[Vec<u8>]| {
-        let content = write_chunks(
-            store.objects(),
-            base.0,
-            base.1,
-            size,
-            None,
-            new.iter()
-                .enumerate()
-                .map(|(index, bytes)| DirtyChunkUpdate {
-                    chunk_index: index as u64,
-                    bytes,
-                    base_canonical_digest: Some(canonical_chunk_digest(
-                        old.get(index).map_or(&[], Vec::as_slice),
-                    )),
-                }),
-            ObjectDurability::Deferred,
-        )
-        .unwrap();
-        store.barrier();
-        store.barrier();
-        content
+    let chunks =
+        |seed: u8| -> Vec<Vec<u8>> { (0..16u8).map(|index| vec![index + seed; 300]).collect() };
+    let (first, second) = (chunks(1), chunks(100));
+    let write = |base: (&FileContent, u64), new: &[Vec<u8>]| {
+        let new: Vec<_> = (0..).zip(new.iter().map(Vec::as_slice)).collect();
+        store.write_chunks(base, size, None, &new)
     };
-    let reads = ObjectReadCounterGuard::start();
-    let writes = ObjectWriteCounterGuard::start();
 
     let mut base = (FileContent::Zeros, 0);
-    let mut old: &[Vec<u8>] = &[];
     for new in [&first, &second] {
-        let files = store.object_files();
-        reads.reset();
-        writes.reset();
-        let recorder = FaultInjectionGuard::record();
-        let content = write((&base.0, base.1), new, old);
-        let events = recorder.events();
-        drop(recorder);
-
-        assert_eq!((writes.snapshot().data, writes.snapshot().tree), (16, 1));
-        assert_eq!(writes.snapshot().total(), 17);
-        assert_eq!(store.object_files() - files, 17);
-        assert_eq!(count(&events, DurabilityEvent::FileSync), 17);
-        assert_eq!(count(&events, DurabilityEvent::DirectorySync), 1);
-        assert_eq!(reads.snapshot().data, 0, "old chunks need no read");
-        assert_eq!(reads.snapshot().tree, usize::from(base.1 > 0));
-
-        store.validate(&content, size);
-        for (index, expected) in new.iter().enumerate() {
-            assert_eq!(
-                store.read((&content, size), index as u64 * CHUNK, 300),
-                *expected
-            );
+        let (content, written) = write((&base.0, base.1), new);
+        assert_eq!(written, (16, 1));
+        for (index, expected) in (0..).zip(new) {
+            assert_eq!(store.read((&content, size), index * CHUNK, 300), *expected);
         }
         base = (content, size);
-        old = new;
     }
+    let mut one_changed = second.clone();
+    one_changed[5][299] ^= 1;
+    let (_, written) = write((&base.0, size), &one_changed);
+    assert_eq!(written, (1, 1));
 
-    reads.reset();
-    writes.reset();
-    let files = store.object_files();
-    let recorder = FaultInjectionGuard::record();
-    assert_eq!(write((&base.0, size), &second, &second), base.0);
-    assert!(recorder.checkpoints().is_empty());
-    assert_eq!(writes.snapshot().total(), 0);
-    assert_eq!(reads.snapshot().total(), 0);
-    assert_eq!(store.object_files(), files);
+    assert_eq!(write((&base.0, size), &second), (base.0, (0, 0)));
 }
 
 #[test]
 fn a_batch_can_grow_shrink_and_clear_a_tree() {
-    let store = Store::new("tree-shape");
-    let writes = ObjectWriteCounterGuard::start();
+    let store = Contents::new("content-tree-shape");
 
     let size1 = 257 * CHUNK + 10;
-    let first = store.write_chunks(
+    let (first, written) = store.write_chunks(
         (&FileContent::Zeros, 0),
         size1,
         None,
-        vec![
-            update(0, b"chunk-0000"),
-            update(1, b"chunk-0001"),
-            update(256, b"chunk-0256"),
-            update(257, b"chunk-0257"),
+        &[
+            (0, b"chunk-0000"),
+            (1, b"chunk-0001"),
+            (256, b"chunk-0256"),
+            (257, b"chunk-0257"),
         ],
     );
     assert_eq!(levels(&first), Some(2));
-    assert_eq!((writes.snapshot().data, writes.snapshot().tree), (4, 3));
+    assert_eq!(written, (4, 3));
 
     let size2 = 300 * CHUNK + 4;
-    let second = store.write_chunks((&first, size1), size2, Some(5), vec![update(300, b"far!")]);
+    let (second, _) = store.write_chunks((&first, size1), size2, Some(5), &[(300, b"far!")]);
     for (offset, expected) in [
         (0, &b"chunk\0\0\0\0\0"[..]),
         (CHUNK, &[0; 10]),
@@ -533,47 +378,35 @@ fn a_batch_can_grow_shrink_and_clear_a_tree() {
         );
     }
 
-    let short = store.truncate((&second, size2), 200 * CHUNK);
-    assert_eq!(
-        levels(&short),
-        Some(0),
-        "only the first chunk is left, and it needs no new object"
-    );
-    let cleared = store.write_chunks(
+    let (short, written) = store.write_chunks((&second, size2), 200 * CHUNK, None, &[]);
+    assert_eq!(levels(&short), Some(0), "only the first chunk is left");
+    assert_eq!(written, (0, 0), "and it needs no new object");
+    let (cleared, _) = store.write_chunks(
         (&second, size2),
         size2,
         None,
-        vec![update(0, &[0; 5]), update(300, &[0; 4])],
+        &[(0, &[0; 5]), (300, &[0; 4])],
     );
     assert_eq!(cleared, FileContent::Zeros);
 
     // Chunk 300 has the same lowest digit as chunk 44.
     let size4 = 44 * CHUNK + 4;
-    let fourth = store.write_chunks(
-        (&FileContent::Zeros, 0),
-        size4,
-        None,
-        vec![update(44, b"keep")],
-    );
+    let (fourth, _) = store.write_chunks((&FileContent::Zeros, 0), size4, None, &[(44, b"keep")]);
     let grown = 300 * CHUNK + 8;
-    let fifth = store.write_chunks((&fourth, size4), grown, None, vec![update(300, &[0; 8])]);
+    let (fifth, _) = store.write_chunks((&fourth, size4), grown, None, &[(300, &[0; 8])]);
     assert_eq!(fifth, fourth);
     assert_eq!(store.read((&fifth, grown), 44 * CHUNK, 4), b"keep");
 
-    let empty = store.write_chunks((&fifth, grown), 0, Some(0), vec![]);
+    let (empty, _) = store.write_chunks((&fifth, grown), 0, Some(0), &[]);
     assert_eq!(empty, FileContent::Zeros);
-    writes.reset();
-    assert_eq!(
-        store.write_chunks((&empty, 0), 0, Some(0), vec![]),
-        FileContent::Zeros
-    );
-    assert_eq!(writes.snapshot().total(), 0);
+    let again = store.write_chunks((&empty, 0), 0, Some(0), &[]);
+    assert_eq!(again, (FileContent::Zeros, (0, 0)));
 }
 
 #[test]
 fn partial_tree_updates_match_a_plain_byte_array() {
     // Offsets around chunk and tree borders, checked against a sparse model.
-    let store = Store::new("model");
+    let store = Contents::new("content-model");
     let offsets = [
         0,
         CHUNK - 3,
@@ -620,170 +453,92 @@ fn partial_tree_updates_match_a_plain_byte_array() {
     }
 }
 
+/// Damaged data must not come back as data, must not stay in a cache, and can
+/// be replaced by writing the whole chunk again.
 #[test]
-fn the_read_cache_absorbs_small_sequential_reads() {
-    let store = Store::new("cache-sequential");
-    let payload: Vec<u8> = (0..CHUNK_SIZE)
-        .map(|index| (index.wrapping_mul(131) ^ (index >> 8)) as u8)
-        .collect();
-    let (content, size) = store.create(0, &payload);
-    let (content, size) = store.write((&content, size), CHUNK, b"second chunk");
-    let reads = ObjectReadCounterGuard::start();
-    let read_all = |step: usize, limit: usize, cache: Option<&ReadCache>| {
-        reads.reset();
-        for start in (0..limit).step_by(step) {
-            let part = store
-                .try_read((&content, size), start as u64, step, cache)
-                .unwrap();
-            assert_eq!(part, payload[start..start + step]);
+fn damaged_data_is_refused_until_it_is_written_again() {
+    let store = Contents::new("content-damage");
+    let old = pattern(3 * 65_536, 1);
+    let (content, size) = store.create(0, &old);
+    let path = store.dir.path().join(
+        match content {
+            FileContent::Stored { reference, .. } => reference.save,
+            _ => panic!("the data is in an object"),
         }
-        (reads.snapshot().data, reads.snapshot().tree)
-    };
-
-    let slice = 128 * 1024;
-    assert_eq!(read_all(slice, 4 * slice, None), (4, 4));
-    let cache = ReadCache::default();
-    assert_eq!(read_all(slice, CHUNK_SIZE, Some(&cache)), (1, 1));
-    assert_eq!(cache.counts(), (1, 1));
-    assert_eq!(read_all(4 * 1024, CHUNK_SIZE, Some(&cache)), (0, 0));
-}
-
-#[test]
-fn the_read_cache_drops_its_oldest_entries_at_its_limit() {
-    let store = Store::new("cache-limit");
-    let (mut content, mut size) = (FileContent::Zeros, 0);
-    for chunk in 0..6u8 {
-        (content, size) = store.write(
-            (&content, size),
-            u64::from(chunk) * CHUNK,
-            &[b'A' + chunk; 64],
-        );
-    }
-    let cache = ReadCache::default();
-    let reads = ObjectReadCounterGuard::start();
-    let data_reads = |chunk: u8| {
-        reads.reset();
-        assert_eq!(
-            store
-                .try_read((&content, size), u64::from(chunk) * CHUNK, 64, Some(&cache))
-                .unwrap(),
-            [b'A' + chunk; 64]
-        );
-        reads.snapshot().data
-    };
-
-    for chunk in 0..4 {
-        assert_eq!(data_reads(chunk), 1);
-    }
-    assert_eq!(cache.counts(), (READ_CACHE_DATA_CHUNKS, 1));
-    assert_eq!(data_reads(0), 0);
-    assert_eq!(data_reads(4), 1, "chunk 1 is the oldest and makes room");
-    assert_eq!(data_reads(0), 0);
-    assert_eq!(data_reads(1), 1);
-    assert_eq!(cache.counts(), (READ_CACHE_DATA_CHUNKS, 1));
-
-    let tiny = ReadCache::with_capacities(1, 1);
-    for marker in *b"ab" {
-        let (content, size) = store.create(CHUNK, &[marker; 300]);
-        assert_eq!(
-            store
-                .try_read((&content, size), CHUNK, 5, Some(&tiny))
-                .unwrap(),
-            [marker; 5]
-        );
-        assert_eq!(tiny.counts(), (1, 1));
-    }
-}
-
-#[test]
-fn damaged_objects_and_wrong_keys_never_enter_the_read_cache() {
-    let store = Store::new("cache-damage");
-    let (content, size) = store.create(CHUNK, &[b'p'; 300]);
-    let (_, top) = content.object().unwrap();
-    let data = read_tree(store.objects(), &top, 1, None).unwrap().slots[0].child;
-    let refused = |cache: &ReadCache, key: &StoreKey| {
-        let objects = Objects {
-            key,
-            ..store.objects()
-        };
-        let error = read_range(objects, &content, size, CHUNK, 24, Some(cache)).unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
-    };
-
-    let original = store.corrupt(&data);
-    let cache = ReadCache::default();
-    refused(&cache, &store.key);
-    refused(&cache, &store.key);
-    assert_eq!(cache.counts().0, 0);
-    store.restore(&data, &original);
-
-    let wrong_key = StoreKey {
-        data_key: [0x99; 32],
-        ..store.key.clone()
-    };
-    let cache = ReadCache::default();
-    refused(&cache, &wrong_key);
-    assert_eq!(cache.counts(), (0, 0));
-
-    let original = store.corrupt(&top);
-    refused(&cache, &store.key);
-    assert_eq!(cache.counts(), (0, 0));
-    store.restore(&top, &original);
-    assert_eq!(
-        store
-            .try_read((&content, size), CHUNK, 24, Some(&cache))
-            .unwrap(),
-        [b'p'; 24]
+        .file_name(),
     );
-    assert_eq!(cache.counts(), (1, 1));
-}
+    let good = fs::read(&path).unwrap();
+    let mut bad = good.clone();
+    bad[70_000] ^= 1;
+    fs::write(&path, &bad).unwrap();
+    let read = |offset, len| read_range(&store.saves, &content, size, offset, len);
 
-#[test]
-#[ignore = "micro-benchmark of sequential reads (run with --release -- --ignored --nocapture)"]
-fn bench_sequential_read_256mib() {
-    let store = Store::new("bench-sequential");
-    let payload = vec![0x5au8; CHUNK_SIZE];
-    let size = 64 * CHUNK;
-    let updates = (0..64).map(|chunk| update(chunk, &payload)).collect();
-    let content = store.write_chunks((&FileContent::Zeros, 0), size, None, updates);
-
-    let step = 128 * 1024;
-    let measure = |cache: Option<&ReadCache>| {
-        let started = std::time::Instant::now();
-        for offset in (0..size).step_by(step) {
-            store
-                .try_read((&content, size), offset, step, cache)
-                .unwrap();
+    for _ in 0..2 {
+        for (offset, len) in [(0, 200_000), (70_000, 1), (65_535, 2)] {
+            let error = read(offset, len).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
         }
-        started.elapsed().as_secs_f64() * 1000.0
-    };
-    let uncached = measure(None);
-    let cached = measure(Some(&ReadCache::default()));
-    eprintln!("256 MiB in 128 KiB steps: uncached {uncached:.1} ms, cached {cached:.1} ms");
+        assert_eq!(read(0, 65_536).unwrap(), old[..65_536]);
+        assert_eq!(read(140_000, 9).unwrap(), old[140_000..140_009]);
+    }
+
+    let (written, count) = store.write_chunks((&content, size), size, None, &[(0, &old)]);
+    assert_eq!(count, (1, 0));
+    assert_eq!(store.read((&written, size), 0, old.len()), old);
+
+    fs::write(&path, &good).unwrap();
+    assert_eq!(read(65_535, 2).unwrap(), old[65_535..65_537]);
 }
 
 #[test]
-fn read_range_fills_only_uncovered_sparse_and_tail_bytes_with_zeros() {
-    let store = Store::new("read-range-sparse");
-
-    // Inline bytes followed by logical zeros.
-    let (inline, inline_size) = store.create(0, b"hi");
-    let inline = store.truncate((&inline, inline_size), 10);
-    assert_eq!(store.read((&inline, 10), 0, 10), b"hi\0\0\0\0\0\0\0\0");
-    assert_eq!(store.read((&inline, 10), 1, 5), b"i\0\0\0\0");
-    assert_eq!(store.read((&inline, 10), 4, 4), b"\0\0\0\0");
-    assert_eq!(store.read((&inline, 10), 10, 4), b"");
-
-    // Multi-chunk layout: chunk 0 has short stored tail ("abc"), chunk 1 is a hole,
-    // chunk 2 starts with "xyz" and has trailing zeros.
-    let size = 2 * CHUNK + 16;
-    let updates = vec![update(0, b"abc"), update(2, b"xyz")];
-    let content = store.write_chunks((&FileContent::Zeros, 0), size, None, updates);
-    assert_eq!(store.read((&content, size), 0, 6), b"abc\0\0\0");
-    assert_eq!(store.read((&content, size), 10, 6), b"\0\0\0\0\0\0");
-    let across = store.read((&content, size), 2, CHUNK as usize * 2 + 4);
-    assert_eq!(across.len(), CHUNK as usize * 2 + 4);
-    assert_eq!(across[0], b'c');
-    assert!(across[1..CHUNK as usize * 2 - 2].iter().all(|&b| b == 0));
-    assert_eq!(&across[CHUNK as usize * 2 - 2..], b"xyz\0\0\0");
+#[ignore = "micro-benchmark of reads (run with --release -- --ignored --nocapture)"]
+fn bench_sequential_read_256mib() {
+    let store = Contents::new("content-bench");
+    let payload = pattern(CHUNK_SIZE, 1);
+    let size = 64 * CHUNK;
+    let mut content = (FileContent::Zeros, 0);
+    for part in 0..4 {
+        let chunks: Vec<_> = (part * 16..(part + 1) * 16)
+            .map(|chunk| (chunk, payload.as_slice()))
+            .collect();
+        let end = (part + 1) * 16 * CHUNK;
+        content = (
+            store
+                .write_chunks((&content.0, content.1), end, None, &chunks)
+                .0,
+            end,
+        );
+    }
+    let measure = |step: usize, offsets: &mut dyn Iterator<Item = u64>| {
+        let started = std::time::Instant::now();
+        let mut count = 0;
+        for offset in offsets {
+            read_range(&store.saves, &content.0, size, offset, step).unwrap();
+            count += 1;
+        }
+        (started.elapsed(), count)
+    };
+    for step in [4 * 1024, 128 * 1024, 1024 * 1024] {
+        let (time, _) = measure(step, &mut (0..size).step_by(step));
+        println!(
+            "bench_sequential_read_256mib: {:7.1} ms in steps of {:4} KiB",
+            time.as_secs_f64() * 1000.0,
+            step / 1024
+        );
+    }
+    let mut random = 1u64;
+    let (time, count) = measure(
+        4096,
+        &mut std::iter::repeat_with(|| {
+            random = random
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (random >> 20) % (size / 4096) * 4096
+        })
+        .take(4000),
+    );
+    println!(
+        "random reads of 4 KiB: {:7.4} ms each",
+        time.as_secs_f64() * 1000.0 / f64::from(count)
+    );
 }

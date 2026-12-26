@@ -6,53 +6,50 @@
 //! to the remote. `--apply --confirm-no-active-writers` publishes a new
 //! authenticated epoch record under `<folder>/epochs/<epoch>-<id>.ze`,
 //! re-verifies that no competing GC, new root record, or active writer lease
-//! appeared, and then deletes pre-checkpoint roots (when requested) followed by
-//! unreachable or repacked packs.
+//! appeared, and then deletes older root records followed by the packs that the
+//! newest save does not need and those that were repacked.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Write};
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::File;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use md5::Digest;
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::StoreKey;
-use crate::store::replica::{self, GenerationInfo, MAX_ROOT_RECORD};
-use crate::store::{self, MAX_OBJECT_CIPHERTEXT, NamespacePin, NodeKind, ObjectRef};
+use crate::sealed::KeySource;
+use crate::store::dir::Dir;
+use crate::store::saves::{Saves, copy_checked};
+use crate::store::{SaveId, Saved, Store, Usage};
 
 use super::format::{
     EPOCH_RECORD_FORMAT, EPOCH_RECORD_VERSION, EPOCHS_DIR, EpochRecord, MAX_EPOCH_RECORD,
-    MAX_PACK_OBJECTS, PackEntry, TARGET_PACK_BYTES, decode_epoch_record, derive_remote_epoch_key,
-    encode_epoch_record, encode_pack_header, epoch_record_name, pack_header_len, pack_name,
-    parse_epoch_record_name, parse_pack_header, parse_pack_name, parse_pack_prefix,
-    parse_root_record_name, valid_file_id,
+    PackEntry, PackHeader, ROOT_RECORD_LEN, decode_epoch_record, encode_epoch_record,
+    epoch_record_name, parse_epoch_record_name, parse_pack_name, parse_root_record_name,
+    valid_file_id,
 };
 use super::lease::{self, Peer};
-use super::provider::{RemoteFile, RemoteProvider, UploadCheckpoint};
+use super::provider::{RangeReader, RemoteFile, RemoteProvider, UploadCheckpoint};
+use super::reader::{RemoteSaves, SKIPPED};
 use super::state::{LOCK_FILE, RemoteState, StateRecord, lock_existing, remove_tree};
 use super::sync::{
-    DOWNLOAD_PARALLELISM, HEADER_PROBE, INCOMING_FREE_RESERVE, KnownRecord, Layout, Remote,
-    RemoteIndex, add_unlisted_roots, first_fatal, generate_ids, incoming_free_bytes,
-    incoming_pack_path, known_records, parallel_map, read_layout, remote_index_with_cache,
+    DOWNLOAD_PARALLELISM, INCOMING_FREE_RESERVE, KnownRecord, Layout, Remote, RemoteIndex,
+    RemotePack, add_unlisted_roots, audit_root, first_fatal, generate_ids, incoming_free_bytes,
+    known_records, no_remote_store, pack_header_with_cache, parallel_map, read_layout,
+    remote_index_with_cache, seal_pack, split_into_packs,
 };
-use super::{
-    RemoteError, ensure_private_dir, hex, md5_bytes, md5_file, read_private_file, unhex,
-    write_private_file,
-};
+use super::{RemoteError, ensure_private_dir, hex, read_private_file, unhex, write_private_file};
 
 const GC_STATE_FORMAT: &str = "zerotrust-drive-remote-gc-state";
 const GC_STATE_VERSION: u32 = 1;
 const GC_STATE_FILE: &str = "state.json";
 const GC_DIR: &str = "gc";
 const HEADERS_DIR: &str = "headers";
-const INCOMING_DIR: &str = "incoming";
 const OUTGOING_DIR: &str = "outgoing";
 const MAX_GC_STATE_FILE: u64 = 64 * 1024;
 const MAX_CHECKPOINT_FILE: u64 = 16 * 1024;
-const MAX_HEADER_FILE: u64 = 15 << 20;
+const MAX_HEADER_FILE: u64 = 9 << 20;
 
 /// Default minimum dead-byte percentage for `--repack` candidates.
 pub(crate) const DEFAULT_REPACK_MIN_DEAD_PERCENT: u8 = 50;
@@ -79,8 +76,6 @@ pub(crate) struct RemoteEpochs {
     pub(crate) current: u64,
     /// Authenticated records whose `epoch == current` (`len > 1` => concurrent GC conflict).
     pub(crate) at_current: Vec<(RemoteFile, EpochRecord)>,
-    /// Highest `retained_floor_number` across all authenticated epoch records.
-    pub(crate) max_retained_floor: Option<(u64, ObjectRef)>,
     /// Highest `head_number` across all authenticated epoch records.
     pub(crate) max_head: Option<u64>,
     pub(crate) damaged: Vec<DamagedEpoch>,
@@ -173,7 +168,7 @@ pub(crate) fn parse_remote_epochs(
     }
     candidates.sort_by(|left, right| (&left.0.name, &left.0.id).cmp(&(&right.0.name, &right.0.id)));
 
-    let epoch_key = derive_remote_epoch_key(store_key);
+    let keys = KeySource::new(store_key);
     let mut out = RemoteEpochs {
         folders,
         ..RemoteEpochs::default()
@@ -210,7 +205,7 @@ pub(crate) fn parse_remote_epochs(
             Err(error) => return Err(error),
         };
         match decode_epoch_record(
-            &epoch_key,
+            &keys,
             filename_epoch,
             &filename_id,
             &store_key.store_id,
@@ -233,18 +228,6 @@ pub(crate) fn parse_remote_epochs(
 
     for (file, record) in authenticated {
         out.max_head = out.max_head.max(record.head_number);
-        if let (Some(floor_num), Some(floor_gen)) = (
-            record.retained_floor_number,
-            record.retained_floor_generation,
-        ) {
-            let replace = match out.max_retained_floor {
-                None => true,
-                Some((current_floor, _)) => floor_num > current_floor,
-            };
-            if replace {
-                out.max_retained_floor = Some((floor_num, floor_gen));
-            }
-        }
         if record.epoch > out.current {
             out.current = record.epoch;
             out.at_current.clear();
@@ -259,20 +242,11 @@ pub(crate) fn parse_remote_epochs(
     Ok(out)
 }
 
-/// Optional read-only local store hint (`--encrypted-dir`) to satisfy metadata
-/// and repack object reads without downloading them from the remote.
-#[derive(Clone, Copy)]
-pub(crate) struct LocalHint<'a> {
-    pub(crate) base: &'a Path,
-    pub(crate) pin: &'a NamespacePin,
-}
-
 /// Configuration of one `zdrive remote gc` invocation.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GcOptions {
     pub(crate) apply: bool,
     pub(crate) confirm_no_active_writers: bool,
-    pub(crate) prune_pre_checkpoint: bool,
     pub(crate) repack: bool,
     pub(crate) repack_min_dead_percent: u8,
     pub(crate) repack_max_bytes: u64,
@@ -285,7 +259,6 @@ impl Default for GcOptions {
         Self {
             apply: false,
             confirm_no_active_writers: false,
-            prune_pre_checkpoint: false,
             repack: false,
             repack_min_dead_percent: DEFAULT_REPACK_MIN_DEAD_PERCENT,
             repack_max_bytes: DEFAULT_REPACK_MAX_BYTES,
@@ -324,16 +297,14 @@ pub(crate) struct GcReport {
     pub(crate) observed_epoch: u64,
     pub(crate) published_epoch: Option<u64>,
     pub(crate) active_leases: usize,
-    pub(crate) forked_generations: Vec<u64>,
+    pub(crate) forked_saves: Vec<u64>,
     pub(crate) damaged_roots: Vec<String>,
     pub(crate) damaged_epochs: Vec<String>,
     pub(crate) damaged_packs: usize,
     pub(crate) damaged_pack_bytes: u64,
     pub(crate) head_number: Option<u64>,
-    pub(crate) newest_checkpoint_number: Option<u64>,
-    pub(crate) retained_floor_number: Option<u64>,
-    pub(crate) retained_generations: usize,
-    pub(crate) reachable_objects: usize,
+    /// Saves that the newest one needs.
+    pub(crate) reachable_saves: usize,
     pub(crate) total_packs: usize,
     pub(crate) total_pack_bytes: u64,
     pub(crate) fully_live_packs: usize,
@@ -474,13 +445,13 @@ impl GcState {
         let record = match loaded {
             Some(record) if record.folder_id == folder_id => record,
             _ => {
-                for sub in [HEADERS_DIR, INCOMING_DIR, OUTGOING_DIR] {
+                for sub in [HEADERS_DIR, OUTGOING_DIR] {
                     remove_tree(&dir.join(sub))?;
                 }
                 GcStateRecord::new(folder_id)
             }
         };
-        for sub in [HEADERS_DIR, INCOMING_DIR, OUTGOING_DIR] {
+        for sub in [HEADERS_DIR, OUTGOING_DIR] {
             ensure_private_dir(&dir.join(sub))?;
         }
         let state = Self {
@@ -530,10 +501,6 @@ impl GcState {
         Ok(())
     }
 
-    fn incoming_dir(&self) -> PathBuf {
-        self.dir.join(INCOMING_DIR)
-    }
-
     fn outgoing_dir(&self) -> PathBuf {
         self.dir.join(OUTGOING_DIR)
     }
@@ -572,269 +539,173 @@ impl GcState {
         File::open(&dir)?.sync_all()?;
         Ok(())
     }
-
-    fn clear_incoming(&self) -> Result<(), RemoteError> {
-        let dir = self.incoming_dir();
-        remove_tree(&dir)?;
-        ensure_private_dir(&dir)
-    }
 }
 
-struct HybridObjectReader<'a> {
-    remote: &'a Remote<'a>,
-    index: &'a RemoteIndex,
-    key: &'a StoreKey,
-    local: Option<LocalHint<'a>>,
-    /// Retained generations read so far; walks along forks meet them again.
-    retained: HashMap<ObjectRef, GenerationInfo>,
-    /// Objects below retained generations that are not walked yet.
-    pending: Vec<(ObjectRef, NodeKind)>,
-    visited: HashSet<(ObjectRef, NodeKind)>,
-    reachable: HashSet<ObjectRef>,
-    missing_remote: HashSet<ObjectRef>,
-    damaged_remote: Vec<String>,
-}
-
-impl<'a> HybridObjectReader<'a> {
-    fn new(
-        remote: &'a Remote<'a>,
-        index: &'a RemoteIndex,
-        key: &'a StoreKey,
-        local: Option<LocalHint<'a>>,
-    ) -> Self {
-        Self {
-            remote,
-            index,
-            key,
-            local,
-            retained: HashMap::new(),
-            pending: Vec::new(),
-            visited: HashSet::new(),
-            reachable: HashSet::new(),
-            missing_remote: HashSet::new(),
-            damaged_remote: Vec::new(),
-        }
-    }
-
-    fn mark_reachable(&mut self, reference: ObjectRef) {
-        self.reachable.insert(reference);
-        if !self.index.contains(&reference) {
-            self.missing_remote.insert(reference);
-        }
-    }
-
-    /// Reads object ciphertext without touching disk: tries local `--encrypted-dir`
-    /// first if provided, then falls back to `download_range` from intact remote
-    /// packs. Always verifies ciphertext digest against `reference.digest()`.
-    fn read_ciphertext(&mut self, reference: &ObjectRef) -> Result<Vec<u8>, RemoteError> {
-        let max_len = MAX_OBJECT_CIPHERTEXT;
-        if let Some(local) = self.local
-            && let Ok(bytes) = replica::read_ciphertext(local.base, local.pin, reference, max_len)
-        {
-            return Ok(bytes);
-        }
-        let Some(locations) = self.index.locations.get(reference) else {
-            return Err(RemoteError::NotFound(format!(
-                "object {} is in no intact remote pack",
-                hex(reference.id())
-            )));
-        };
-        let mut last_integrity = None;
-        for &(pack_idx, entry_idx) in locations {
-            let pack = &self.index.packs[pack_idx];
-            let entry = &pack.entries[entry_idx];
-            if entry.len > max_len {
-                last_integrity = Some(format!(
-                    "pack {} entry for object {} exceeds size bound ({} > {max_len})",
-                    pack.file.name,
-                    hex(reference.id()),
-                    entry.len
-                ));
-                continue;
-            }
-            let bytes =
-                self.remote
-                    .provider
-                    .download_range(&pack.file.id, entry.offset, entry.len)?;
-            if replica::ciphertext_digest(&bytes) == *reference.digest() {
-                return Ok(bytes);
-            }
-            last_integrity = Some(format!(
-                "pack {} holds a damaged copy of object {}",
-                pack.file.name,
-                hex(reference.id())
-            ));
-        }
-        let reason = last_integrity
-            .unwrap_or_else(|| format!("no intact remote copy of object {}", hex(reference.id())));
-        self.damaged_remote.push(reason.clone());
-        Err(RemoteError::Integrity(reason))
-    }
-
-    /// Reads one generation. With `retain`, everything it refers to counts as
-    /// reachable and waits for `walk_retained`.
-    fn read_generation(
-        &mut self,
-        reference: ObjectRef,
-        retain: bool,
-    ) -> Result<GenerationInfo, RemoteError> {
-        if let Some(info) = self.retained.get(&reference) {
-            return Ok(info.clone());
-        }
-        if retain {
-            self.mark_reachable(reference);
-        }
-        let ciphertext = self.read_ciphertext(&reference)?;
-        let (info, pages) = replica::decode_generation(self.key, reference, &ciphertext)
-            .map_err(|error| RemoteError::Integrity(error.to_string()))?;
-        if retain {
-            self.enqueue(pages);
-            self.retained.insert(reference, info.clone());
-        }
-        Ok(info)
-    }
-
-    fn enqueue(&mut self, children: Vec<(ObjectRef, NodeKind)>) {
-        for (reference, kind) in children {
-            if self.visited.insert((reference, kind)) {
-                self.mark_reachable(reference);
-                // File data has no children, so it is never downloaded.
-                if kind != NodeKind::Data {
-                    self.pending.push((reference, kind));
-                }
-            }
-        }
-    }
-
-    /// Walks everything below the retained generations.
-    fn walk_retained(&mut self) -> Result<(), RemoteError> {
-        while let Some((reference, kind)) = self.pending.pop() {
-            let ciphertext = match self.read_ciphertext(&reference) {
-                Ok(ciphertext) => ciphertext,
-                // Both are recorded and block an applied run.
-                Err(RemoteError::NotFound(_) | RemoteError::Integrity(_)) => continue,
-                Err(error) => return Err(error),
-            };
-            match store::decode_children(self.key, reference, kind, &ciphertext) {
-                Ok(children) => self.enqueue(children),
-                Err(error) => self.damaged_remote.push(error.to_string()),
-            }
-        }
-        Ok(())
-    }
-}
-
-#[derive(Clone, Debug)]
-struct AuthenticatedRoot {
-    number: u64,
-    generation: ObjectRef,
-    file: RemoteFile,
-}
+type Root = (SaveId, Vec<RemoteFile>);
 
 struct RootAudit {
-    /// Grouped by generation number -> generation `ObjectRef` -> all `.zr` files
-    /// (sorted by `file.id`, smallest first).
-    by_number: BTreeMap<u64, Vec<(ObjectRef, Vec<RemoteFile>)>>,
+    /// Every authenticated save, newest first, with the root records that
+    /// name it.
+    saves: Vec<Root>,
     damaged: Vec<String>,
-    forked_numbers: Vec<u64>,
-    all: Vec<AuthenticatedRoot>,
 }
 
 fn audit_all_roots(
     remote: &Remote<'_>,
     root_files: &[RemoteFile],
-    store_key: &StoreKey,
+    keys: &KeySource,
 ) -> Result<RootAudit, RemoteError> {
     let list_md5 = remote.provider.capabilities().list_md5;
-    let mut candidates: Vec<(RemoteFile, u64, [u8; 16])> = Vec::new();
+    let mut candidates: Vec<(&RemoteFile, u64, [u8; 16])> = Vec::new();
     let mut damaged = Vec::new();
     for file in root_files {
         if file.is_folder() {
             continue;
         }
-        let Some((number, expected_md5)) = parse_root_record_name(&file.name) else {
+        let Some((number, md5)) = parse_root_record_name(&file.name) else {
             continue;
         };
+        let md5_ok = file.md5() == Some(md5) || (!list_md5 && file.md5().is_none());
         let size = file.size().unwrap_or(0);
-        let md5_ok = file.md5() == Some(expected_md5) || (!list_md5 && file.md5().is_none());
-        if !md5_ok || size == 0 || size > MAX_ROOT_RECORD {
+        if !md5_ok || size != ROOT_RECORD_LEN {
             damaged.push(format!(
                 "root record {} has inconsistent metadata (size={size})",
                 file.name
             ));
             continue;
         }
-        candidates.push((file.clone(), number, expected_md5));
+        candidates.push((file, number, md5));
     }
-    candidates.sort_by(|left, right| {
-        (left.1, &left.0.name, &left.0.id).cmp(&(right.1, &right.0.name, &right.0.id))
-    });
+    candidates.sort_by_key(|(file, ..)| (&file.name, &file.id));
 
-    let results = parallel_map(&candidates, DOWNLOAD_PARALLELISM, &|(
-        file,
-        _,
-        expected_md5,
-    )| {
-        let bytes = remote.provider.download_bytes(file, MAX_ROOT_RECORD)?;
-        if md5_bytes(&bytes) != *expected_md5 {
-            return Err(RemoteError::Integrity(format!(
-                "root record {} bytes do not match its filename md5",
-                file.name
-            )));
-        }
-        let generation = store::decode_root(store_key, bytes).map_err(|error| {
-            RemoteError::Integrity(format!(
-                "root record {} does not authenticate: {error}",
-                file.name
-            ))
-        })?;
-        Ok(generation)
+    let results = parallel_map(&candidates, DOWNLOAD_PARALLELISM, &|(file, number, md5)| {
+        audit_root(remote, keys, file, *number, *md5)
     });
     first_fatal(&results)?;
-
-    let mut grouped: BTreeMap<u64, Vec<(ObjectRef, Vec<RemoteFile>)>> = BTreeMap::new();
-    let mut all = Vec::new();
-    for ((file, number, _), result) in candidates.into_iter().zip(results) {
-        let generation = match result {
-            Some(Ok(generation)) => generation,
-            Some(Err(error)) => {
-                damaged.push(error.to_string());
-                continue;
-            }
-            None => continue,
-        };
-        all.push(AuthenticatedRoot {
-            number,
-            generation,
-            file: file.clone(),
-        });
-        let entries = grouped.entry(number).or_default();
-        if let Some((_, files)) = entries
-            .iter_mut()
-            .find(|(gen_ref, _)| *gen_ref == generation)
-        {
-            files.push(file);
-        } else {
-            entries.push((generation, vec![file]));
+    let mut saves: BTreeMap<SaveId, Vec<RemoteFile>> = BTreeMap::new();
+    for ((file, ..), result) in candidates.into_iter().zip(results) {
+        match result {
+            Some(Ok(save)) => saves.entry(save).or_default().push(file.clone()),
+            Some(Err(error)) => damaged.push(error.to_string()),
+            None => {}
         }
     }
-
-    let mut forked_numbers = Vec::new();
-    for (&number, entries) in &mut grouped {
-        for (_, files) in entries.iter_mut() {
-            files.sort_by(|left, right| left.id.cmp(&right.id));
-        }
-        if entries.len() > 1 {
-            forked_numbers.push(number);
-        }
-    }
-
     Ok(RootAudit {
-        by_number: grouped,
+        saves: saves.into_iter().rev().collect(),
         damaged,
-        forked_numbers,
-        all,
     })
+}
+
+/// What the newest save of the remote needs, and what that makes superfluous.
+#[derive(Default)]
+struct Reachable {
+    head: Option<SaveId>,
+    needed: HashSet<SaveId>,
+    /// Root records of saves in the history of the newest one.
+    old_roots: Vec<RemoteFile>,
+    forked: bool,
+    /// A needed save is in no intact pack.
+    incomplete: bool,
+}
+
+/// What the save `tip` needs, and which of `others` are in its history and
+/// which are not.
+#[allow(clippy::type_complexity)]
+fn split_history<'r>(
+    reader: &RemoteSaves<'_>,
+    store_id: &[u8; 16],
+    tip: &SaveId,
+    others: &[&'r Root],
+) -> io::Result<(Vec<SaveId>, Vec<&'r Root>, Vec<&'r Root>)> {
+    let record = reader.record_bytes(tip)?;
+    let (saved, files) = Saved::load(reader, store_id, *tip, &record)?;
+    let needed = Usage::of(reader, &saved, &files)?.saves();
+    let mut history = saved.history(reader);
+    let mut inside = Vec::new();
+    let mut outside = Vec::new();
+    for root in others {
+        if history.includes(&root.0)? {
+            inside.push(*root);
+        } else {
+            outside.push(*root);
+        }
+    }
+    Ok((needed, inside, outside))
+}
+
+/// Finds what the remote must keep. On a forked remote that is what any of
+/// the rival saves needs, so that a preview never calls it reclaimable.
+fn find_reachable(
+    reader: &RemoteSaves<'_>,
+    store_id: &[u8; 16],
+    index: &RemoteIndex,
+    roots: &[Root],
+    report: &mut GcReport,
+) -> Result<Reachable, RemoteError> {
+    let mut out = Reachable {
+        head: roots.first().map(|(save, _)| *save),
+        ..Reachable::default()
+    };
+    let mut rest: Vec<&Root> = roots.iter().collect();
+    while let Some((tip, others)) = rest.split_first() {
+        let tip = tip.0;
+        let (needed, inside, outside) =
+            match split_history(reader, store_id, &tip, others).map_err(RemoteError::from) {
+                Ok(split) => split,
+                Err(
+                    error @ (RemoteError::NotFound(_)
+                    | RemoteError::Integrity(_)
+                    | RemoteError::Local(_)),
+                ) => {
+                    out.incomplete |= matches!(error, RemoteError::NotFound(_));
+                    report
+                        .blockers
+                        .push(format!("save {tip} cannot be read completely: {error}"));
+                    // It may need any of them.
+                    out.needed.extend(index.locations.keys());
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
+        out.needed.extend(needed);
+        if out.head == Some(tip) {
+            let files = inside.iter().flat_map(|(_, files)| files);
+            out.old_roots = files.cloned().collect();
+            for (save, files) in &outside {
+                out.forked = true;
+                report.forked_saves.push(save.number);
+                for file in files {
+                    report.blockers.push(format!(
+                        "remote root record {} (save {}) is not in the history of the newest \
+                         save {} (forked branch)",
+                        file.name, save.number, tip.number
+                    ));
+                }
+            }
+        }
+        rest = outside;
+    }
+    if out.forked {
+        out.old_roots.clear();
+        report.forked_saves.sort_unstable();
+        report.forked_saves.dedup();
+    }
+    let missing = out
+        .needed
+        .iter()
+        .filter(|save| !index.contains(save))
+        .count();
+    if missing > 0 {
+        out.incomplete = true;
+        report.blockers.push(format!(
+            "{missing} needed save(s) are missing from intact remote packs"
+        ));
+    }
+    out.old_roots
+        .sort_by(|left, right| (&left.name, &left.id).cmp(&(&right.name, &right.id)));
+    report.head_number = out.head.map(|head| head.number);
+    report.reachable_saves = out.needed.len();
+    Ok(out)
 }
 
 /// Deterministic identity set of non-folder files in `roots/`, used for the
@@ -853,7 +724,7 @@ fn root_listing_fingerprint(files: &[RemoteFile]) -> BTreeSet<(String, String, O
 #[derive(Default)]
 struct LocalRoots {
     known: Vec<KnownRecord>,
-    /// Newest generation synced here, with the state directory that says so.
+    /// Newest save synced here, with the state directory that says so.
     synced: Option<(u64, PathBuf)>,
     unreadable: Vec<String>,
 }
@@ -911,32 +782,32 @@ impl LocalRoots {
                 self.known.push(found);
             }
         }
-        if let Some(synced) = &record.synced
+        if let Some(synced) = record.synced.as_ref().and_then(|synced| synced.number())
             && self
                 .synced
                 .as_ref()
-                .is_none_or(|(number, _)| synced.number > *number)
+                .is_none_or(|(number, _)| synced > *number)
         {
-            self.synced = Some((synced.number, dir.to_path_buf()));
+            self.synced = Some((synced, dir.to_path_buf()));
         }
         Ok(())
     }
 
     /// Why `roots`, completed with every known record, is still older than a
-    /// generation this computer or an earlier GC has seen.
+    /// save this computer or an earlier GC has seen.
     fn behind(&self, roots: &[RemoteFile], epochs: &RemoteEpochs) -> Option<String> {
         let newest = newest_root_number(roots).unwrap_or(0);
         let listed = match newest {
             0 => "the remote lists no root record".to_string(),
-            newest => format!("the remote lists no root newer than generation {newest}"),
+            newest => format!("the remote lists no root record newer than save {newest}"),
         };
         if let Some((number, dir)) = &self.synced
             && *number > newest
         {
             return Some(format!(
-                "{listed}, but a replica on this computer synced generation {number}: the \
-                 listing may be behind. Push from the computer that holds the newest \
-                 generation, then retry. If that replica was given up, remove its sync state {}",
+                "{listed}, but a replica on this computer synced save {number}: the listing \
+                 may be behind. Push from the computer that holds the newest save, then retry. \
+                 If that replica was given up, remove its sync state {}",
                 dir.display()
             ));
         }
@@ -945,8 +816,8 @@ impl LocalRoots {
             .filter(|number| *number > newest)
             .map(|number| {
                 format!(
-                    "{listed}, but an earlier GC saw generation {number}: the listing may be \
-                 behind. Push from the computer that holds the newest generation, then retry"
+                    "{listed}, but an earlier GC saw save {number}: the listing may be behind. \
+                     Push from the computer that holds the newest save, then retry"
                 )
             })
     }
@@ -981,8 +852,9 @@ struct ClassifiedPack {
 struct RepackPlan {
     /// Indices into `RemoteIndex::packs` selected for repacking.
     candidate_pack_indices: Vec<usize>,
-    /// Live objects from candidates not already covered by kept intact packs.
-    objects_to_copy: Vec<(ObjectRef, u64)>,
+    /// Live saves from candidates not already covered by kept intact packs,
+    /// pack by pack in the order in which each pack holds them.
+    saves_to_copy: Vec<(SaveId, u64)>,
     live_bytes_to_copy: u64,
     reclaimed_bytes: u64,
 }
@@ -1031,15 +903,13 @@ fn fire_after_epoch_upload_hook() {
 /// `remote_dir` holds this computer's private state for the remote: GC's own
 /// in `gc/` and one directory per local replica.
 ///
-/// `replica_state` is optional (provided when `--encrypted-dir` is passed) so
-/// deleted pack names can be pruned from the local replica's `pack-cache.json`.
-#[allow(clippy::too_many_arguments)]
+/// `local` is a replica (`--encrypted-dir`): its saves need no download, and
+/// its sync state may know root records that the listing omits.
 pub(crate) fn run(
     remote: &Remote<'_>,
     store_key: &StoreKey,
     remote_dir: &Path,
-    local: Option<LocalHint<'_>>,
-    replica_state: Option<&mut RemoteState>,
+    local: Option<(&Store, &RemoteState)>,
     options: GcOptions,
 ) -> Result<GcReport, RemoteError> {
     options.validate().map_err(RemoteError::Local)?;
@@ -1047,9 +917,7 @@ pub(crate) fn run(
 
     // Phase 1: Fresh Snapshot & Audit (read-only).
     let folder_listing = remote.provider.list(remote.folder_id)?;
-    let layout = read_layout(remote, &folder_listing)?.ok_or_else(|| {
-        RemoteError::NotFound("the remote folder holds no zdrive store; push one first".to_string())
-    })?;
+    let layout = read_layout(remote, &folder_listing)?.ok_or_else(no_remote_store)?;
     layout.ensure_store(store_key, "the remote folder holds another store")?;
     let epoch_folders = epochs_folders(&folder_listing);
     let (roots_listing, packs_listing, leases_listing, epoch_listings) =
@@ -1073,7 +941,8 @@ pub(crate) fn run(
     let packs_listing = packs_listing?;
     let leases_listing = leases_listing?;
     let epoch_listings = epoch_listings?;
-    let local_roots = LocalRoots::read(remote, &layout, remote_dir, replica_state.as_deref())?;
+    let replica_state = local.map(|(_, state)| state);
+    let local_roots = LocalRoots::read(remote, &layout, remote_dir, replica_state)?;
     add_unlisted_roots(remote, &layout, &mut roots_listing, &local_roots.known)?;
     let snapshot_root_ids = root_listing_fingerprint(&roots_listing);
 
@@ -1120,17 +989,10 @@ pub(crate) fn run(
         .blockers
         .extend(local_roots.unreadable.iter().cloned());
     let mut behind = local_roots.behind(&roots_listing, &epochs);
-    let root_audit = audit_all_roots(remote, &roots_listing, store_key)?;
+    let root_audit = audit_all_roots(remote, &roots_listing, &KeySource::new(store_key))?;
     for damaged in &root_audit.damaged {
         report.damaged_roots.push(damaged.clone());
         report.blockers.push(damaged.clone());
-    }
-    report.forked_generations = root_audit.forked_numbers.clone();
-    let mut forked = !root_audit.forked_numbers.is_empty();
-    for &number in &root_audit.forked_numbers {
-        report.blockers.push(format!(
-            "remote holds forked rival root records at generation {number}"
-        ));
     }
 
     let index = remote_index_with_cache(
@@ -1159,272 +1021,43 @@ pub(crate) fn run(
     report.blockers.extend(behind.clone());
 
     // Phase 2: Reachability & Classification (read-only).
-    let mut reader = HybridObjectReader::new(remote, &index, store_key, local);
-    let mut reclaimable_roots: Vec<RemoteFile> = Vec::new();
-    let mut head_meta: Option<(u64, ObjectRef)> = None;
-    let mut retained_floor: Option<(u64, ObjectRef)> = None;
-
-    if root_audit.by_number.is_empty() {
-        if options.prune_pre_checkpoint {
-            report.blockers.push(
-                "remote holds no generations or OriginCheckpoint to prune before".to_string(),
-            );
+    // Without a local replica every save comes from the remote.
+    let no_saves;
+    let saves = match local {
+        Some((store, _)) => store.saves(),
+        None => {
+            no_saves = Saves::new(Dir::open(&gc_state.dir)?, store_key);
+            &no_saves
         }
-    } else if forked {
-        // Dry-run safety on forked remotes: walk the union of EVERY authenticated
-        // root so preview never labels a rival-referenced pack as reclaimable.
-        walk_union_of_roots(&mut reader, &root_audit.all, &index)?;
-    } else {
-        let (&head_number, head_entries) = root_audit
-            .by_number
-            .iter()
-            .next_back()
-            .expect("non-empty root audit");
-        let head_ref = head_entries[0].0;
-        head_meta = Some((head_number, head_ref));
-        report.head_number = Some(head_number);
-
-        let mut canonical_chain: HashMap<u64, ObjectRef> = HashMap::new();
-        let mut cur_ref = head_ref;
-        let mut expected: Option<(u64, [u8; 16], ObjectRef)> = None;
-        let mut walked_prior_from: Option<(u64, [u8; 16], ObjectRef, ObjectRef)> = None;
-
-        loop {
-            let info = match reader.read_generation(cur_ref, true) {
-                Ok(info) => info,
-                Err(RemoteError::NotFound(reason)) => {
-                    report
-                        .blockers
-                        .push(format!("missing reachable generation object: {reason}"));
-                    break;
-                }
-                Err(RemoteError::Integrity(reason)) => {
-                    report
-                        .blockers
-                        .push(format!("damaged generation object: {reason}"));
-                    break;
-                }
-                Err(error) => return Err(error),
-            };
-            if let Some((exp_num, exp_lineage, exp_origin)) = expected {
-                if info.number != exp_num
-                    || info.lineage_id != exp_lineage
-                    || info.origin != exp_origin
-                {
-                    report.blockers.push(format!(
-                        "remote generation {} has inconsistent lineage metadata",
-                        info.number
-                    ));
-                    break;
-                }
-            } else if info.number != head_number {
-                report.blockers.push(format!(
-                    "head root record {} points to generation {}",
-                    head_number, info.number
-                ));
-                break;
-            }
-            canonical_chain.insert(info.number, info.reference);
-            report.retained_generations += 1;
-
-            match info.previous {
-                Some(previous) => {
-                    expected = Some((info.number - 1, info.lineage_id, info.origin));
-                    cur_ref = previous;
-                }
-                None => {
-                    if let Some(ckpt) = &info.checkpoint {
-                        if report.newest_checkpoint_number.is_none() {
-                            report.newest_checkpoint_number = Some(info.number);
-                        }
-                        if options.prune_pre_checkpoint {
-                            retained_floor = Some((info.number, info.reference));
-                            walked_prior_from = Some((
-                                ckpt.prior_head_number,
-                                info.lineage_id,
-                                ckpt.prior_origin,
-                                ckpt.prior_head,
-                            ));
-                            break;
-                        }
-                        // Default mode: if an earlier authenticated GC already
-                        // pruned history below this checkpoint (recorded in
-                        // `epochs.max_retained_floor`) and no pre-checkpoint
-                        // root records remain, stop cleanly at the checkpoint
-                        // even if `ckpt.prior_head` still lives inside a
-                        // partially-live pack shared with the checkpoint's index.
-                        let has_pre_roots = root_audit
-                            .by_number
-                            .keys()
-                            .any(|&number| number < info.number);
-                        let already_pruned_below = epochs
-                            .max_retained_floor
-                            .is_some_and(|(floor, _)| floor >= info.number)
-                            && !has_pre_roots;
-                        if already_pruned_below {
-                            retained_floor = Some((info.number, info.reference));
-                            break;
-                        }
-                        // Otherwise preserve pre-checkpoint history whenever it still exists.
-                        if index.contains(&ckpt.prior_head) {
-                            expected =
-                                Some((ckpt.prior_head_number, info.lineage_id, ckpt.prior_origin));
-                            cur_ref = ckpt.prior_head;
-                        } else if has_pre_roots {
-                            report.blockers.push(format!(
-                                "inconsistent remote: pre-checkpoint root records exist below OriginCheckpoint {} while prior head generation {} is absent from packs/",
-                                info.number, ckpt.prior_head_number
-                            ));
-                            break;
-                        } else {
-                            retained_floor = Some((info.number, info.reference));
-                            break;
-                        }
-                    } else {
-                        if info.number != 1 || info.origin != info.reference {
-                            report.blockers.push(format!(
-                                "remote generation {} terminates without origin or OriginCheckpoint",
-                                info.number
-                            ));
-                        } else {
-                            retained_floor = Some((info.number, info.reference));
-                            if options.prune_pre_checkpoint {
-                                report.blockers.push(
-                                    "remote lineage reaches generation 1 with no OriginCheckpoint; run `zdrive --compact` on a replica and push the compacted generation first"
-                                        .to_string(),
-                                );
-                            }
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-
-        // If `--prune-pre-checkpoint` stopped at OriginCheckpoint `C`, verify
-        // historical ancestry below `C` so rival branches below `C` are refused.
-        if let Some((prior_num, lineage_id, prior_origin, prior_head)) = walked_prior_from {
-            let ckpt_number = retained_floor.map(|(n, _)| n).unwrap_or(0);
-            let pre_roots: Vec<&AuthenticatedRoot> = root_audit
-                .all
-                .iter()
-                .filter(|root| root.number < ckpt_number)
-                .collect();
-            if index.contains(&prior_head) {
-                let mut cur = prior_head;
-                let mut exp = (prior_num, lineage_id, prior_origin);
-                loop {
-                    let info = match reader.read_generation(cur, false) {
-                        Ok(info) => info,
-                        Err(RemoteError::NotFound(_)) => break,
-                        Err(RemoteError::Integrity(reason)) => {
-                            report.blockers.push(format!(
-                                "damaged pre-checkpoint generation while checking ancestry: {reason}"
-                            ));
-                            break;
-                        }
-                        Err(error) => return Err(error),
-                    };
-                    if info.number != exp.0 || info.lineage_id != exp.1 || info.origin != exp.2 {
-                        report.blockers.push(format!(
-                            "pre-checkpoint generation {} has inconsistent lineage metadata",
-                            info.number
-                        ));
-                        break;
-                    }
-                    canonical_chain.insert(info.number, info.reference);
-                    match info.previous {
-                        Some(prev) => {
-                            exp = (info.number - 1, info.lineage_id, info.origin);
-                            cur = prev;
-                        }
-                        None => {
-                            if let Some(older_ckpt) = &info.checkpoint
-                                && index.contains(&older_ckpt.prior_head)
-                            {
-                                exp = (
-                                    older_ckpt.prior_head_number,
-                                    info.lineage_id,
-                                    older_ckpt.prior_origin,
-                                );
-                                cur = older_ckpt.prior_head;
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                }
-            } else if !pre_roots.is_empty() {
-                report.blockers.push(format!(
-                    "inconsistent remote: {} pre-checkpoint root record(s) exist below generation {ckpt_number} while prior head generation {prior_num} is absent from packs/",
-                    pre_roots.len()
-                ));
-            }
-            for root in pre_roots {
-                if canonical_chain.get(&root.number) == Some(&root.generation) {
-                    reclaimable_roots.push(root.file.clone());
-                }
-            }
-        }
-
-        // Verify EVERY authenticated root record lies on `canonical_chain`.
-        let mut off_chain_roots = Vec::new();
-        for root in &root_audit.all {
-            if canonical_chain.get(&root.number) != Some(&root.generation) {
-                off_chain_roots.push(root.clone());
-            }
-        }
-        if !off_chain_roots.is_empty() {
-            forked = true;
-            for root in &off_chain_roots {
-                if !report.forked_generations.contains(&root.number) {
-                    report.forked_generations.push(root.number);
-                }
-                report.blockers.push(format!(
-                    "remote root record {} (generation {}) lies off the canonical ancestor chain (forked branch)",
-                    root.file.name, root.number
-                ));
-            }
-            report.forked_generations.sort_unstable();
-            // Protect rival branch packs in dry-run preview.
-            walk_union_of_roots(&mut reader, &off_chain_roots, &index)?;
-        }
-
-        reader.walk_retained()?;
-    }
-
-    report.retained_floor_number = retained_floor.map(|(n, _)| n);
-    report.reachable_objects = reader.reachable.len();
-
-    if !reader.missing_remote.is_empty() {
-        report.blockers.push(format!(
-            "{} reachable object(s) are missing from intact remote packs",
-            reader.missing_remote.len()
-        ));
-    }
-    for damaged in &reader.damaged_remote {
-        report.blockers.push(damaged.clone());
-    }
+    };
+    let reader = RemoteSaves::new(remote, &index, saves);
+    let reachable = find_reachable(
+        &reader,
+        &layout.store_id,
+        &index,
+        &root_audit.saves,
+        &mut report,
+    )?;
 
     // Classify every intact pack.
     let mut classified = Vec::with_capacity(index.packs.len());
     let mut seen_live_pack_keys: HashSet<(String, Option<[u8; 16]>, u64)> = HashSet::new();
     for (pack_idx, pack) in index.packs.iter().enumerate() {
         let size = pack.file.size().unwrap_or(0);
-        let mut live_objects = 0usize;
+        let mut live_saves = 0usize;
         let mut live_bytes = 0u64;
         for entry in &pack.entries {
-            if reader.reachable.contains(&entry.reference) {
-                live_objects += 1;
+            if reachable.needed.contains(&entry.save) {
+                live_saves += 1;
                 live_bytes = live_bytes.saturating_add(entry.len);
             }
         }
         let dead_bytes = size.saturating_sub(live_bytes);
-        let class = if live_objects == 0 {
+        let class = if live_saves == 0 {
             PackClass::ReclaimableZeroLive
         } else if !seen_live_pack_keys.insert((pack.file.name.clone(), pack.file.md5(), size)) {
             PackClass::ReclaimableDuplicate
-        } else if live_objects < pack.entries.len() {
+        } else if live_saves < pack.entries.len() {
             PackClass::PartiallyLive
         } else {
             PackClass::FullyLive
@@ -1460,7 +1093,7 @@ pub(crate) fn run(
 
     // Optional bounded --repack candidate selection.
     let repack_plan = if options.repack {
-        plan_repack(&index, &classified, &reader.reachable, options)
+        plan_repack(&index, &classified, &reachable.needed, options)
     } else {
         RepackPlan::default()
     };
@@ -1468,8 +1101,7 @@ pub(crate) fn run(
     report.repack_live_bytes = repack_plan.live_bytes_to_copy;
     report.repack_reclaimed_bytes = repack_plan.reclaimed_bytes;
 
-    reclaimable_roots.sort_by(|left, right| (&left.name, &left.id).cmp(&(&right.name, &right.id)));
-    report.reclaimable_roots = reclaimable_roots.len();
+    report.reclaimable_roots = reachable.old_roots.len();
     report.healthy = report.blockers.is_empty();
 
     // Dry-run stops here with zero remote writes!
@@ -1480,7 +1112,7 @@ pub(crate) fn run(
     // Phase 3: Apply Gate (fail closed on ANY blocker).
     if !report.blockers.is_empty() {
         let joined = report.blockers.join("; ");
-        if forked {
+        if reachable.forked {
             return Err(RemoteError::Diverged(format!(
                 "refusing remote GC on forked remote: {joined}"
             )));
@@ -1490,7 +1122,7 @@ pub(crate) fn run(
                 "refusing remote GC while active writer lease(s) exist: {joined}"
             )));
         }
-        if !reader.missing_remote.is_empty() {
+        if reachable.incomplete {
             return Err(RemoteError::NotFound(format!(
                 "refusing remote GC on incomplete remote: {joined}"
             )));
@@ -1521,43 +1153,46 @@ pub(crate) fn run(
     }
     delete_packs.sort_by(|left, right| (&left.name, &left.id).cmp(&(&right.name, &right.id)));
 
-    if delete_packs.is_empty() && reclaimable_roots.is_empty() {
+    if delete_packs.is_empty() && reachable.old_roots.is_empty() {
         return Ok(report);
     }
 
     // Phase 4: Optional Bounded Repack (write-and-verify BEFORE epoch fence & delete).
     let mut newly_verified_packs: Vec<(RemoteFile, Vec<PackEntry>)> = Vec::new();
-    if options.repack && !repack_plan.objects_to_copy.is_empty() {
-        let (uploaded, bytes) =
-            execute_repack(remote, &layout, &index, &repack_plan, local, &mut gc_state)?;
+    if options.repack && !repack_plan.saves_to_copy.is_empty() {
+        let (uploaded, bytes) = execute_repack(
+            remote,
+            &layout,
+            &index,
+            &repack_plan,
+            epochs.current,
+            saves,
+            &gc_state,
+        )?;
         report.repack_uploaded_packs = uploaded.len();
         report.repack_uploaded_bytes = bytes;
         newly_verified_packs = uploaded;
     }
 
     // Fail-closed 100% coverage proof across (kept_intact_packs U newly_verified_packs).
-    let mut covered: HashSet<ObjectRef> = HashSet::with_capacity(reader.reachable.len());
+    let mut covered: HashSet<SaveId> = HashSet::with_capacity(reachable.needed.len());
     let mut kept_pack_ids: HashSet<String> = HashSet::new();
     for &idx in &kept_pack_indices {
         kept_pack_ids.insert(index.packs[idx].file.id.clone());
         for entry in &index.packs[idx].entries {
-            covered.insert(entry.reference);
+            covered.insert(entry.save);
         }
     }
     for (file, entries) in &newly_verified_packs {
         kept_pack_ids.insert(file.id.clone());
         for entry in entries {
-            covered.insert(entry.reference);
+            covered.insert(entry.save);
         }
     }
-    let uncovered = reader
-        .reachable
-        .iter()
-        .filter(|reference| !covered.contains(reference))
-        .count();
+    let uncovered = reachable.needed.difference(&covered).count();
     if uncovered > 0 {
         return Err(RemoteError::Integrity(format!(
-            "internal safety refusal: {uncovered} reachable object(s) would not be covered after deletion; aborting before epoch fence"
+            "internal safety refusal: {uncovered} needed save(s) would not be covered after deletion; aborting before epoch fence"
         )));
     }
 
@@ -1622,16 +1257,13 @@ pub(crate) fn run(
         store_id: layout.store_id,
         actor_id,
         created_unix_seconds: lease::unix_now(),
-        head_number: head_meta.map(|(n, _)| n),
-        head_generation: head_meta.map(|(_, g)| g),
-        retained_floor_number: retained_floor.map(|(n, _)| n),
-        retained_floor_generation: retained_floor.map(|(_, g)| g),
+        head_number: reachable.head.map(|head| head.number),
+        head_id: reachable.head.map(|head| head.id),
         planned_delete_packs: delete_packs.len() as u64,
-        planned_delete_roots: reclaimable_roots.len() as u64,
+        planned_delete_roots: reachable.old_roots.len() as u64,
     };
-    let epoch_key = derive_remote_epoch_key(store_key);
-    let epoch_ciphertext =
-        encode_epoch_record(&epoch_key, &epoch_record).map_err(RemoteError::Local)?;
+    let epoch_ciphertext = encode_epoch_record(&KeySource::new(store_key), &epoch_record)
+        .map_err(RemoteError::Local)?;
     let epoch_name = epoch_record_name(next_epoch, &record_id);
     let uploaded_epoch = remote.provider.upload_small(
         &canonical_epochs_folder.id,
@@ -1735,7 +1367,7 @@ pub(crate) fn run(
 
     // F2: Exact root set unchanged since Phase 1 snapshot, and still no older
     // than anything seen elsewhere. A listing may omit the same root twice.
-    let local_roots = LocalRoots::read(remote, &layout, remote_dir, replica_state.as_deref())?;
+    let local_roots = LocalRoots::read(remote, &layout, remote_dir, replica_state)?;
     add_unlisted_roots(remote, &layout, &mut post_roots, &local_roots.known)?;
     if root_listing_fingerprint(&post_roots) != snapshot_root_ids {
         clear_pending_epoch(&mut gc_state)?;
@@ -1781,13 +1413,12 @@ pub(crate) fn run(
 
     report.published_epoch = Some(next_epoch);
 
-    // Phase 6: Ordered Deletion — Roots FIRST, Packs SECOND.
-    for root in &reclaimable_roots {
+    // Phase 6: Ordered Deletion - Roots FIRST, Packs SECOND.
+    for root in &reachable.old_roots {
         delete_item(remote.provider, &root.id, options.permanent)?;
         report.deleted_roots += 1;
     }
 
-    let mut deleted_pack_names: HashSet<String> = HashSet::new();
     for pack in &delete_packs {
         delete_item(remote.provider, &pack.id, options.permanent)?;
         gc_state.remove_header(&pack.name)?;
@@ -1795,36 +1426,9 @@ pub(crate) fn run(
         report.reclaimed_bytes = report
             .reclaimed_bytes
             .saturating_add(pack.size().unwrap_or(0));
-        deleted_pack_names.insert(pack.name.clone());
     }
 
     clear_pending_epoch(&mut gc_state)?;
-
-    // Prune deleted pack names from the local replica's pack-cache.json when provided.
-    if let Some(state) = replica_state
-        && !deleted_pack_names.is_empty()
-    {
-        let mut cache = state.load_pack_cache()?;
-        let mut changed = false;
-        for name in &deleted_pack_names {
-            changed |= cache.present_packs.remove(name);
-            changed |= cache.orphan_packs.remove(name);
-            if let Some(comp) = &mut cache.compensated_damaged {
-                changed |= comp.packs.remove(name);
-            }
-        }
-        if cache
-            .compensated_damaged
-            .as_ref()
-            .is_some_and(|comp| comp.packs.is_empty())
-        {
-            cache.compensated_damaged = None;
-            changed = true;
-        }
-        if changed {
-            state.save_pack_cache(&cache)?;
-        }
-    }
 
     Ok(report)
 }
@@ -1909,40 +1513,10 @@ fn ensure_epochs_folder(
     Ok(folders.into_iter().next().unwrap_or(created))
 }
 
-/// Walks the union of all authenticated roots (used when a fork is detected so
-/// dry-run preview never misclassifies any rival-referenced pack as reclaimable).
-fn walk_union_of_roots(
-    reader: &mut HybridObjectReader<'_>,
-    roots: &[AuthenticatedRoot],
-    index: &RemoteIndex,
-) -> Result<(), RemoteError> {
-    let mut visited_gens: HashSet<ObjectRef> = HashSet::new();
-    let mut queue: VecDeque<ObjectRef> = roots.iter().map(|r| r.generation).collect();
-    while let Some(gen_ref) = queue.pop_front() {
-        if !visited_gens.insert(gen_ref) {
-            continue;
-        }
-        let info = match reader.read_generation(gen_ref, true) {
-            Ok(info) => info,
-            Err(RemoteError::NotFound(_)) => continue,
-            Err(RemoteError::Integrity(_)) => continue,
-            Err(error) => return Err(error),
-        };
-        if let Some(prev) = info.previous {
-            queue.push_back(prev);
-        } else if let Some(ckpt) = &info.checkpoint
-            && index.contains(&ckpt.prior_head)
-        {
-            queue.push_back(ckpt.prior_head);
-        }
-    }
-    reader.walk_retained()
-}
-
 fn plan_repack(
     index: &RemoteIndex,
     classified: &[ClassifiedPack],
-    reachable: &HashSet<ObjectRef>,
+    needed: &HashSet<SaveId>,
     options: GcOptions,
 ) -> RepackPlan {
     let mut eligible: Vec<&ClassifiedPack> = classified
@@ -1981,38 +1555,35 @@ fn plan_repack(
     }
 
     let selected_set: HashSet<usize> = selected.iter().copied().collect();
-    let mut kept_objects: HashSet<ObjectRef> = HashSet::new();
+    let mut kept_saves: HashSet<SaveId> = HashSet::new();
     for item in classified {
         if matches!(item.class, PackClass::FullyLive | PackClass::PartiallyLive)
             && !selected_set.contains(&item.pack_idx)
         {
             for entry in &index.packs[item.pack_idx].entries {
-                kept_objects.insert(entry.reference);
+                kept_saves.insert(entry.save);
             }
         }
     }
 
-    let mut seen_copy: HashSet<ObjectRef> = HashSet::new();
-    let mut objects_to_copy: Vec<(ObjectRef, u64)> = Vec::new();
+    let mut seen_copy: HashSet<SaveId> = HashSet::new();
+    let mut saves_to_copy = Vec::new();
     let mut live_bytes_to_copy = 0u64;
     for &pack_idx in &selected {
         for entry in &index.packs[pack_idx].entries {
-            if reachable.contains(&entry.reference)
-                && !kept_objects.contains(&entry.reference)
-                && seen_copy.insert(entry.reference)
+            if needed.contains(&entry.save)
+                && !kept_saves.contains(&entry.save)
+                && seen_copy.insert(entry.save)
             {
-                objects_to_copy.push((entry.reference, entry.len));
+                saves_to_copy.push((entry.save, entry.len));
                 live_bytes_to_copy = live_bytes_to_copy.saturating_add(entry.len);
             }
         }
     }
-    objects_to_copy.sort_unstable_by(|left, right| {
-        (left.0.id(), left.0.digest()).cmp(&(right.0.id(), right.0.digest()))
-    });
 
     RepackPlan {
         candidate_pack_indices: selected,
-        objects_to_copy,
+        saves_to_copy,
         live_bytes_to_copy,
         reclaimed_bytes,
     }
@@ -2037,173 +1608,148 @@ fn check_gc_free_space(dir: &Path, needed_bytes: u64, label: &str) -> Result<(),
 
 type VerifiedPack = (RemoteFile, Vec<PackEntry>);
 
-/// Phase 4: Stages live objects from repack candidates into new immutable packs,
-/// uploads them, and verifies every uploaded pack remotely before Phase 5.
+/// Where a repack takes the saves from: the local replica, or else the
+/// candidate packs. Saves are asked for pack by pack, so each pack is read as
+/// one stream however many small saves it holds.
+struct PackSource<'p> {
+    provider: &'p dyn RemoteProvider,
+    index: &'p RemoteIndex,
+    local: &'p Saves,
+    /// The pack and entry of every save to copy.
+    chosen: HashMap<SaveId, (usize, usize)>,
+    /// Per pack, where its last chosen entry ends.
+    ends: HashMap<usize, u64>,
+    open: Option<PackStream<'p>>,
+}
+
+struct PackStream<'p> {
+    pack: usize,
+    position: u64,
+    reader: RangeReader<'p, dyn RemoteProvider + 'p>,
+}
+
+impl<'p> PackSource<'p> {
+    fn new(
+        provider: &'p dyn RemoteProvider,
+        index: &'p RemoteIndex,
+        local: &'p Saves,
+        plan: &RepackPlan,
+    ) -> Self {
+        let wanted: HashSet<SaveId> = plan.saves_to_copy.iter().map(|(save, _)| *save).collect();
+        let mut chosen = HashMap::with_capacity(wanted.len());
+        let mut ends = HashMap::new();
+        for &pack in &plan.candidate_pack_indices {
+            for (slot, entry) in index.packs[pack].entries.iter().enumerate() {
+                if wanted.contains(&entry.save) && !chosen.contains_key(&entry.save) {
+                    chosen.insert(entry.save, (pack, slot));
+                    ends.insert(pack, entry.offset + entry.len);
+                }
+            }
+        }
+        Self {
+            provider,
+            index,
+            local,
+            chosen,
+            ends,
+            open: None,
+        }
+    }
+
+    fn copy(
+        &mut self,
+        save: &SaveId,
+        len: u64,
+        write: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    ) -> Result<(), RemoteError> {
+        let (index, local) = (self.index, self.local);
+        if local.contains(save)? && local.file_len(save)? == len {
+            return Ok(local.copy(save, write)?);
+        }
+        let &(pack, slot) = self.chosen.get(save).ok_or_else(|| {
+            RemoteError::NotFound(format!("save {save} is in no pack that is repacked"))
+        })?;
+        let RemotePack { file, entries, .. } = &index.packs[pack];
+        let entry = &entries[slot];
+        let stream = self.stream_at(pack, entry.offset)?;
+        let mut read = |_, batch: &mut [u8]| stream.reader.read_exact(batch);
+        let intact = copy_checked(local.keys(), save, entry.len, &mut read, write)?;
+        stream.position = entry.offset + entry.len;
+        if intact {
+            Ok(())
+        } else {
+            Err(RemoteError::Integrity(format!(
+                "pack {} holds a damaged copy of save {save}",
+                file.name
+            )))
+        }
+    }
+
+    /// The open stream of `pack`, moved forward to `offset` if that is cheaper
+    /// than another request.
+    fn stream_at(&mut self, pack: usize, offset: u64) -> Result<&mut PackStream<'p>, RemoteError> {
+        let open = self.open.take().filter(|open| {
+            open.pack == pack && open.position <= offset && offset - open.position <= SKIPPED
+        });
+        let stream = match open {
+            Some(mut open) => {
+                let gap = offset - open.position;
+                let skipped = io::copy(&mut open.reader.by_ref().take(gap), &mut io::sink())?;
+                if skipped != gap {
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+                }
+                open.position = offset;
+                open
+            }
+            None => {
+                let end = self.ends.get(&pack).copied().unwrap_or(offset);
+                let id = &self.index.packs[pack].file.id;
+                PackStream {
+                    pack,
+                    position: offset,
+                    reader: RangeReader::new(self.provider, id, offset, end - offset),
+                }
+            }
+        };
+        Ok(self.open.insert(stream))
+    }
+}
+
+/// Phase 4: Copies the live saves of repack candidates into new immutable
+/// packs, uploads them, and verifies every uploaded pack remotely before
+/// Phase 5.
 fn execute_repack(
     remote: &Remote<'_>,
     layout: &Layout,
     index: &RemoteIndex,
     plan: &RepackPlan,
-    local: Option<LocalHint<'_>>,
-    gc_state: &mut GcState,
+    epoch: u64,
+    local: &Saves,
+    gc_state: &GcState,
 ) -> Result<(Vec<VerifiedPack>, u64), RemoteError> {
-    let incoming_dir = gc_state.incoming_dir();
     let outgoing_dir = gc_state.outgoing_dir();
-    let max_candidate_size = plan
-        .candidate_pack_indices
+    let batches = split_into_packs(&plan.saves_to_copy);
+    let largest = batches
         .iter()
-        .map(|&idx| index.packs[idx].file.size().unwrap_or(0))
+        .map(|batch| batch.iter().map(|(_, len)| len).sum())
         .max()
         .unwrap_or(0);
-    check_gc_free_space(&incoming_dir, max_candidate_size, "repack pack download")?;
-    let max_pack_out = plan.live_bytes_to_copy.min(TARGET_PACK_BYTES);
-    check_gc_free_space(&outgoing_dir, max_pack_out, "repack sealed pack staging")?;
+    check_gc_free_space(&outgoing_dir, largest, "repack sealed pack staging")?;
 
-    // Partition objects_to_copy into batches respecting TARGET_PACK_BYTES / MAX_PACK_OBJECTS.
-    let mut batches: Vec<Vec<(ObjectRef, u64)>> = Vec::new();
-    let mut current: Vec<(ObjectRef, u64)> = Vec::new();
-    let mut current_bytes = 0u64;
-    for &(reference, len) in &plan.objects_to_copy {
-        if !current.is_empty()
-            && (current_bytes + len > TARGET_PACK_BYTES
-                || current.len() >= MAX_PACK_OBJECTS as usize)
-        {
-            batches.push(std::mem::take(&mut current));
-            current_bytes = 0;
-        }
-        current.push((reference, len));
-        current_bytes = current_bytes.saturating_add(len);
-    }
-    if !current.is_empty() {
-        batches.push(current);
-    }
-
-    // Map each needed object to candidate pack indices that hold it.
-    let candidate_set: HashSet<usize> = plan.candidate_pack_indices.iter().copied().collect();
+    let mut source = PackSource::new(remote.provider, index, local, plan);
+    let list_md5 = remote.provider.capabilities().list_md5;
     let mut verified_packs = Vec::with_capacity(batches.len());
     let mut total_uploaded_bytes = 0u64;
+    for (sequence, batch) in batches.iter().enumerate() {
+        let copy = &mut |save: &SaveId, len, write: &mut dyn FnMut(&[u8]) -> io::Result<()>| {
+            source.copy(save, len, write)
+        };
+        let pack = seal_pack(&outgoing_dir, epoch, batch, sequence, copy)?;
+        let name = &pack.name;
 
-    for (batch_seq, batch) in batches.into_iter().enumerate() {
-        // Resolve exact ciphertext bytes for this batch, downloading each needed
-        // candidate pack one at a time and evicting it immediately after extraction.
-        let mut extracted: HashMap<ObjectRef, Vec<u8>> = HashMap::with_capacity(batch.len());
-        let mut by_pack: BTreeMap<usize, Vec<(ObjectRef, usize)>> = BTreeMap::new();
-        for &(reference, expected_len) in &batch {
-            if let Some(hint) = local
-                && let Ok(bytes) =
-                    replica::read_ciphertext(hint.base, hint.pin, &reference, MAX_OBJECT_CIPHERTEXT)
-                && bytes.len() as u64 == expected_len
-            {
-                extracted.insert(reference, bytes);
-                continue;
-            }
-            let locs = index.locations.get(&reference).ok_or_else(|| {
-                RemoteError::NotFound(format!(
-                    "repack object {} is in no intact remote pack",
-                    hex(reference.id())
-                ))
-            })?;
-            let chosen = locs
-                .iter()
-                .copied()
-                .find(|(pack_idx, _)| candidate_set.contains(pack_idx))
-                .or_else(|| locs.first().copied())
-                .ok_or_else(|| {
-                    RemoteError::NotFound(format!(
-                        "repack object {} has no pack location",
-                        hex(reference.id())
-                    ))
-                })?;
-            by_pack
-                .entry(chosen.0)
-                .or_default()
-                .push((reference, chosen.1));
-        }
-
-        for (pack_idx, wanted_entries) in by_pack {
-            let remote_pack = &index.packs[pack_idx];
-            let local_pack_path = incoming_pack_path(&incoming_dir, &remote_pack.file.id);
-            let extract_res = (|| -> Result<(), RemoteError> {
-                remote
-                    .provider
-                    .download_to(&remote_pack.file, &local_pack_path)?;
-                let file = File::open(&local_pack_path)?;
-                for (reference, slot) in wanted_entries {
-                    let entry = &remote_pack.entries[slot];
-                    let mut bytes = vec![0u8; entry.len as usize];
-                    file.read_exact_at(&mut bytes, entry.offset)?;
-                    if replica::ciphertext_digest(&bytes) != *reference.digest() {
-                        return Err(RemoteError::Integrity(format!(
-                            "candidate pack {} holds a damaged copy of object {}",
-                            remote_pack.file.name,
-                            hex(reference.id())
-                        )));
-                    }
-                    extracted.insert(reference, bytes);
-                }
-                Ok(())
-            })();
-            // Always evict downloaded candidate pack immediately after extraction.
-            let _ = std::fs::remove_file(&local_pack_path);
-            extract_res?;
-        }
-
-        // Seal immutable pack into gc/outgoing/<md5>-<size>.zpk.
-        let header = encode_pack_header(&batch).map_err(RemoteError::Local)?;
-        let temp_path =
-            outgoing_dir.join(format!(".repack.{}.{batch_seq}.tmp", std::process::id()));
-        let (name, pack_path, pack_size, pack_md5) = (|| -> Result<_, RemoteError> {
-            let file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temp_path)?;
-            let mut writer = BufWriter::with_capacity(1 << 20, file);
-            let mut hasher = md5::Md5::new();
-            writer.write_all(&header)?;
-            hasher.update(&header);
-            let mut size = header.len() as u64;
-            for &(reference, expected_len) in &batch {
-                let bytes = extracted.get(&reference).ok_or_else(|| {
-                    RemoteError::Integrity(format!(
-                        "missing extracted bytes for repack object {}",
-                        hex(reference.id())
-                    ))
-                })?;
-                if bytes.len() as u64 != expected_len {
-                    return Err(RemoteError::Integrity(format!(
-                        "repack object {} length mismatch ({} != {expected_len})",
-                        hex(reference.id()),
-                        bytes.len()
-                    )));
-                }
-                writer.write_all(bytes)?;
-                hasher.update(bytes);
-                size += expected_len;
-            }
-            writer
-                .into_inner()
-                .map_err(|error| error.into_error())?
-                .sync_all()?;
-            let md5: [u8; 16] = hasher.finalize().into();
-            let name = pack_name(&md5, size);
-            let final_path = outgoing_dir.join(&name);
-            if final_path.exists() && md5_file(&final_path)? == (md5, size) {
-                let _ = std::fs::remove_file(&temp_path);
-            } else {
-                std::fs::rename(&temp_path, &final_path)?;
-                File::open(&outgoing_dir)?.sync_all()?;
-            }
-            Ok((name, final_path, size, md5))
-        })()
-        .inspect_err(|_| {
-            let _ = std::fs::remove_file(&temp_path);
-        })?;
-        drop(extracted);
-
-        // Reuse existing persisted checkpoint if resuming a prior crashed repack.
-        let mut checkpoint = match gc_state.load_checkpoint(&name)? {
-            Some(cp) => cp,
+        // Reuse the persisted checkpoint of a prior interrupted repack.
+        let mut checkpoint = match gc_state.load_checkpoint(name)? {
+            Some(checkpoint) => checkpoint,
             None => {
                 let file_id = generate_ids(remote.provider, 1)?
                     .into_iter()
@@ -2214,85 +1760,58 @@ fn execute_repack(
                             remote.provider.display_name()
                         ))
                     })?;
-                let cp = UploadCheckpoint {
+                let checkpoint = UploadCheckpoint {
                     file_id,
                     session_uri: None,
                 };
-                gc_state.save_checkpoint(&name, &cp)?;
-                cp
+                gc_state.save_checkpoint(name, &checkpoint)?;
+                checkpoint
             }
         };
-
-        let uploaded = if let Some(existing) = index.packs.iter().find(|p| p.file.name == name) {
-            existing.file.clone()
-        } else {
-            let mut persist = |cp: &UploadCheckpoint| gc_state.save_checkpoint(&name, cp);
-            remote.provider.upload_file(
+        let existing = index.packs.iter().find(|pack| pack.file.name == *name);
+        let uploaded = match existing {
+            Some(existing) => existing.file.clone(),
+            None => remote.provider.upload_file(
                 &layout.packs,
-                &name,
-                &pack_path,
+                name,
+                &pack.path,
                 &mut checkpoint,
-                &mut persist,
-            )?
+                &mut |checkpoint| gc_state.save_checkpoint(name, checkpoint),
+            )?,
         };
 
-        // Verify uploaded pack remotely BEFORE retiring outgoing or entering Phase 5.
-        let list_md5 = remote.provider.capabilities().list_md5;
-        let meta_ok = uploaded.size() == Some(pack_size)
-            && (uploaded.md5() == Some(pack_md5) || (!list_md5 && uploaded.md5().is_none()));
+        // Verify the uploaded pack BEFORE retiring outgoing or entering Phase 5.
+        let meta_ok = uploaded.size() == Some(pack.size)
+            && (uploaded.md5() == Some(pack.md5) || (!list_md5 && uploaded.md5().is_none()));
         if !meta_ok {
             return Err(RemoteError::Integrity(format!(
                 "newly uploaded repack {name} metadata does not match its content"
             )));
         }
-        let fetched = remote.provider.get(&uploaded.id)?;
-        if fetched.trashed {
+        if remote.provider.get(&uploaded.id)?.trashed {
             return Err(RemoteError::Integrity(format!(
                 "newly uploaded repack {name} is trashed immediately after upload"
             )));
         }
-        let mut remote_header =
-            remote
-                .provider
-                .download_range(&uploaded.id, 0, pack_size.min(HEADER_PROBE))?;
-        let header_len = pack_header_len(parse_pack_prefix(&remote_header).map_err(|error| {
-            RemoteError::Integrity(format!("repack {name} remote prefix: {error}"))
-        })?);
-        if header_len > pack_size {
+        let PackHeader { entries, .. } = pack_header_with_cache(
+            remote.provider,
+            &|name: &str| gc_state.cached_header(name),
+            &|name: &str, header: &[u8]| gc_state.store_header(name, header),
+            &uploaded,
+            pack.size,
+            true,
+        )?;
+        let present: HashSet<SaveId> = entries.iter().map(|entry| entry.save).collect();
+        if let Some((save, _)) = batch.iter().find(|(save, _)| !present.contains(save)) {
             return Err(RemoteError::Integrity(format!(
-                "repack {name} remote header exceeds pack size"
+                "repack {name} remote header omits save {save}"
             )));
         }
-        let probed = remote_header.len() as u64;
-        if probed < header_len {
-            remote_header.extend(remote.provider.download_range(
-                &uploaded.id,
-                probed,
-                header_len - probed,
-            )?);
-        }
-        remote_header.truncate(header_len as usize);
-        let parsed_entries = parse_pack_header(&remote_header, pack_size).map_err(|error| {
-            RemoteError::Integrity(format!("repack {name} remote header: {error}"))
-        })?;
-        let parsed_refs: HashSet<ObjectRef> =
-            parsed_entries.iter().map(|entry| entry.reference).collect();
-        for &(expected_ref, _) in &batch {
-            if !parsed_refs.contains(&expected_ref) {
-                return Err(RemoteError::Integrity(format!(
-                    "repack {name} remote header omits object {}",
-                    hex(expected_ref.id())
-                )));
-            }
-        }
 
-        gc_state.store_header(&name, &remote_header)?;
-        gc_state.finish_outgoing(&name)?;
-        total_uploaded_bytes = total_uploaded_bytes.saturating_add(pack_size);
-        verified_packs.push((uploaded, parsed_entries));
+        gc_state.finish_outgoing(name)?;
+        total_uploaded_bytes = total_uploaded_bytes.saturating_add(pack.size);
+        verified_packs.push((uploaded, entries));
     }
-
-    gc_state.clear_incoming()?;
     Ok((verified_packs, total_uploaded_bytes))
 }
 

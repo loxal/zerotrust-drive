@@ -166,7 +166,7 @@ Priority: optional
 Homepage: $homepage
 Description: client-side encrypted FUSE drive with Google Drive sync
  ZeroTrust Drive (zdrive) mounts a FUSE filesystem whose files are encrypted
- on the client with XChaCha20-Poly1305 before they reach the backing
+ on the client with AES-256-GCM before they reach the backing
  directory, so a sync folder or Google Drive only ever holds ciphertext. The
  passphrase unlocks the key through Argon2id.
  .

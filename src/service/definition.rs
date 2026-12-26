@@ -75,6 +75,9 @@ struct DefinitionFile {
     custody: String,
     passphrase_file: Option<PathBuf>,
     final_push_wait_secs: u64,
+    /// Chose how macOS mounts the drive, up to 0.29. There is only one way now.
+    #[serde(default, skip_serializing, rename = "fuse_backend")]
+    _fuse_backend: serde::de::IgnoredAny,
 }
 
 pub(crate) fn services_dir(paths: &Paths) -> PathBuf {
@@ -406,6 +409,7 @@ impl Definition {
             custody: CUSTODY_NONE.to_string(),
             passphrase_file: None,
             final_push_wait_secs: self.final_push_wait_secs,
+            _fuse_backend: serde::de::IgnoredAny,
         };
         match &self.instance {
             Instance::Encrypted {
@@ -438,12 +442,7 @@ impl Definition {
     /// Parses and validates the JSON form.
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self, String> {
         let file: DefinitionFile =
-            serde_json::from_slice(bytes).map_err(|error| match error.to_string() {
-                text if text.starts_with("unknown field `fuse_backend`") => {
-                    "fuse_backend is no longer a setting: macOS mounts only through macFUSE's FSKit module; delete that line".to_string()
-                }
-                text => text,
-            })?;
+            serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
         Self::from_file(file)
     }
 
@@ -526,6 +525,15 @@ mod tests {
         Definition::parse(&json(overrides)).unwrap_err()
     }
 
+    /// An update must not stop a service over a setting that lost its meaning.
+    #[test]
+    fn a_definition_of_an_earlier_version_with_a_fuse_backend_still_works() {
+        let old = json(&[("fuse_backend", serde_json::json!("kext"))]);
+        let parsed = Definition::parse(&old).unwrap();
+        assert_eq!(parsed, encrypted(Custody::SystemdCreds));
+        assert!(!parsed.to_json().unwrap().contains("fuse_backend"));
+    }
+
     #[test]
     fn service_definition_parses_the_documented_example() {
         assert_eq!(
@@ -593,7 +601,6 @@ mod tests {
         assert!(refusal(&[("version", j!(2))]).contains("newer zerotrust-drive"));
         assert!(refusal(&[("version", j!(0))]).contains("unsupported version"));
         assert!(refusal(&[("extra", j!(true))]).contains("unknown field"));
-        assert!(refusal(&[("fuse_backend", j!("fskit"))]).contains("delete that line"));
         assert!(refusal(&[("mode", j!("mirror"))]).contains("neither"));
         let mut missing: serde_json::Value = serde_json::from_slice(&json(&[])).unwrap();
         missing

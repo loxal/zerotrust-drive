@@ -8,12 +8,16 @@
 //! without coupling to Google Drive's wire format.
 
 use std::collections::BTreeMap;
+use std::io::{self, Read};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use ureq::Body;
+use ureq::http::Response;
 
 use super::RemoteError;
+use crate::telemetry::{self, RequestClass};
 
 /// Pacing and retry bounds. Tests shrink the delays; production uses
 /// [`RetryPolicy::PRODUCTION`].
@@ -208,16 +212,27 @@ pub(crate) trait RemoteProvider: Send + Sync {
         persist: &mut dyn FnMut(&UploadCheckpoint) -> std::io::Result<()>,
     ) -> Result<RemoteFile, RemoteError>;
 
+    /// Asks for `len` bytes of `id` from byte `offset` on, and returns their
+    /// stream. It may break off early. [`RangeReader`] resumes it.
+    fn open_range(
+        &self,
+        id: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Box<dyn Read + Send>, RemoteError>;
+
     /// Reads exactly `len` bytes of `id` starting at byte `offset`.
-    fn download_range(&self, id: &str, offset: u64, len: u64) -> Result<Vec<u8>, RemoteError>;
+    fn download_range(&self, id: &str, offset: u64, len: u64) -> Result<Vec<u8>, RemoteError> {
+        let len_in_memory = usize::try_from(len)
+            .map_err(|_| RemoteError::Protocol(format!("a range of {len} bytes is too long")))?;
+        let mut bytes = vec![0; len_in_memory];
+        RangeReader::new(self, id, offset, len).read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
 
     /// Downloads a whole small file into memory, refusing files larger than
     /// `max_len` bytes and checking `file.md5` when present.
     fn download_bytes(&self, file: &RemoteFile, max_len: u64) -> Result<Vec<u8>, RemoteError>;
-
-    /// Downloads a whole file into `dest` (resuming if supported) and verifies
-    /// size and MD5 integrity.
-    fn download_to(&self, file: &RemoteFile, dest: &Path) -> Result<(), RemoteError>;
 
     /// Replaces provider-managed string properties on `id` (used for lease
     /// heartbeats and releases when `capabilities().properties` is true).
@@ -259,6 +274,107 @@ pub(crate) trait RemoteProvider: Send + Sync {
 
     /// Sets or clears a shared wall-clock deadline across subsequent requests.
     fn set_deadline(&mut self, _deadline: Option<Instant>) {}
+}
+
+/// Reads a range of a remote file. When the stream breaks off, it asks for the
+/// rest, and gives up only after several attempts in a row without a byte.
+pub(crate) struct RangeReader<'p, P: RemoteProvider + ?Sized> {
+    provider: &'p P,
+    id: &'p str,
+    offset: u64,
+    end: u64,
+    body: Option<Box<dyn Read + Send>>,
+    failures: u32,
+}
+
+impl<'p, P: RemoteProvider + ?Sized> RangeReader<'p, P> {
+    pub(crate) fn new(provider: &'p P, id: &'p str, offset: u64, len: u64) -> Self {
+        Self {
+            provider,
+            id,
+            offset,
+            end: offset.saturating_add(len),
+            body: None,
+            failures: 0,
+        }
+    }
+
+    fn wait_after(&mut self, problem: &str) -> Result<(), RemoteError> {
+        self.body = None;
+        self.failures += 1;
+        let policy = self.provider.retry_policy();
+        if self.failures >= policy.attempts {
+            return Err(RemoteError::Network(format!(
+                "download: {problem} after {} attempts",
+                self.failures
+            )));
+        }
+        let delay = policy.delay(self.failures);
+        if let Some(deadline) = self.provider.deadline()
+            && Instant::now() + delay >= deadline
+        {
+            return Err(RemoteError::Network(format!(
+                "download: operation deadline exceeded ({problem})"
+            )));
+        }
+        telemetry::retry(RequestClass::Download, "body", delay);
+        std::thread::sleep(delay);
+        Ok(())
+    }
+}
+
+impl<P: RemoteProvider + ?Sized> Read for RangeReader<'_, P> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let left = usize::try_from(self.end - self.offset).unwrap_or(usize::MAX);
+        let wanted = buffer.len().min(left);
+        if wanted == 0 {
+            return Ok(0);
+        }
+        loop {
+            let body = match &mut self.body {
+                Some(body) => body,
+                None => {
+                    let len = self.end - self.offset;
+                    let body = self.provider.open_range(self.id, self.offset, len)?;
+                    self.body.insert(body)
+                }
+            };
+            match body.read(&mut buffer[..wanted]) {
+                Ok(0) => self.wait_after("the file ended early")?,
+                Ok(read) => {
+                    self.offset += read as u64;
+                    self.failures = 0;
+                    return Ok(read);
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
+                Err(error) => self.wait_after(&error.to_string())?,
+            }
+        }
+    }
+}
+
+/// Checks that a response to a range request carries that range. A server may
+/// ignore the range and send the whole file, which is of use only at offset 0.
+pub(super) fn check_range(
+    response: &Response<Body>,
+    offset: u64,
+    len: u64,
+) -> Result<(), RemoteError> {
+    let expected = format!("bytes {offset}-{}/", offset + len - 1);
+    let status = response.status().as_u16();
+    let mut ranges = response.headers().get_all("content-range").iter();
+    match (status, ranges.next(), ranges.next()) {
+        (200, None, None) if offset == 0 => Ok(()),
+        (206, Some(range), None)
+            if (range.as_bytes().get(..expected.len()))
+                .is_some_and(|start| start.eq_ignore_ascii_case(expected.as_bytes())) =>
+        {
+            Ok(())
+        }
+        (_, range, _) => Err(RemoteError::Protocol(format!(
+            "download: asked for {expected}..., but got HTTP {status} with the range {range:?}"
+        ))),
+    }
 }
 
 impl<P: RemoteProvider + ?Sized> RemoteProvider for Box<P> {
@@ -312,16 +428,17 @@ impl<P: RemoteProvider + ?Sized> RemoteProvider for Box<P> {
         (**self).upload_file(parent, name, source, checkpoint, persist)
     }
 
-    fn download_range(&self, id: &str, offset: u64, len: u64) -> Result<Vec<u8>, RemoteError> {
-        (**self).download_range(id, offset, len)
+    fn open_range(
+        &self,
+        id: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Box<dyn Read + Send>, RemoteError> {
+        (**self).open_range(id, offset, len)
     }
 
     fn download_bytes(&self, file: &RemoteFile, max_len: u64) -> Result<Vec<u8>, RemoteError> {
         (**self).download_bytes(file, max_len)
-    }
-
-    fn download_to(&self, file: &RemoteFile, dest: &Path) -> Result<(), RemoteError> {
-        (**self).download_to(file, dest)
     }
 
     fn set_properties(
@@ -360,11 +477,10 @@ impl<P: RemoteProvider + ?Sized> RemoteProvider for Box<P> {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::collections::HashMap;
-    use std::io::Write;
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::remote::fake::{FakeDrive, ROOT_ID};
+    use crate::remote::fake::{FakeDrive, Fault, Op, ROOT_ID};
     use crate::remote::format::{MARKER_NAME, root_record_name};
     use crate::remote::lease;
     use crate::remote::sync::tests::{Store, content, quiet};
@@ -616,7 +732,12 @@ pub(crate) mod tests {
             self.upload_small(parent, name, "", &bytes, &BTreeMap::new())
         }
 
-        fn download_range(&self, id: &str, offset: u64, len: u64) -> Result<Vec<u8>, RemoteError> {
+        fn open_range(
+            &self,
+            id: &str,
+            offset: u64,
+            len: u64,
+        ) -> Result<Box<dyn Read + Send>, RemoteError> {
             let state = self.state.lock().unwrap();
             let item = state
                 .items
@@ -632,7 +753,7 @@ pub(crate) mod tests {
                 .ok_or_else(|| RemoteError::Protocol("range overflow".to_string()))?;
             item.bytes
                 .get(start..end)
-                .map(|slice| slice.to_vec())
+                .map(|slice| Box::new(io::Cursor::new(slice.to_vec())) as Box<dyn Read + Send>)
                 .ok_or_else(|| RemoteError::Protocol("range out of bounds".to_string()))
         }
 
@@ -655,33 +776,6 @@ pub(crate) mod tests {
                 )));
             }
             Ok(item.bytes.clone())
-        }
-
-        fn download_to(&self, file: &RemoteFile, dest: &Path) -> Result<(), RemoteError> {
-            let bytes = {
-                let state = self.state.lock().unwrap();
-                let item = state
-                    .items
-                    .get(&file.id)
-                    .ok_or_else(|| RemoteError::NotFound(format!("missing {}", file.id)))?;
-                item.bytes.clone()
-            };
-            if file.size.is_some_and(|size| size != bytes.len() as u64) {
-                return Err(RemoteError::Integrity(format!(
-                    "{} size mismatch",
-                    file.name
-                )));
-            }
-            if file.md5.is_some_and(|md5| md5 != md5_bytes(&bytes)) {
-                return Err(RemoteError::Integrity(format!(
-                    "{} md5 mismatch",
-                    file.name
-                )));
-            }
-            let mut out = std::fs::File::create(dest)?;
-            out.write_all(&bytes)?;
-            out.sync_all()?;
-            Ok(())
         }
 
         fn set_properties(
@@ -766,10 +860,10 @@ pub(crate) mod tests {
         assert_eq!(boxed.download_range(&file.id, 2, 5).unwrap(), b"23456");
         assert_eq!(boxed.download_bytes(&file, 64).unwrap(), b"0123456789");
 
-        let dir = TestDir::new("provider-gdrive-dl");
-        let dest = dir.path().join("item.bin");
-        boxed.download_to(&file, &dest).unwrap();
-        assert_eq!(std::fs::read(&dest).unwrap(), b"0123456789");
+        fake.fault(Op::Media, Fault::TruncateBody(3));
+        fake.fault(Op::Media, Fault::Drop);
+        assert_eq!(boxed.download_range(&file.id, 1, 9).unwrap(), b"123456789");
+        assert_eq!(boxed.download_range(&file.id, 1, 0).unwrap(), b"");
 
         let updated = boxed
             .set_properties(
@@ -803,7 +897,7 @@ pub(crate) mod tests {
         let mut origin = Store::origin("provider-mem-origin");
         let first = sync::push(&remote, &origin.local(), &mut origin.state(&folder)).unwrap();
         assert!(!first.up_to_date);
-        assert_eq!(first.number, origin.head.number());
+        assert_eq!(first.number, origin.head.number);
         assert!(
             provider
                 .child_names(&folder)
@@ -835,7 +929,7 @@ pub(crate) mod tests {
         // Second edit + push, then watch + pull + verify --full on replica.
         origin.write("b.txt", content(7, 32 * 1024));
         let second = sync::push(&remote, &origin.local(), &mut origin.state(&folder)).unwrap();
-        assert_eq!(second.number, origin.head.number());
+        assert_eq!(second.number, origin.head.number);
 
         let watched = sync::watch(&remote, &replica.local(), &mut replica.state(&folder)).unwrap();
         assert_eq!(watched.relation, Relation::RemoteAhead);
@@ -908,7 +1002,7 @@ pub(crate) mod tests {
             .unwrap()
             .roots
             .clone();
-        let bad_name = root_record_name(origin.head.number() + 1, &[0xcd; 16]);
+        let bad_name = root_record_name(origin.head.number + 1, &[0xcd; 16]);
         provider.insert_raw(&roots_folder, &bad_name, b"corrupted-root-bytes");
 
         // Status skips the corrupted root (caught by download-time md5 check) and stays Equal.
@@ -919,7 +1013,7 @@ pub(crate) mod tests {
         // Full verify reports the damaged root while confirming all objects of the valid head.
         let verified =
             sync::verify(&remote, &origin.local(), &origin.state(&folder), true).unwrap();
-        assert_eq!(verified.number, Some(origin.head.number()));
+        assert_eq!(verified.number, Some(origin.head.number));
         assert_eq!(verified.problems.len(), 1);
         assert!(verified.problems[0].contains(&bad_name), "{verified:?}");
 
@@ -950,5 +1044,31 @@ pub(crate) mod tests {
         assert_eq!(pulled.outcome, PullOutcome::Advanced);
         replica.reload();
         assert_eq!(replica.contents(), origin.contents());
+    }
+
+    #[test]
+    fn a_download_goes_on_where_it_broke_off_until_nothing_arrives() {
+        let fake = FakeDrive::start();
+        let client = fake.client();
+        let bytes = content(1, 1000);
+        let id = fake.insert(ROOT_ID, "file", None, &bytes);
+        let attempts = client.retry_policy().attempts;
+        let download = |cut: usize, times: u32| {
+            for _ in 0..times {
+                fake.fault(Op::Media, Fault::TruncateBody(cut));
+            }
+            let mut received = Vec::new();
+            RangeReader::new(&client, &id, 100, 800)
+                .read_to_end(&mut received)
+                .map(|_| received)
+        };
+        // Each of these answers brings something, so none counts as a failure.
+        assert_eq!(download(10, 3 * attempts).unwrap(), bytes[100..900]);
+        assert_eq!(download(0, attempts - 1).unwrap(), bytes[100..900]);
+        let error = download(0, attempts).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("after {attempts} attempts")),
+            "{error}"
+        );
     }
 }

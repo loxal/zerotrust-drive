@@ -13,14 +13,15 @@ use clap::{Args, Subcommand};
 
 use crate::crypto::{KdfParams, KeyFile, StoreKey, StoredKeyFile, UnlockError, load_key_file};
 use crate::prompt::{self, PassphraseSource, SecretReader, TerminalReader};
-use crate::store::{self, NamespacePin};
+use crate::store::check::{DataCheck, Health};
+use crate::store::{Note, Store};
 
 use super::config::{
     self, ClientKind, Issuer, Paths, RemoteConfig, RemoteMode, RemoteName, RemoteProviderKind,
     SCOPE_DRIVE, SCOPE_YANDEX_APP_FOLDER, SCOPE_YANDEX_DISK, SealedToken,
 };
 use super::gc::{
-    self, DEFAULT_REPACK_MAX_BYTES, DEFAULT_REPACK_MIN_DEAD_PERCENT, GcOptions, GcReport, LocalHint,
+    self, DEFAULT_REPACK_MAX_BYTES, DEFAULT_REPACK_MIN_DEAD_PERCENT, GcOptions, GcReport,
 };
 use super::gdrive::{self, GoogleDrive, http_agent_for};
 use super::oauth::{self, Consent, Endpoints, OAuthClient, RefreshTokenSource};
@@ -41,12 +42,12 @@ use super::{RemoteError, ensure_private_dir, read_private_file};
 pub(crate) enum RemoteCommand {
     /// Authorize Google Drive access for a remote and choose its folder
     Auth(AuthArgs),
-    /// Upload the local head and every encrypted object it needs
+    /// Upload the newest local save and all encrypted data it needs
     Push(StoreArgs),
-    /// Fast-forward the local store to the remote head; an empty directory
+    /// Bring the local store up to the newest remote save; an empty directory
     /// becomes a new replica
     Pull(StoreArgs),
-    /// Compare the local and remote heads without changing either
+    /// Compare the newest local and remote saves without changing either
     Status(StoreArgs),
     /// Audit the remote copy against the local replica
     Verify(VerifyArgs),
@@ -239,11 +240,6 @@ pub(crate) struct GcArgs {
     #[arg(long)]
     pub(crate) confirm_no_active_writers: bool,
 
-    /// Also reclaim generations and root records strictly older than the newest
-    /// committed `OriginCheckpoint` (lagging replicas below it must re-bootstrap)
-    #[arg(long, alias = "prune-before-checkpoint")]
-    pub(crate) prune_pre_checkpoint: bool,
-
     /// Compact partially-live packs above `--repack-min-dead-percent` into new
     /// verified immutable packs before reclaiming the old packs
     #[arg(long)]
@@ -278,7 +274,6 @@ impl GcArgs {
         GcOptions {
             apply: self.apply,
             confirm_no_active_writers: self.confirm_no_active_writers,
-            prune_pre_checkpoint: self.prune_pre_checkpoint,
             repack: self.repack,
             repack_min_dead_percent: self.repack_min_dead_percent,
             repack_max_bytes: self.repack_max_bytes,
@@ -314,6 +309,16 @@ pub(crate) enum StoreKind {
 pub(crate) struct Summary {
     pub(crate) lines: Vec<String>,
     pub(crate) healthy: bool,
+}
+
+impl Summary {
+    fn add_data_check(&mut self, health: &Health) {
+        self.lines.push(format!("local data: {}", health.summary()));
+        if let Some(problem) = health.problem() {
+            self.lines.push(problem);
+            self.healthy = false;
+        }
+    }
 }
 
 /// Runs one `zdrive remote` command and returns the process exit status.
@@ -1032,12 +1037,14 @@ fn refuse_old_store_folder(drive: &GoogleDrive) -> Result<(), String> {
     if !marked(gdrive::STORE_MARKER)?.is_empty() {
         return Ok(());
     }
-    match marked(gdrive::OLD_STORE_MARKER)?.first() {
-        None => Ok(()),
-        Some(old) => Err(crate::upgrade::old_folder_advice(
-            &drive.describe_folder(old),
-        )),
+    for marker in gdrive::OLD_STORE_MARKERS {
+        if let Some(old) = marked(marker)?.first() {
+            return Err(crate::upgrade::old_folder_advice(
+                &drive.describe_folder(old),
+            ));
+        }
     }
+    Ok(())
 }
 
 /// What the folder of an encrypted remote holds, asked before the remote is
@@ -1393,16 +1400,16 @@ pub(crate) fn store_command(
     };
     let state_dir = replica_state(&paths, &name, &canonical)?;
     lock.revalidate()?;
-    let mut summary = execute(
-        action,
+    let target = Target {
         kind,
-        &remote,
         base,
-        &display,
-        &passphrase,
-        &state_dir,
-    )
-    .map_err(|error| error.to_string())?;
+        display: &display,
+        state_root: &paths.state,
+        state_dir: &state_dir,
+        accept_older_state: false,
+    };
+    let mut summary =
+        execute(action, &remote, &target, &passphrase).map_err(|error| error.to_string())?;
     summary.lines.insert(
         0,
         format!("remote {name}: {} -> {display}", config.folder_hint),
@@ -1497,17 +1504,16 @@ pub(crate) fn replica_state(
 /// this moment fail without effect.
 pub(crate) fn inspect_store(base: &Path, display: &str) -> Result<StoreKind, String> {
     crate::upgrade::ensure_current_store(base, display)?;
-    // A half-filled first pull holds objects but no head; the store guards
-    // below would misjudge it.
+    // The guards below would misjudge a first pull that is only half done.
     if sync::bootstrap_pending(base).map_err(|error| error.to_string())? {
         return Ok(StoreKind::PendingBootstrap);
     }
     crate::crypto::remove_staged_key_files(base)?;
     crate::fs::ensure_no_head_siblings(base).map_err(|error| error.to_string())?;
     crate::fs::ensure_controls_have_kdf(base)?;
-    let has_root = crate::fs::backing_entry_exists(&base.join(store::ROOT_FILE))
-        .map_err(|error| format!("inspect {}: {error}", store::ROOT_FILE))?;
-    Ok(if has_root {
+    let has_saves = crate::store::has_saves(base)
+        .map_err(|error| format!("cannot read the saves in {display}: {error}"))?;
+    Ok(if has_saves {
         StoreKind::Ready
     } else {
         StoreKind::Absent
@@ -1531,37 +1537,71 @@ fn admit(
     }
 }
 
-/// A local store that its passphrase opened and crash recovery finished.
+/// The local directory that a remote command works on.
+pub(crate) struct Target<'a> {
+    pub(crate) kind: StoreKind,
+    /// The anchored directory, and its real path for messages.
+    pub(crate) base: &'a Path,
+    pub(crate) display: &'a str,
+    /// Where zdrive keeps its state, and the part of this replica.
+    pub(crate) state_root: &'a Path,
+    pub(crate) state_dir: &'a Path,
+    pub(crate) accept_older_state: bool,
+}
+
+#[cfg(test)]
+impl<'a> Target<'a> {
+    /// `state` is the state directory of this replica.
+    pub(crate) fn for_test(base: &'a Path, state: &'a Path) -> Result<Self, RemoteError> {
+        Ok(Self {
+            kind: inspect_store(base, "store").map_err(RemoteError::Local)?,
+            base,
+            display: "store",
+            state_root: state.parent().unwrap(),
+            state_dir: state,
+            accept_older_state: false,
+        })
+    }
+}
+
+/// A local store that its passphrase opened and that passed every check.
 struct OpenedStore {
     key: StoreKey,
     /// Exact `_kdf.json` bytes that gave the key.
     kdf_bytes: Vec<u8>,
-    pin: NamespacePin,
+    store: Store,
+    note: Note,
 }
 
 impl OpenedStore {
-    fn open(base: &Path, display: &str, passphrase: &str) -> Result<Self, RemoteError> {
+    fn open(target: &Target<'_>, passphrase: &str) -> Result<Self, RemoteError> {
+        let Target { base, display, .. } = *target;
         let StoredKeyFile { file, bytes } = load_key_file(base)
             .map_err(RemoteError::Local)?
-            .ok_or_else(|| RemoteError::Local(format!("{display} has a root but no _kdf.json")))?;
+            .ok_or_else(|| RemoteError::Local(format!("{display} has saves but no _kdf.json")))?;
         let key = file.unlock(passphrase).map_err(|error| match error {
             UnlockError::WrongPassphrase => {
                 RemoteError::Auth(format!("wrong passphrase: it does not open {display}"))
             }
             UnlockError::Failed(message) => RemoteError::Local(message),
         })?;
-        let pin = NamespacePin::capture(base)?;
-        let objects = store::Objects {
-            base_path: base,
-            key: &key,
-            pin: &pin,
-        };
-        store::recover(objects, &mut store::Validation::default())?;
+        let note = Note::open(target.state_root, &key.store_id, base);
+        let (store, _) = Store::open_checked(base, &key, &note, target.accept_older_state)?;
         Ok(Self {
             key,
             kdf_bytes: bytes,
-            pin,
+            store,
+            note,
         })
+    }
+
+    /// Remembers the newest save after a download changed it.
+    fn note_newest(&self) -> Result<(), RemoteError> {
+        if let Some(newest) = self.store.saves().list()?.saves.last() {
+            self.note.write(newest);
+            self.note.sync();
+        }
+        Ok(())
     }
 }
 
@@ -1585,32 +1625,40 @@ pub(crate) fn unlock_remote(bytes: &[u8], passphrase: &str) -> Result<StoreKey, 
 /// Runs one admitted command with the drive-operation lock held.
 pub(crate) fn execute(
     action: Action,
-    kind: StoreKind,
     remote: &Remote<'_>,
-    base: &Path,
-    display: &str,
+    target: &Target<'_>,
     passphrase: &str,
-    state_dir: &Path,
 ) -> Result<Summary, RemoteError> {
-    if kind != StoreKind::Ready {
+    let display = target.display;
+    if target.kind != StoreKind::Ready {
         if action != Action::Pull {
             return Err(RemoteError::Local(format!("{display} holds no store")));
         }
-        return bootstrap(remote, base, display, passphrase, state_dir);
+        return bootstrap(remote, target, passphrase);
     }
-    let opened = OpenedStore::open(base, display, passphrase)?;
+    let opened = OpenedStore::open(target, passphrase)?;
     let local = LocalStore {
-        base,
         key: &opened.key,
         kdf_bytes: &opened.kdf_bytes,
-        pin: &opened.pin,
+        store: &opened.store,
         display,
     };
-    let mut state = RemoteState::open(state_dir, remote.folder_id)?;
+    let mut state = RemoteState::open(target.state_dir, remote.folder_id)?;
     Ok(match action {
         Action::Push => push_summary(&sync::push(remote, &local, &mut state)?, display),
-        Action::Pull => pull_summary(&sync::pull(remote, &local, &mut state)?, display),
-        Action::Status => status_summary(&sync::status(remote, &local, &mut state)?, display),
+        Action::Pull => {
+            let report = sync::pull(remote, &local, &mut state)?;
+            if report.outcome == PullOutcome::Advanced {
+                opened.note_newest()?;
+            }
+            pull_summary(&report, display)
+        }
+        Action::Status => {
+            let mut summary = status_summary(&sync::status(remote, &local, &mut state)?, display);
+            let check = DataCheck::open(target.state_root, &opened.key.store_id, target.base)?;
+            summary.add_data_check(&check.health());
+            summary
+        }
         Action::Verify { full } => verify_summary(&sync::verify(remote, &local, &state, full)?),
     })
 }
@@ -1619,14 +1667,13 @@ pub(crate) fn execute(
 /// remote head. The remote key material decides the key.
 fn bootstrap(
     remote: &Remote<'_>,
-    base: &Path,
-    display: &str,
+    target: &Target<'_>,
     passphrase: &str,
-    state_dir: &Path,
 ) -> Result<Summary, RemoteError> {
+    let Target { base, display, .. } = *target;
     let remote_key = sync::remote_key(remote)?;
     let key = unlock_remote(&remote_key.bytes, passphrase)?;
-    let mut state = RemoteState::open(state_dir, remote.folder_id)?;
+    let mut state = RemoteState::open(target.state_dir, remote.folder_id)?;
     let report = sync::bootstrap(remote, base, display, &key, &remote_key, &mut state)?;
     Ok(pull_summary(&report, display))
 }
@@ -1643,34 +1690,26 @@ pub(crate) fn size(bytes: u64) -> String {
     }
 }
 
-pub(crate) fn transfer(generations: usize, objects: usize, packs: usize, bytes: u64) -> String {
-    format!(
-        "{generations} generation(s), {objects} object(s) in {packs} pack(s), {}",
-        size(bytes)
-    )
+pub(crate) fn transfer(saves: usize, packs: usize, bytes: u64) -> String {
+    format!("{saves} save(s) in {packs} pack(s), {}", size(bytes))
 }
 
-fn generation(number: Option<u64>) -> String {
-    number.map_or_else(|| "none".to_string(), |number| number.to_string())
+fn number(save: Option<u64>) -> String {
+    save.map_or_else(|| "none".to_string(), |number| number.to_string())
 }
 
 pub(crate) fn push_summary(report: &PushReport, display: &str) -> Summary {
     let line = if report.up_to_date {
         format!(
-            "up to date: the remote already holds generation {}",
+            "up to date: the remote already holds save {}",
             report.number
         )
     } else {
         format!(
-            "pushed generation {} (remote was at {}): {}",
+            "pushed save {} (remote was at {}): {}",
             report.number,
-            generation(report.previous),
-            transfer(
-                report.generations,
-                report.objects,
-                report.packs,
-                report.bytes
-            )
+            number(report.previous),
+            transfer(report.saves, report.packs, report.bytes)
         )
     };
     Summary {
@@ -1682,29 +1721,24 @@ pub(crate) fn push_summary(report: &PushReport, display: &str) -> Summary {
 }
 
 pub(crate) fn pull_summary(report: &PullReport, display: &str) -> Summary {
-    let moved = transfer(
-        report.generations,
-        report.objects,
-        report.packs,
-        report.bytes,
-    );
+    let moved = format!("{} save(s), {}", report.saves, size(report.bytes));
     let line = match report.outcome {
         PullOutcome::Advanced => format!(
-            "pulled generation {} (local was at {}): {moved}",
+            "pulled save {} (local was at {}): {moved}",
             report.number,
-            generation(report.previous)
+            number(report.previous)
         ),
-        PullOutcome::UpToDate => format!("up to date at generation {}", report.number),
+        PullOutcome::UpToDate => format!("up to date at save {}", report.number),
         PullOutcome::LocalAhead => format!(
-            "local generation {} is ahead of the remote; a mounted drive uploads it by itself, otherwise `zdrive remote push` does",
+            "local save {} is ahead of the remote; a mounted drive uploads it by itself, otherwise `zdrive remote push` does",
             report.number
         ),
         PullOutcome::RemoteEmpty => {
-            "the remote holds no generation yet; a mounted drive uploads the local store by itself, otherwise `zdrive remote push` does"
+            "the remote holds no save yet; a mounted drive uploads the local store by itself, otherwise `zdrive remote push` does"
                 .to_string()
         }
         PullOutcome::Bootstrapped => format!(
-            "new replica at generation {}: {moved}; it can be mounted now",
+            "new replica at save {}: {moved}; it can be mounted now",
             report.number
         ),
     };
@@ -1720,22 +1754,22 @@ pub(crate) fn status_summary(report: &StatusReport, display: &str) -> Summary {
     let (relation, healthy) = match report.relation {
         Relation::NoRemoteStore => ("the remote folder holds no store; push creates it", true),
         Relation::DifferentStore => ("the remote folder holds a different store", false),
-        Relation::RemoteEmpty => ("the remote store holds no generation yet; push", true),
+        Relation::RemoteEmpty => ("the remote store holds no save yet; push", true),
         Relation::Equal => ("in sync", true),
         Relation::LocalAhead => ("local is ahead; push", true),
         Relation::RemoteAhead => ("remote is ahead; pull", true),
         Relation::Diverged => (
-            "DIVERGED: neither head descends from the other; nothing is merged automatically",
+            "DIVERGED: neither newest save builds on the other; nothing is merged automatically",
             false,
         ),
         Relation::Forked => (
-            "FORKED: the remote holds conflicting records for one generation",
+            "FORKED: the remote holds two different saves with one number",
             false,
         ),
     };
     let mut lines = vec![
-        format!("local generation: {}", report.local),
-        format!("remote generation: {}", generation(report.remote)),
+        format!("local save: {}", report.local),
+        format!("remote save: {}", number(report.remote)),
         format!("state: {relation}"),
         format!(
             "remote packs: {} ({})",
@@ -1745,7 +1779,7 @@ pub(crate) fn status_summary(report: &StatusReport, display: &str) -> Summary {
     ];
     if report.damaged > 0 {
         lines.push(format!(
-            "damaged packs: {} (ignored; the next push re-uploads their objects)",
+            "damaged packs: {} (ignored; the next push uploads their saves again)",
             report.damaged
         ));
     }
@@ -1763,8 +1797,9 @@ pub(crate) fn status_summary(report: &StatusReport, display: &str) -> Summary {
     }
     if let Some(synced) = &report.synced {
         lines.push(format!(
-            "last synced generation: {} (unix time {})",
-            synced.number, synced.unix_seconds
+            "last synced save: {} (unix time {})",
+            number(synced.number()),
+            synced.unix_seconds
         ));
     }
     lines.extend(report.key.line(display));
@@ -1773,17 +1808,15 @@ pub(crate) fn status_summary(report: &StatusReport, display: &str) -> Summary {
 
 pub(crate) fn verify_summary(report: &VerifyReport) -> Summary {
     let mut lines = vec![format!(
-        "remote generation {}: {}",
-        generation(report.number),
-        transfer(
-            report.generations,
-            report.objects,
-            report.packs,
-            report.bytes
-        )
+        "remote save {}: {}",
+        number(report.number),
+        transfer(report.saves, report.packs, report.bytes)
     )];
     if report.problems.is_empty() {
-        lines.push("verified: every object of the remote head is in an intact pack".to_string());
+        lines.push(
+            "verified: everything that the newest remote save needs is in an intact pack"
+                .to_string(),
+        );
     } else {
         lines.extend(
             report
@@ -1859,7 +1892,14 @@ pub(crate) fn gc_command(
         execute_gc(
             name.as_str(),
             &remote,
-            Some((base, &display, &state_dir)),
+            Some(&Target {
+                kind,
+                base,
+                display: &display,
+                state_root: &paths.state,
+                state_dir: &state_dir,
+                accept_older_state: false,
+            }),
             &remote_dir,
             &passphrase,
             options,
@@ -1893,29 +1933,25 @@ pub(crate) fn gc_command(
 pub(crate) fn execute_gc(
     remote_name: &str,
     remote: &Remote<'_>,
-    local_store: Option<(&Path, &str, &Path)>,
+    local: Option<&Target<'_>>,
     remote_dir: &Path,
     passphrase: &str,
     options: GcOptions,
 ) -> Result<Summary, RemoteError> {
     options.validate().map_err(RemoteError::Local)?;
-    let report = if let Some((base, display, state_dir)) = local_store {
-        let opened = OpenedStore::open(base, display, passphrase)?;
-        let mut replica_state = RemoteState::open(state_dir, remote.folder_id)?;
+    let report = if let Some(target) = local {
+        let opened = OpenedStore::open(target, passphrase)?;
+        let state = RemoteState::open(target.state_dir, remote.folder_id)?;
         gc::run(
             remote,
             &opened.key,
             remote_dir,
-            Some(LocalHint {
-                base,
-                pin: &opened.pin,
-            }),
-            Some(&mut replica_state),
+            Some((&opened.store, &state)),
             options,
         )?
     } else {
         let key = unlock_remote(&sync::remote_key(remote)?.bytes, passphrase)?;
-        gc::run(remote, &key, remote_dir, None, None, options)?
+        gc::run(remote, &key, remote_dir, None, options)?
     };
     Ok(gc_summary(remote_name, &report, options))
 }
@@ -1932,16 +1968,10 @@ pub(crate) fn gc_summary(remote_name: &str, report: &GcReport, options: GcOption
         report.observed_epoch
     ));
     lines.push(format!(
-        "head generation: {} (retained: {}..={}, {} generation(s), {} reachable object(s))",
-        generation(report.head_number),
-        generation(report.retained_floor_number),
-        generation(report.head_number),
-        report.retained_generations,
-        report.reachable_objects
+        "newest save: {} ({} save file(s) in use)",
+        number(report.head_number),
+        report.reachable_saves
     ));
-    if let Some(ckpt) = report.newest_checkpoint_number {
-        lines.push(format!("newest OriginCheckpoint: generation {ckpt}"));
-    }
     lines.push(format!(
         "packs: {} total ({}), {} fully-live ({}), {} partially-live ({}, {} dead), {} zero-live ({}), {} duplicate ({})",
         report.total_packs,
@@ -1966,17 +1996,13 @@ pub(crate) fn gc_summary(remote_name: &str, report: &GcReport, options: GcOption
     if report.active_leases > 0 {
         lines.push(format!("active writer leases: {}", report.active_leases));
     }
-    if !report.forked_generations.is_empty() {
-        let gens: Vec<String> = report
-            .forked_generations
-            .iter()
-            .map(u64::to_string)
-            .collect();
-        lines.push(format!("forked generations: {}", gens.join(", ")));
+    if !report.forked_saves.is_empty() {
+        let saves: Vec<String> = report.forked_saves.iter().map(u64::to_string).collect();
+        lines.push(format!("forked saves: {}", saves.join(", ")));
     }
-    if options.prune_pre_checkpoint {
+    if report.reclaimable_roots > 0 {
         lines.push(format!(
-            "pre-checkpoint root records reclaimable: {}",
+            "older root records reclaimable: {}",
             report.reclaimable_roots
         ));
     }
@@ -2027,9 +2053,6 @@ pub(crate) fn gc_summary(remote_name: &str, report: &GcReport, options: GcOption
             let mut cmd = format!(
                 "zdrive remote gc --remote {remote_name} --apply --confirm-no-active-writers"
             );
-            if options.prune_pre_checkpoint {
-                cmd.push_str(" --prune-pre-checkpoint");
-            }
             if options.repack {
                 cmd.push_str(" --repack");
             }

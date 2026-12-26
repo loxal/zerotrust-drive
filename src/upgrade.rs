@@ -13,10 +13,11 @@ use crate::fs::backing_entry_exists;
 use crate::remote::config::Paths;
 use crate::service::definition::{self, Definition, Instance};
 use crate::service::shell_word;
-use crate::store;
 
 /// Head of the formats before the root pointer.
 const OLD_INDEX_FILE: &str = "_index.age";
+/// Head of the formats 2 and 3.
+const OLD_ROOT_FILE: &str = "_root.age";
 
 /// A script of the release this binary belongs to.
 struct Script {
@@ -28,8 +29,8 @@ struct Script {
 
 const UPGRADE_STORE: Script = Script {
     name: "upgrade-store",
-    source: "746399119c922b3355d1878b40f6e0c58383641d62dae3fa2e542bdefd56f64c",
-    lock: "84370fff55c973f215bfb74047f86a8eacbd93d7731fffd12f0748531a1d1d95",
+    source: "aff030397ebd141b6d8e728135f9b46b938de67bbfe0bce36b001fb4c89db0dd",
+    lock: "e4eda625d0a8e8797dff90766169e0a0bae4f05a728ee58cc7769d105ce6f5d2",
 };
 
 const UPGRADE_SETTINGS: Script = Script {
@@ -71,6 +72,7 @@ pub(crate) enum OldStore {
     V0,
     V1,
     V2,
+    V3,
     /// A key file without any files, for example of an unfinished first pull.
     Empty,
 }
@@ -88,13 +90,18 @@ pub(crate) fn detect(base: &Path) -> Result<Option<OldStore>, String> {
     };
     let has_old_index = has(OLD_INDEX_FILE)?;
     let Some(key_file) = crate::crypto::read_key_file(base)? else {
-        return Ok((has_old_index && !has(store::ROOT_FILE)?).then_some(OldStore::V0));
+        return Ok((has_old_index && !has(OLD_ROOT_FILE)?).then_some(OldStore::V0));
     };
     match serde_json::from_slice(&key_file) {
-        Ok(KeyFileVersion { format_version: 1 }) => Ok(Some(if has(store::ROOT_FILE)? {
+        Ok(KeyFileVersion { format_version: 1 }) => Ok(Some(if has(OLD_ROOT_FILE)? {
             OldStore::V2
         } else if has_old_index {
             OldStore::V1
+        } else {
+            OldStore::Empty
+        })),
+        Ok(KeyFileVersion { format_version: 2 }) => Ok(Some(if has(OLD_ROOT_FILE)? {
+            OldStore::V3
         } else {
             OldStore::Empty
         })),
@@ -121,6 +128,7 @@ pub(crate) fn ensure_current_store(base: &Path, display: &str) -> Result<(), Str
         Some(OldStore::V0) => 0,
         Some(OldStore::V1) => 1,
         Some(OldStore::V2) => 2,
+        Some(OldStore::V3) => 3,
     };
     Err(format!(
         "{display} uses the old store format {version}, which this version cannot read. Nothing was changed.\n\
@@ -259,7 +267,7 @@ mod tests {
         std::fs::write(&kdf, key_file(1)).unwrap();
         assert_eq!(detect(base).unwrap(), Some(OldStore::V1));
         // A finished upgrade from v1 to v2 left the old index behind.
-        std::fs::write(base.join(store::ROOT_FILE), b"root").unwrap();
+        std::fs::write(base.join(OLD_ROOT_FILE), b"root").unwrap();
         assert_eq!(detect(base).unwrap(), Some(OldStore::V2));
         let error = ensure_current_store(base, "/my store").unwrap_err();
         assert!(
@@ -273,6 +281,8 @@ mod tests {
         assert_eq!(std::fs::read(base.join(OLD_INDEX_FILE)).unwrap(), b"index");
         assert_eq!(std::fs::read(&kdf).unwrap(), key_file(1).as_bytes());
 
+        std::fs::write(&kdf, key_file(2)).unwrap();
+        assert_eq!(detect(base).unwrap(), Some(OldStore::V3));
         std::fs::write(&kdf, key_file(crate::crypto::KEY_FILE_VERSION)).unwrap();
         assert_eq!(detect(base).unwrap(), None);
         std::fs::write(&kdf, key_file(crate::crypto::KEY_FILE_VERSION + 1)).unwrap();
@@ -280,10 +290,12 @@ mod tests {
         assert!(error.contains("upgrade zdrive"), "{error}");
 
         std::fs::remove_file(base.join(OLD_INDEX_FILE)).unwrap();
-        std::fs::remove_file(base.join(store::ROOT_FILE)).unwrap();
-        std::fs::write(&kdf, key_file(1)).unwrap();
-        let error = ensure_current_store(base, "/store").unwrap_err();
-        assert!(error.contains("Use an empty directory"), "{error}");
+        std::fs::remove_file(base.join(OLD_ROOT_FILE)).unwrap();
+        for version in [1, 2] {
+            std::fs::write(&kdf, key_file(version)).unwrap();
+            let error = ensure_current_store(base, "/store").unwrap_err();
+            assert!(error.contains("Use an empty directory"), "{error}");
+        }
     }
 
     /// The printed checksums are those of the files that a release ships.

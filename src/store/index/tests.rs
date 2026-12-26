@@ -1,39 +1,74 @@
 // SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
 
-use super::super::testing::{empty_index, file_entry, prepare_store, test_key, with_objects};
-use super::super::{MAX_INDEX_PAGE, ObjectWriteCounterGuard, content::INLINE_LIMIT, wire};
+use std::io;
+
+use super::super::content::INLINE_LIMIT;
+use super::super::dir::Dir;
+use super::super::saves::Saves;
+use super::super::testing::{empty_index, file_entry, test_key};
+use super::super::wire;
 use super::*;
-use std::path::{Path, PathBuf};
+use crate::remote::TestDir;
 
-fn store(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("zdrive-index-{label}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    prepare_store(&dir, &test_key());
-    dir
+/// Every write is one save with nothing but index pages.
+struct Pages {
+    _dir: TestDir,
+    saves: Saves,
+    map: PageMap,
+    root: Option<IndexRoot>,
+    last: u64,
 }
 
-fn write_index(
-    dir: &Path,
-    previous: Option<&PageMap>,
-    index: &FileIndex,
-) -> std::io::Result<(IndexRoot, PageMap)> {
-    with_objects(dir, &test_key(), |objects| {
-        write(
-            objects,
-            previous,
-            index,
-            &BTreeMap::new(),
-            ObjectDurability::Deferred,
-        )
-    })
+impl Pages {
+    fn new(label: &str) -> Self {
+        let dir = TestDir::new(label);
+        let saves = Saves::new(Dir::open(dir.path()).unwrap(), &test_key());
+        saves.list().unwrap();
+        Self {
+            _dir: dir,
+            saves,
+            map: PageMap::default(),
+            root: None,
+            last: 0,
+        }
+    }
+
+    fn try_write(
+        &mut self,
+        index: &FileIndex,
+        contents: &BTreeMap<u64, FileContent>,
+    ) -> io::Result<usize> {
+        let mut writer = self.saves.begin(self.last + 1)?;
+        let (root, changes) = self
+            .map
+            .write(&mut writer, index, contents, &HashSet::new())?;
+        let written = changes
+            .levels
+            .iter()
+            .flat_map(BTreeMap::values)
+            .flatten()
+            .count();
+        writer.finish(b"x").unwrap();
+        self.last += 1;
+        self.map.apply(changes);
+        self.root = Some(root);
+        Ok(written)
+    }
+
+    /// Writes the changes of `index`, compares the result with what a mount
+    /// reads, and returns the number of pages.
+    fn write(&mut self, index: &mut FileIndex) -> usize {
+        let written = self.try_write(index, &BTreeMap::new()).unwrap();
+        let (loaded, map) = load(&self.saves, self.root.as_ref().unwrap()).unwrap();
+        assert!(loaded == *index);
+        assert_eq!(map, self.map);
+        index.committed(BTreeMap::new());
+        written
+    }
 }
 
-fn load_index(dir: &Path, root: &IndexRoot) -> std::io::Result<(FileIndex, PageMap)> {
-    with_objects(dir, &test_key(), |objects| load(objects, root))
-}
-
-fn empty_file(name: String) -> InodeEntry {
-    file_entry(&name, &FileContent::Zeros, 0)
+fn empty_file(name: &str) -> InodeEntry {
+    file_entry(name, &FileContent::Zeros, 0)
 }
 
 fn directory(name: &str, parent: u64) -> InodeEntry {
@@ -41,14 +76,34 @@ fn directory(name: &str, parent: u64) -> InodeEntry {
         kind: InodeKind::Directory,
         perm: 0o755,
         parent,
-        ..empty_file(name.to_owned())
+        ..empty_file(name)
     }
 }
 
-fn error_text<T: std::fmt::Debug>(result: std::io::Result<T>) -> String {
+fn error_text<T: std::fmt::Debug>(result: io::Result<T>) -> String {
     let error = result.expect_err("the index must be refused");
-    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     error.to_string()
+}
+
+const REFERENCE: ObjectRef = ObjectRef {
+    save: SaveId {
+        number: 0x0102,
+        id: [0x11; 16],
+    },
+    offset: 0x0304,
+    len: 0x0506,
+};
+
+fn page<T: Wire>(level: u8, number: u64, entries: Vec<T>) -> Vec<u8> {
+    wire::to_bytes(&Page {
+        header: PageHeader {
+            version: FORMAT_VERSION,
+            level,
+            number,
+        },
+        entries,
+    })
 }
 
 /// One leaf page with the root directory, one directory and three files. The
@@ -57,10 +112,7 @@ fn error_text<T: std::fmt::Debug>(result: std::io::Result<T>) -> String {
 fn leaf_page_encoding_is_stable() {
     let stored = FileContent::Stored {
         levels: 2,
-        reference: ObjectRef {
-            id: [0x11; 16],
-            digest: [0x22; 32],
-        },
+        reference: REFERENCE,
     };
     let mut index = empty_index();
     index.create(directory("dir", 1));
@@ -74,47 +126,34 @@ fn leaf_page_encoding_is_stable() {
         &FileContent::Inline(Box::from(&b"abc"[..])),
         9,
     ));
-    index.create(empty_file("empty".to_owned()));
-    let page = Page {
-        header: PageHeader {
-            version: FORMAT_VERSION,
-            level: 0,
-            number: 0,
-        },
-        entries: index
-            .iter()
-            .map(|(inode, entry)| Record::new(inode as u8, entry, None))
-            .collect::<Vec<_>>(),
-    };
-    let bytes = wire::to_bytes(&page);
-    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    index.create(empty_file("empty"));
+    let records = index
+        .iter()
+        .map(|(inode, entry)| Record::new(inode as u8, entry, None))
+        .collect();
+    let bytes = page::<Record>(0, 0, records);
+    let hex = crate::remote::hex(&bytes);
     assert_eq!(hex, include_str!("leaf-page.hex").replace('\n', ""));
-    let IndexPage::Leaf(records) = IndexPage::parse(0, 0, &bytes).unwrap() else {
-        panic!("level 0 is a leaf");
-    };
-    assert_eq!(
-        FileIndex::build(6, records.into_iter().collect()).unwrap(),
-        index
-    );
+    let mut inodes = Inodes::default();
+    inodes.pages.insert(0, parse_leaf(0, &bytes).unwrap());
+    inodes.len = 5;
+    assert!(FileIndex::build(6, inodes).unwrap() == index);
 
-    for (level, number) in [(0, 1), (1, 0)] {
-        assert!(IndexPage::parse(level, number, &bytes).is_err());
-    }
+    assert!(parse_leaf(1, &bytes).is_err());
+    assert!(parse_entries::<Record>(1, 0, &bytes).is_err());
     for len in 0..bytes.len() {
-        assert!(IndexPage::parse(0, 0, &bytes[..len]).is_err(), "{len}");
+        assert!(parse_leaf(0, &bytes[..len]).is_err(), "{len}");
     }
     let mut longer = bytes.clone();
     longer.push(0);
-    assert!(IndexPage::parse(0, 0, &longer).is_err());
+    assert!(parse_leaf(0, &longer).is_err());
 }
 
 #[test]
 fn every_partial_write_equals_a_full_rebuild() {
-    let dir = store("partial");
+    let mut pages = Pages::new("index-partial");
     let mut index = empty_index();
-    let (root, mut pages) = write_index(&dir, None, &index).unwrap();
-    assert_eq!((root.levels, root.slots.len()), (0, 1));
-    index.committed(BTreeMap::new());
+    assert_eq!(pages.write(&mut index), 1);
 
     // A small deterministic generator picks the changes. The index grows over
     // several leaf pages and shrinks again.
@@ -126,9 +165,8 @@ fn every_partial_write_equals_a_full_rebuild() {
         random
     };
     for round in 0..40u64 {
-        let before = pages.clone();
         for step in 0..if round < 20 { 60 } else { 20 } {
-            index.create(empty_file(format!("file-{round}-{step}")));
+            index.create(empty_file(&format!("file-{round}-{step}")));
         }
         let live: Vec<u64> = index.iter().map(|(inode, _)| inode).skip(1).collect();
         for _ in 0..if round < 20 { 10 } else { 70 } {
@@ -142,44 +180,21 @@ fn every_partial_write_equals_a_full_rebuild() {
                 _ => drop(index.remove(inode)),
             }
         }
-        let (root, written) = write_index(&dir, Some(&pages), &index).unwrap();
-        let (loaded, loaded_pages) = load_index(&dir, &root).unwrap();
-        assert_eq!(loaded, index, "round {round}");
-        assert_eq!(loaded_pages, written, "round {round}");
-
-        // Following the change must lead to the same map in both directions.
-        let mut forward = before.clone();
-        let mut backward = written.clone();
-        with_objects(&dir, &test_key(), |objects| {
-            forward.follow(objects, &root, &mut |_| Ok(()))?;
-            let old = IndexRoot {
-                next_inode: 2,
-                levels: (before.levels.len() - 1) as u8,
-                slots: slots_of(before.levels.last().unwrap().iter()),
-            };
-            backward.follow(objects, &old, &mut |_| Ok(()))
-        })
-        .unwrap();
-        assert_eq!(forward, written, "round {round}");
-        assert_eq!(backward, before, "round {round}");
-        pages = written;
-        index.committed(BTreeMap::new());
+        index.assert_consistent();
+        pages.write(&mut index);
     }
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn the_page_tree_grows_and_shrinks_with_the_highest_inode() {
-    let dir = store("height");
+    let mut pages = Pages::new("index-height");
     let mut index = empty_index();
-    let (_, flat) = write_index(&dir, None, &index).unwrap();
-    index.committed(BTreeMap::new());
+    pages.write(&mut index);
 
     // The first inode of the first page that a single level cannot reach, and
     // the first one that needs a third level.
     let second_level = PAGE_FANOUT * INODES_PER_PAGE;
     let third_level = PAGE_FANOUT * second_level;
-    let mut maps = vec![flat];
     for (inode, height) in [
         (second_level - 1, 1),
         (second_level, 2),
@@ -187,13 +202,9 @@ fn the_page_tree_grows_and_shrinks_with_the_highest_inode() {
         (third_level, 3),
     ] {
         index.next_inode = inode;
-        assert_eq!(index.create(empty_file(format!("file-{inode}"))), inode);
-        let (root, pages) = write_index(&dir, maps.last(), &index).unwrap();
-        assert_eq!(pages.levels.len(), height, "inode {inode}");
-        let (loaded, loaded_pages) = load_index(&dir, &root).unwrap();
-        assert_eq!((&loaded, &loaded_pages), (&index, &pages));
-        index.committed(BTreeMap::new());
-        maps.push(pages);
+        assert_eq!(index.create(empty_file(&format!("file-{inode}"))), inode);
+        pages.write(&mut index);
+        assert_eq!(pages.map.levels.len(), height, "inode {inode}");
     }
     for (inode, height) in [
         (third_level, 2),
@@ -202,38 +213,21 @@ fn the_page_tree_grows_and_shrinks_with_the_highest_inode() {
         (second_level - 1, 1),
     ] {
         index.remove(inode).unwrap();
-        let (root, pages) = write_index(&dir, maps.last(), &index).unwrap();
-        assert_eq!(pages.levels.len(), height, "inode {inode}");
-        let (loaded, loaded_pages) = load_index(&dir, &root).unwrap();
-        assert_eq!((&loaded, &loaded_pages), (&index, &pages));
-        let mut followed = maps[4].clone();
-        with_objects(&dir, &test_key(), |objects| {
-            followed.follow(objects, &root, &mut |_| Ok(()))
-        })
-        .unwrap();
-        assert_eq!(followed, pages, "inode {inode}");
-        index.committed(BTreeMap::new());
-        maps.push(pages);
+        pages.write(&mut index);
+        assert_eq!(pages.map.levels.len(), height, "inode {inode}");
     }
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn a_small_change_in_a_large_index_writes_one_page_per_level() {
-    let dir = store("small-change");
+    let mut pages = Pages::new("index-small-change");
     let mut index = empty_index();
     for number in 0..PAGE_FANOUT * INODES_PER_PAGE + 10 {
-        index.create(empty_file(format!("file-{number}")));
+        index.create(empty_file(&format!("file-{number}")));
     }
-    let (_, pages) = write_index(&dir, None, &index).unwrap();
-    index.committed(BTreeMap::new());
+    pages.write(&mut index);
     index.get_mut(5000).unwrap().mtime_ns = 7;
-    let counter = ObjectWriteCounterGuard::start();
-    let (root, _) = write_index(&dir, Some(&pages), &index).unwrap();
-    assert_eq!(counter.snapshot().index, 2);
-    drop(counter);
-    assert_eq!(load_index(&dir, &root).unwrap().0, index);
-    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(pages.write(&mut index), 2);
 }
 
 #[test]
@@ -241,23 +235,23 @@ fn stored_records_must_form_one_directory_tree() {
     let mut index = empty_index();
     index.create(directory("a", 1));
     index.create(directory("b", 2));
-    index.create(empty_file("file".to_owned()));
+    index.create(empty_file("file"));
     let build = |change: &dyn Fn(&mut BTreeMap<u64, InodeEntry>)| {
-        let mut inodes = index.inodes.clone();
-        change(&mut inodes);
+        let mut entries = index
+            .iter()
+            .map(|(inode, entry)| (inode, entry.clone()))
+            .collect();
+        change(&mut entries);
+        let mut inodes = Inodes::default();
+        for (inode, entry) in entries {
+            inodes.insert(inode, entry);
+        }
         FileIndex::build(index.next_inode, inodes)
     };
-    assert_eq!(build(&|_| ()).unwrap(), index);
+    assert!(build(&|_| ()).unwrap() == index);
 
-    let stored = FileContent::Stored {
-        levels: 0,
-        reference: ObjectRef {
-            id: [1; 16],
-            digest: [2; 32],
-        },
-    };
     type Change<'a> = &'a dyn Fn(&mut BTreeMap<u64, InodeEntry>);
-    let cases: [(&str, Change<'_>); 8] = [
+    let cases: [(&str, Change<'_>); 7] = [
         ("missing root inode", &|inodes| drop(inodes.remove(&1))),
         ("missing parent 9", &|inodes| {
             inodes.get_mut(&4).unwrap().parent = 9;
@@ -266,7 +260,7 @@ fn stored_records_must_form_one_directory_tree() {
             inodes.get_mut(&3).unwrap().parent = 4;
         }),
         ("duplicate child name", &|inodes| {
-            inodes.get_mut(&4).unwrap().name = "a".to_owned();
+            inodes.get_mut(&4).unwrap().name = "a".into();
         }),
         ("directory cycle", &|inodes| {
             inodes.get_mut(&2).unwrap().parent = 3;
@@ -276,23 +270,13 @@ fn stored_records_must_form_one_directory_tree() {
             inodes.insert(
                 5,
                 InodeEntry {
-                    name: "b".to_owned(),
+                    name: "b".into(),
                     ..entry
                 },
             );
         }),
-        ("shares its contents", &|inodes| {
-            let entry = inodes.get_mut(&4).unwrap();
-            entry.content = stored.clone();
-            entry.size = 1;
-            let copy = InodeEntry {
-                parent: 2,
-                ..entry.clone()
-            };
-            inodes.insert(3, copy);
-        }),
         ("name", &|inodes| {
-            inodes.get_mut(&4).unwrap().name = "x/y".to_owned();
+            inodes.get_mut(&4).unwrap().name = "x/y".into();
         }),
     ];
     for (expected, change) in cases {
@@ -302,27 +286,18 @@ fn stored_records_must_form_one_directory_tree() {
 }
 
 #[test]
-fn a_commit_refuses_an_index_that_cannot_be_loaded_again() {
-    let dir = store("refusals");
+fn a_save_refuses_an_index_that_cannot_be_loaded_again() {
+    let mut pages = Pages::new("index-refusals");
     let mut index = empty_index();
     index.create(directory("a", 1));
     index.create(directory("b", 2));
-    index.create(empty_file("file".to_owned()));
-    let (_, pages) = write_index(&dir, None, &index).unwrap();
-    index.committed(BTreeMap::new());
+    index.create(empty_file("file"));
+    pages.write(&mut index);
 
-    let refused = |change: &dyn Fn(&mut FileIndex), contents: &BTreeMap<u64, FileContent>| {
+    let mut refused = |change: &dyn Fn(&mut FileIndex), contents: &BTreeMap<u64, FileContent>| {
         let mut changed = index.clone();
         change(&mut changed);
-        error_text(with_objects(&dir, &test_key(), |objects| {
-            write(
-                objects,
-                Some(&pages),
-                &changed,
-                contents,
-                ObjectDurability::Deferred,
-            )
-        }))
+        error_text(pages.try_write(&changed, contents))
     };
     let none = BTreeMap::new();
     let inline = |inode| BTreeMap::from([(inode, FileContent::Inline(Box::from(&b"abc"[..])))]);
@@ -339,7 +314,7 @@ fn a_commit_refuses_an_index_that_cannot_be_loaded_again() {
             "not listed in its parent",
             refused(
                 &|index| {
-                    index.create(empty_file("file".to_owned()));
+                    index.create(empty_file("file"));
                 },
                 &none,
             )
@@ -361,58 +336,35 @@ fn a_commit_refuses_an_index_that_cannot_be_loaded_again() {
     ] {
         assert!(error.contains(expected), "{expected}: {error}");
     }
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn malformed_pages_and_roots_are_refused() {
-    let reference = ObjectRef {
-        id: [1; 16],
-        digest: [2; 32],
-    };
     let slot = |slot| Slot {
         slot,
-        child: reference,
+        child: REFERENCE,
     };
-    let page = |number, entries: Vec<Slot>| {
-        wire::to_bytes(&Page {
-            header: PageHeader {
-                version: FORMAT_VERSION,
-                level: 1,
-                number,
-            },
-            entries,
-        })
-    };
-    assert!(IndexPage::parse(1, 2, &page(2, vec![slot(0), slot(255)])).is_ok());
-    for (number, entries) in [
-        (2, vec![]),
-        (2, vec![slot(1), slot(1)]),
-        (2, vec![slot(2), slot(1)]),
-        (u64::MAX, vec![slot(1)]),
+    for (entries, valid) in [
+        (vec![slot(0), slot(255)], true),
+        (vec![], false),
+        (vec![slot(1), slot(1)], false),
+        (vec![slot(2), slot(1)], false),
     ] {
-        assert!(IndexPage::parse(1, number, &page(number, entries)).is_err());
+        let entries: Vec<Slot> = parse_entries(1, 2, &page(1, 2, entries)).unwrap();
+        assert_eq!(check_slots(&entries).is_ok(), valid);
     }
 
-    let record = |slot| Record::new(slot, &empty_file("file".to_owned()), None);
-    let leaf = |entries: Vec<Record>| {
-        wire::to_bytes(&Page {
-            header: PageHeader {
-                version: FORMAT_VERSION,
-                level: 0,
-                number: 1,
-            },
-            entries,
-        })
-    };
-    assert!(IndexPage::parse(0, 1, &leaf(vec![record(0), record(127)])).is_ok());
-    for entries in [
-        vec![],
-        vec![record(1), record(1)],
-        vec![record(2), record(1)],
-        vec![record(128)],
+    let record = |slot| Record::new(slot, &empty_file("file"), None);
+    for (number, records, valid) in [
+        (1, vec![record(0), record(127)], true),
+        (1, vec![], false),
+        (1, vec![record(1), record(1)], false),
+        (1, vec![record(2), record(1)], false),
+        (1, vec![record(128)], false),
+        (u64::MAX, vec![record(1)], false),
     ] {
-        assert!(IndexPage::parse(0, 1, &leaf(entries)).is_err());
+        let result = parse_leaf(number, &page(0, number, records));
+        assert_eq!(result.is_ok(), valid);
     }
 
     let root = |next_inode, levels, slots| IndexRoot {
@@ -433,30 +385,13 @@ fn malformed_pages_and_roots_are_refused() {
     }
 }
 
+/// The largest index page must fit into one object, whatever the names are.
 #[test]
-fn a_full_page_of_the_largest_records_fits_its_object() {
+fn a_page_of_the_largest_records_is_far_below_the_object_limit() {
     let content = FileContent::Inline(vec![0xff; INLINE_LIMIT].into_boxed_slice());
-    let entry = InodeEntry {
-        size: u64::MAX,
-        perm: u16::MAX,
-        uid: u32::MAX,
-        gid: u32::MAX,
-        atime_ns: i64::MIN,
-        mtime_ns: i64::MIN,
-        ctime_ns: i64::MIN,
-        parent: u64::MAX,
-        ..file_entry(&"n".repeat(MAX_NAME_LEN), &content, 0)
-    };
-    let page = Page {
-        header: PageHeader {
-            version: FORMAT_VERSION,
-            level: 0,
-            number: u64::MAX,
-        },
-        entries: (0..INODES_PER_PAGE)
-            .map(|slot| Record::new(slot as u8, &entry, None))
-            .collect::<Vec<_>>(),
-    };
-    let len = wire::to_bytes(&page).len() as u64;
-    assert!(len <= MAX_INDEX_PAGE, "{len}");
+    let entry = file_entry(&"n".repeat(MAX_NAME_LEN), &content, INLINE_LIMIT as u64);
+    let records = (0..INODES_PER_PAGE)
+        .map(|slot| Record::new(slot as u8, &entry, None))
+        .collect();
+    assert!(page::<Record>(0, u64::MAX, records).len() < 1 << 20);
 }

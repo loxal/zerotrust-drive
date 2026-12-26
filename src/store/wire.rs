@@ -6,10 +6,11 @@
 //! its value, and a list or byte string starts with a `u32` count. Every
 //! record has exactly one valid encoding: unknown tags, trailing bytes and
 //! counts larger than the remaining input are errors. See
-//! `docs/store-format-v3.md`.
+//! `docs/store-format-v4.md`.
+
+use std::sync::Arc;
 
 use super::io_invalid;
-use crate::crypto::RecoveryFingerprint;
 
 /// Smallest number of bytes any list element occupies. It bounds how much a
 /// forged count can make a decoder allocate.
@@ -122,7 +123,7 @@ impl Wire for bool {
     }
 }
 
-impl Wire for String {
+impl Wire for Arc<str> {
     const MIN_LEN: usize = u32::MIN_LEN;
     fn encode(&self, out: &mut Vec<u8>) {
         encode_count(self.len(), out);
@@ -131,7 +132,7 @@ impl Wire for String {
     fn decode(input: &mut Reader<'_>) -> std::io::Result<Self> {
         let len = input.count(1)?;
         str::from_utf8(input.take(len)?)
-            .map(str::to_owned)
+            .map(Self::from)
             .map_err(|_| io_invalid("metadata record has text that is not UTF-8"))
     }
 }
@@ -192,11 +193,6 @@ macro_rules! wire_struct {
 
 pub(crate) use wire_struct;
 
-wire_struct!(RecoveryFingerprint {
-    len: u64,
-    digest: [u8; 32],
-});
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,7 +201,7 @@ mod tests {
     struct Sample {
         number: u64,
         time: i64,
-        name: String,
+        name: Vec<u8>,
         parent: Option<[u8; 4]>,
         list: Vec<u16>,
     }
@@ -213,7 +209,7 @@ mod tests {
     wire_struct!(Sample {
         number: u64,
         time: i64,
-        name: String,
+        name: Vec<u8>,
         parent: Option<[u8; 4]>,
         list: Vec<u16>,
     });
@@ -222,7 +218,7 @@ mod tests {
         Sample {
             number: 0x0102_0304_0506_0708,
             time: -2,
-            name: "ä".to_owned(),
+            name: "ä".into(),
             parent: Some([9; 4]),
             list: vec![1, 0x0203],
         }
@@ -252,9 +248,9 @@ mod tests {
     }
 
     #[test]
-    fn forged_tags_text_and_counts_are_refused() {
+    fn forged_tags_and_counts_are_refused() {
         assert!(from_bytes::<Option<u8>>(&[2, 0]).is_err());
-        assert!(from_bytes::<String>(&[1, 0, 0, 0, 0xff]).is_err());
+        assert!(from_bytes::<bool>(&[2]).is_err());
         // A count that would allocate gigabytes fails before any allocation.
         assert!(from_bytes::<Vec<u64>>(&[0xff, 0xff, 0xff, 0xff, 1]).is_err());
         assert!(from_bytes::<Vec<u64>>(&[2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]).is_err());

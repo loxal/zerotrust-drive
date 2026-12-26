@@ -1,120 +1,82 @@
 // SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
 
-//! Which objects an object refers to. Garbage collection and remotes walk a
-//! store with this, one object at a time.
+//! Which parts of which save files the current state of a drive needs.
 
-use super::content::TreeNode;
-use super::index::{IndexPage, claimed_position};
-use super::{
-    FileContent, Generation, ObjectKind, ObjectRef, io_invalid, object_name, parse_generation,
-};
-use crate::crypto::StoreKey;
+use std::collections::HashMap;
+use std::io;
 
-/// What an object has to be, as the object that refers to it says.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum NodeKind {
-    Data,
-    Tree { level: u8 },
-    Index { level: u8, number: u64 },
-    Generation,
+use super::history::HistoryReader;
+use super::index::FileIndex;
+use super::saves::{ObjectRef, SaveId, Saves, two_writers};
+use super::{Objects, Saved, content, io_invalid};
+
+/// What the current state needs from one save file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Use {
+    /// The plaintext must be at least this long.
+    pub(crate) end: u64,
+    /// Bytes of all objects in use.
+    pub(crate) live: u64,
 }
 
-pub(crate) type Children = Vec<(ObjectRef, NodeKind)>;
+/// Every save file that a state needs, including its own.
+#[derive(Debug, Default)]
+pub(crate) struct Usage(HashMap<SaveId, Use>);
 
-impl NodeKind {
-    pub(super) fn object_kind(self) -> ObjectKind {
-        match self {
-            Self::Data => ObjectKind::Data,
-            Self::Tree { .. } => ObjectKind::Tree,
-            Self::Index { .. } => ObjectKind::Index,
-            Self::Generation => ObjectKind::Generation,
+impl Usage {
+    /// Follows every reference of `saved` except to the data itself, which has
+    /// none.
+    pub(crate) fn of(objects: &dyn Objects, saved: &Saved, index: &FileIndex) -> io::Result<Self> {
+        let mut usage = Self::default();
+        usage.0.insert(saved.save, Use::default());
+        let mut add = |reference: ObjectRef| {
+            let part = usage.0.entry(reference.save).or_default();
+            part.end = part.end.max(reference.end());
+            part.live += u64::from(reference.len);
+            Ok(())
+        };
+        saved.history.visit(objects, saved.save.number, &mut add)?;
+        saved.pages.visit(&mut add)?;
+        let mut contents = index
+            .iter()
+            .filter_map(|(_, entry)| Some(entry.content.object()?.1.save));
+        objects.will_need(&mut contents)?;
+        for (inode, entry) in index.iter() {
+            content::visit(objects, &entry.content, entry.size, &mut add).map_err(|error| {
+                // Other errors say nothing about the file.
+                if error.kind() != io::ErrorKind::InvalidData {
+                    return error;
+                }
+                io_invalid(format!("index file inode {inode}: {error}"))
+            })?;
         }
+        Ok(usage)
     }
 
-    /// The kind an object without a known parent claims to be.
-    pub(super) fn of_orphan(kind: ObjectKind, plaintext: &[u8]) -> std::io::Result<Self> {
-        Ok(match kind {
-            ObjectKind::Data => Self::Data,
-            ObjectKind::Tree => Self::Tree {
-                level: TreeNode::claimed_level(plaintext)?,
-            },
-            ObjectKind::Index => {
-                let (level, number) = claimed_position(plaintext)?;
-                Self::Index { level, number }
-            }
-            ObjectKind::Generation => Self::Generation,
-        })
+    pub(crate) fn get(&self, save: &SaveId) -> Option<Use> {
+        self.0.get(save).copied()
     }
 
-    /// Checks a decrypted object and returns what it refers to. Of a
-    /// generation those are its index pages, not the generations before it.
-    pub(super) fn children(
-        self,
-        key: &StoreKey,
-        reference: ObjectRef,
-        plaintext: &[u8],
-    ) -> std::io::Result<Children> {
-        match self {
-            Self::Data => Ok(Vec::new()),
-            Self::Tree { level } => {
-                let node = TreeNode::parse(level, plaintext)?;
-                let kind = match level {
-                    1 => Self::Data,
-                    _ => Self::Tree { level: level - 1 },
-                };
-                Ok(node
-                    .slots
-                    .into_iter()
-                    .map(|slot| (slot.child, kind))
-                    .collect())
+    /// In ascending order.
+    pub(crate) fn saves(&self) -> Vec<SaveId> {
+        let mut saves: Vec<_> = self.0.keys().copied().collect();
+        saves.sort_unstable();
+        saves
+    }
+
+    /// Checks that every file is there and long enough, and that `history`
+    /// knows it. Contents are not read.
+    pub(crate) fn check(&self, saves: &Saves, history: &mut HistoryReader<'_>) -> io::Result<()> {
+        for save in self.saves() {
+            if !history.includes(&save)? {
+                return Err(two_writers(&save));
             }
-            Self::Index { level, number } => match IndexPage::parse(level, number, plaintext)? {
-                IndexPage::Leaf(records) => Ok(records
-                    .iter()
-                    .filter_map(|(_, entry)| content_node(&entry.content))
-                    .collect()),
-                IndexPage::Branch(pages) => Ok(pages
-                    .into_iter()
-                    .map(|(number, page)| {
-                        let level = level - 1;
-                        (page, Self::Index { level, number })
-                    })
-                    .collect()),
-            },
-            Self::Generation => {
-                let generation = parse_generation(key, reference, plaintext)?;
-                Ok(index_pages(&generation))
+            if saves.plain_len(&save)? < self.0[&save].end {
+                return Err(io_invalid(format!(
+                    "save {save} is damaged: it is shorter than the drive needs"
+                )));
             }
         }
+        Ok(())
     }
-}
-
-/// The object that holds a file, if it has one.
-pub(super) fn content_node(content: &FileContent) -> Option<(ObjectRef, NodeKind)> {
-    let (level, reference) = content.object()?;
-    let kind = match level {
-        0 => NodeKind::Data,
-        _ => NodeKind::Tree { level },
-    };
-    Some((reference, kind))
-}
-
-pub(super) fn index_pages(generation: &Generation) -> Children {
-    let (level, pages) = generation.index.pages();
-    pages
-        .map(|(number, page)| (page, NodeKind::Index { level, number }))
-        .collect()
-}
-
-/// An object as it is stored: checks its digest and encryption, and returns
-/// what it refers to.
-pub(crate) fn decode_children(
-    key: &StoreKey,
-    reference: ObjectRef,
-    kind: NodeKind,
-    ciphertext: &[u8],
-) -> std::io::Result<Children> {
-    let plaintext = super::decrypt_object_bytes(key, kind.object_kind(), &reference, ciphertext)?;
-    kind.children(key, reference, &plaintext)
-        .map_err(|error| io_invalid(format!("object {}: {error}", object_name(&reference.id))))
 }

@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
 
+use super::super::Store;
 use super::super::testing::{TestStore, open_note, test_key};
 use super::*;
 use crate::remote::TestDir;
@@ -115,6 +116,30 @@ fn missing_newest_saves_are_noticed() {
     fs::rename(&hidden[0].1, &hidden[0].0).unwrap();
     let error = store.mount_with(true).unwrap_err().to_string();
     assert!(error.contains("Two computers"), "{error}");
+}
+
+/// A sync program may deliver the key file first. The computer must not take
+/// the store for a new one then.
+#[test]
+fn only_the_computer_that_created_a_store_may_make_its_first_save() {
+    let mut store = TestStore::new("note-first-save");
+    store.mount().unwrap();
+    assert!(store.state.is_none());
+
+    let elsewhere = TestDir::new("note-first-save-elsewhere");
+    fs::create_dir(elsewhere.path().join("store")).unwrap();
+    let base = store.base();
+    let open = |accept| {
+        let note = open_note(elsewhere.path());
+        Store::open_checked(&base, &test_key(), &note, accept)
+    };
+    for accept in [false, true] {
+        let error = open(accept).unwrap_err().to_string();
+        assert!(error.contains("a key file but no saves"), "{error}");
+    }
+    let save = store.save();
+    let (_, state) = open(false).unwrap();
+    assert_eq!(state.unwrap().saved.save, save);
 }
 
 #[test]

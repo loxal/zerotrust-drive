@@ -4,7 +4,7 @@
 //! a real `push` or `pull` against the fake server, which withholds the
 //! answer to one request at a chosen checkpoint, and the parent kills the
 //! child there. A new replica must then see exactly the old or the new
-//! generation, and the next command must finish what the killed one began
+//! save, and the next command must finish what the killed one began
 //! without duplicating anything on the remote.
 
 use std::collections::BTreeMap;
@@ -13,18 +13,17 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use super::cli::{Action, StoreKind, execute, inspect_store};
+use super::cli::{Action, StoreKind, Target, execute, inspect_store};
 use super::fake::{FakeDrive, Hold, Op, REFRESH_TOKEN};
 use super::gdrive::GoogleDrive;
 use super::oauth::{Endpoints, RefreshTokenSource, test_client};
 use super::sync::Remote;
-use super::sync::tests::{
-    Env, PASSPHRASE, Store, content, damaged_evidence, object_files, quiet, tear,
-};
+use super::sync::tests::{Env, PASSPHRASE, Store, content, quiet};
 use super::{RemoteError, TestDir};
 use crate::crypto::StoreKey;
 use crate::fault::{DurabilityCheckpoint, DurabilityEvent, FaultInjectionGuard};
-use crate::store::replica::{INSTALL_CONTEXT, SYNC_INSTALLED_CONTEXT};
+use crate::store::STORE_DIR;
+use crate::store::testing::names;
 
 const CHILD: &str = "ZDRIVE_CRASH_CHILD";
 /// The upload sizes of [`Env::resumable`].
@@ -58,8 +57,10 @@ fn crash_child() {
             panic!("malformed checkpoint spec {checkpoint:?}");
         };
         let event = match event {
+            "Write" => DurabilityEvent::Write,
             "FileSync" => DurabilityEvent::FileSync,
-            "DirectorySync" => DurabilityEvent::DirectorySync,
+            "Rename" => DurabilityEvent::Rename,
+            "Cleanup" => DurabilityEvent::Cleanup,
             other => panic!("unsupported checkpoint event {other}"),
         };
         FaultInjectionGuard::kill_at_matching(
@@ -88,17 +89,8 @@ fn crash_child() {
         "pull" => Action::Pull,
         other => panic!("unknown action {other}"),
     };
-    let store = Path::new(store);
-    let kind = inspect_store(store, "store").expect("inspect store");
-    let result = execute(
-        action,
-        kind,
-        &remote,
-        store,
-        "store",
-        PASSPHRASE,
-        Path::new(state),
-    );
+    let target = Target::for_test(Path::new(store), Path::new(state)).expect("inspect store");
+    let result = execute(action, &remote, &target, PASSPHRASE);
     eprintln!("the crash child was never held and finished with {result:?}");
     std::process::exit(3);
 }
@@ -206,17 +198,8 @@ fn kill_at_checkpoint(
 }
 
 fn command(env: &Env, action: Action, base: &Path, state: &Path) -> Result<(), RemoteError> {
-    let kind = inspect_store(base, "store").map_err(RemoteError::Local)?;
-    execute(
-        action,
-        kind,
-        &env.remote(),
-        base,
-        "store",
-        PASSPHRASE,
-        state,
-    )
-    .map(drop)
+    let target = Target::for_test(base, state)?;
+    execute(action, &env.remote(), &target, PASSPHRASE).map(drop)
 }
 
 /// What a new replica authenticates from the remote.
@@ -226,10 +209,10 @@ fn fresh_pull(env: &Env, key: &StoreKey) -> (u64, Files) {
     std::fs::create_dir_all(&base).unwrap();
     command(env, Action::Pull, &base, &dir.path().join("state")).unwrap();
     let replica = Store::open(dir, key);
-    (replica.head.number(), replica.contents())
+    (replica.head.number, replica.contents())
 }
 
-/// An origin whose first generation is on the remote and whose second is
+/// An origin whose first save is on the remote and whose second is
 /// committed locally only, with a new file of `extra` bytes.
 struct OneAhead {
     origin: Store,
@@ -242,13 +225,13 @@ impl OneAhead {
         let mut origin = Store::origin(label);
         let state = origin.dir.path().join("cli-state");
         command(env, Action::Push, &origin.base, &state).unwrap();
-        let old = (origin.head.number(), origin.contents());
+        let old = (origin.head.number, origin.contents());
         origin.write("c.bin", content(3, extra));
         Self { origin, state, old }
     }
 
-    fn new_generation(&self) -> (u64, Files) {
-        (self.origin.head.number(), self.origin.contents())
+    fn new_save(&self) -> (u64, Files) {
+        (self.origin.head.number, self.origin.contents())
     }
 }
 
@@ -264,7 +247,7 @@ fn push_killed_at(env: &Env, resumable: bool, extra: usize, hold: Hold, root_com
         hold,
     );
     let expected = if root_committed {
-        ahead.new_generation()
+        ahead.new_save()
     } else {
         ahead.old.clone()
     };
@@ -277,11 +260,11 @@ fn push_killed_at(env: &Env, resumable: bool, extra: usize, hold: Hold, root_com
     command(env, Action::Push, &ahead.origin.base, &ahead.state).unwrap();
     assert_eq!(
         fresh_pull(env, &ahead.origin.key),
-        ahead.new_generation(),
+        ahead.new_save(),
         "after the resumed push"
     );
-    assert_eq!(env.named(".zpk").len(), 2, "one pack per generation");
-    assert_eq!(env.named(".zr").len(), 2, "one root record per generation");
+    assert_eq!(env.named(".zpk").len(), 2, "one pack per save");
+    assert_eq!(env.named(".zr").len(), 2, "one root record per save");
 }
 
 fn hold(op: Op, suffix: &'static str, skip: usize, commit: bool) -> Hold {
@@ -327,14 +310,14 @@ fn a_push_killed_mid_upload_resumes_its_persisted_session() {
         hold(Op::Chunk, ".zpk", 1, false),
         false,
     );
-    // One session per pack, the first generation's and the killed push's:
+    // One session per pack, the first save's and the killed push's:
     // the resumed push continues the latter instead of starting another.
     assert_eq!(env.fake.count(Op::StartSession), 2);
     assert!(env.fake.count(Op::QuerySession) > 0);
 }
 
 #[test]
-fn a_push_killed_before_its_root_record_exists_keeps_the_old_generation() {
+fn a_push_killed_before_its_root_record_exists_keeps_the_old_save() {
     let env = Env::new();
     push_killed_at(
         &env,
@@ -358,7 +341,7 @@ fn a_push_killed_after_its_root_record_committed_converges() {
 }
 
 #[test]
-fn a_pull_killed_mid_download_keeps_the_old_generation_and_resumes() {
+fn a_pull_killed_mid_download_keeps_the_old_save_and_resumes() {
     let env = Env::new();
     let ahead = OneAhead::new(&env, "crash-pull-origin", 1_000);
     let replica = TestDir::new("crash-pull");
@@ -377,15 +360,12 @@ fn a_pull_killed_mid_download_keeps_the_old_generation_and_resumes() {
         hold(Op::Media, ".zpk", 0, false),
     );
     let killed = Store::open(replica, &ahead.origin.key);
-    assert_eq!((killed.head.number(), killed.contents()), ahead.old);
+    assert_eq!((killed.head.number, killed.contents()), ahead.old);
 
     let Store { dir: replica, .. } = killed;
     command(&env, Action::Pull, &base, &state).unwrap();
     let resumed = Store::open(replica, &ahead.origin.key);
-    assert_eq!(
-        (resumed.head.number(), resumed.contents()),
-        ahead.new_generation()
-    );
+    assert_eq!((resumed.head.number, resumed.contents()), ahead.new_save());
 }
 
 #[test]
@@ -413,148 +393,141 @@ fn a_first_pull_killed_mid_download_resumes_the_bootstrap() {
 
     command(&env, Action::Pull, &base, &state).unwrap();
     let resumed = Store::open(replica, &ahead.origin.key);
-    assert_eq!(
-        (resumed.head.number(), resumed.contents()),
-        ahead.new_generation()
-    );
+    assert_eq!((resumed.head.number, resumed.contents()), ahead.new_save());
 }
 
-/// A replica one generation behind the origin's remote, both through the CLI.
-fn behind(env: &Env, label: &str) -> (OneAhead, TestDir, PathBuf, PathBuf) {
-    let ahead = OneAhead::new(env, label, 200_000);
-    let replica = TestDir::new(label);
-    let base = replica.path().join("store");
-    std::fs::create_dir_all(&base).unwrap();
-    let state = replica.path().join("cli-state");
-    command(env, Action::Pull, &base, &state).unwrap();
-    command(env, Action::Push, &ahead.origin.base, &ahead.state).unwrap();
-    (ahead, replica, base, state)
+/// Where a pull that needs two saves is killed, and whether the replica then
+/// has them.
+const PULL_CHECKPOINTS: [(DurabilityEvent, &str, usize, bool); 8] = [
+    (DurabilityEvent::Write, "received save", 1, false),
+    (DurabilityEvent::FileSync, "received save", 2, false),
+    (DurabilityEvent::Rename, "received save", 1, false),
+    (DurabilityEvent::Rename, "received save", 2, false),
+    (DurabilityEvent::Rename, "download", 1, true),
+    (DurabilityEvent::Rename, "downloaded save", 1, true),
+    (DurabilityEvent::Rename, "downloaded save", 2, true),
+    (DurabilityEvent::Cleanup, "download", 1, true),
+];
+
+fn received(base: &Path) -> Vec<PathBuf> {
+    let dir = base.join(STORE_DIR).join("incoming.partial");
+    if !dir.exists() {
+        return Vec::new();
+    }
+    names(&dir).iter().map(|name| dir.join(name)).collect()
 }
 
 #[test]
-fn a_pull_killed_before_its_barrier_replaces_torn_objects_when_resumed() {
-    let env = Env::new();
-    let (ahead, replica, base, state) = behind(&env, "crash-pull-installs");
-    let before = object_files(&base);
+fn a_pull_killed_at_any_step_leaves_the_old_or_the_new_save_and_resumes() {
+    for (event, context, occurrence, complete) in PULL_CHECKPOINTS {
+        let step = format!("{event:?} {context:?} {occurrence}");
+        let env = Env::new();
+        let mut ahead = OneAhead::new(&env, "crash-pull-steps-origin", 200_000);
+        ahead.origin.write("d.bin", content(4, 1_000));
+        let replica = TestDir::new("crash-pull-steps");
+        let base = replica.path().join("store");
+        std::fs::create_dir_all(&base).unwrap();
+        let state = replica.path().join("cli-state");
+        command(&env, Action::Pull, &base, &state).unwrap();
+        command(&env, Action::Push, &ahead.origin.base, &ahead.state).unwrap();
 
+        kill_at_checkpoint(&env, "pull", &base, &state, event, context, occurrence);
+        let partial = received(&base);
+        assert_eq!(partial.is_empty(), complete, "{step}: {partial:?}");
+        // SIGKILL keeps the page cache. A power loss may not keep what was
+        // not synced yet.
+        for file in &partial {
+            tear(file);
+        }
+        let killed = Store::open(replica, &ahead.origin.key);
+        let expected = if complete {
+            ahead.new_save()
+        } else {
+            ahead.old.clone()
+        };
+        assert_eq!((killed.head.number, killed.contents()), expected, "{step}");
+
+        let Store { dir: replica, .. } = killed;
+        command(&env, Action::Pull, &base, &state).unwrap();
+        let resumed = Store::open(replica, &ahead.origin.key);
+        assert_eq!(
+            (resumed.head.number, resumed.contents()),
+            ahead.new_save(),
+            "{step}"
+        );
+        assert!(received(&base).is_empty(), "{step}");
+        assert_eq!(names(&base.join(STORE_DIR)), ["saves"], "{step}");
+    }
+}
+
+#[test]
+fn a_first_pull_killed_at_any_step_resumes_the_bootstrap() {
+    for (event, context, occurrence, complete) in PULL_CHECKPOINTS {
+        let step = format!("{event:?} {context:?} {occurrence}");
+        let env = Env::new();
+        let ahead = OneAhead::new(&env, "crash-bootstrap-steps-origin", 200_000);
+        command(&env, Action::Push, &ahead.origin.base, &ahead.state).unwrap();
+        let replica = TestDir::new("crash-bootstrap-steps");
+        let base = replica.path().join("store");
+        std::fs::create_dir_all(&base).unwrap();
+        let state = replica.path().join("cli-state");
+
+        kill_at_checkpoint(&env, "pull", &base, &state, event, context, occurrence);
+        assert_eq!(
+            inspect_store(&base, "replica").unwrap(),
+            StoreKind::PendingBootstrap,
+            "{step}"
+        );
+        let partial = received(&base);
+        assert_eq!(partial.is_empty(), complete, "{step}: {partial:?}");
+        for file in &partial {
+            tear(file);
+        }
+
+        command(&env, Action::Pull, &base, &state).unwrap();
+        let resumed = Store::open(replica, &ahead.origin.key);
+        assert_eq!(
+            (resumed.head.number, resumed.contents()),
+            ahead.new_save(),
+            "{step}"
+        );
+        assert_eq!(names(&base.join(STORE_DIR)), ["saves"], "{step}");
+    }
+}
+
+/// Zeroes the last 4 KiB of `file`, or all of it if it is shorter.
+fn tear(file: &Path) {
+    let mut bytes = std::fs::read(file).unwrap();
+    let start = bytes.len().saturating_sub(4096);
+    bytes[start..].fill(0);
+    std::fs::write(file, bytes).unwrap();
+}
+
+/// A complete save from an interrupted pull is not downloaded again.
+#[test]
+fn a_resumed_pull_downloads_only_what_is_missing() {
+    let env = Env::new();
+    let ahead = OneAhead::new(&env, "crash-pull-keeps-origin", 200_000);
+    let replica = TestDir::new("crash-pull-keeps");
+    let base = replica.path().join("store");
+    std::fs::create_dir_all(&base).unwrap();
+    let state = replica.path().join("cli-state");
+    command(&env, Action::Push, &ahead.origin.base, &ahead.state).unwrap();
+    // Save 2 holds the 200,000 bytes; save 1 is received first or second.
     kill_at_checkpoint(
         &env,
         "pull",
         &base,
         &state,
-        DurabilityEvent::FileSync,
-        INSTALL_CONTEXT,
+        DurabilityEvent::Rename,
+        "received save",
         2,
     );
-    let installed: Vec<_> = object_files(&base).difference(&before).cloned().collect();
-    assert_eq!(installed.len(), 2, "{installed:?}");
-    // SIGKILL keeps the page cache; power loss before the barrier may not.
-    let torn = tear(&installed[0], true);
-    let killed = Store::open(replica, &ahead.origin.key);
-    assert_eq!((killed.head.number(), killed.contents()), ahead.old);
-
-    let Store { dir: replica, .. } = killed;
+    assert_eq!(received(&base).len(), 2);
+    env.fake.take_pack_reads();
     command(&env, Action::Pull, &base, &state).unwrap();
+    let read: usize = env.fake.take_pack_reads().iter().map(|(_, len)| len).sum();
+    assert!(read < 200_000, "{read} bytes read again");
     let resumed = Store::open(replica, &ahead.origin.key);
-    assert_eq!(
-        (resumed.head.number(), resumed.contents()),
-        ahead.new_generation()
-    );
-    assert_eq!(damaged_evidence(&state), vec![torn]);
-}
-
-#[test]
-fn a_pull_killed_at_its_barrier_has_published_nothing_and_resumes() {
-    let env = Env::new();
-    let (ahead, replica, base, state) = behind(&env, "crash-pull-barrier");
-
-    kill_at_checkpoint(
-        &env,
-        "pull",
-        &base,
-        &state,
-        DurabilityEvent::DirectorySync,
-        SYNC_INSTALLED_CONTEXT,
-        1,
-    );
-    let killed = Store::open(replica, &ahead.origin.key);
-    assert_eq!((killed.head.number(), killed.contents()), ahead.old);
-
-    let Store { dir: replica, .. } = killed;
-    command(&env, Action::Pull, &base, &state).unwrap();
-    let resumed = Store::open(replica, &ahead.origin.key);
-    assert_eq!(
-        (resumed.head.number(), resumed.contents()),
-        ahead.new_generation()
-    );
-    assert!(damaged_evidence(&state).is_empty());
-}
-
-#[test]
-fn a_first_pull_killed_before_its_barrier_resumes_with_torn_objects() {
-    let env = Env::new();
-    let ahead = OneAhead::new(&env, "crash-bootstrap-installs", 200_000);
-    command(&env, Action::Push, &ahead.origin.base, &ahead.state).unwrap();
-    let replica = TestDir::new("crash-bootstrap-installs");
-    let base = replica.path().join("store");
-    std::fs::create_dir_all(&base).unwrap();
-    let state = replica.path().join("cli-state");
-
-    kill_at_checkpoint(
-        &env,
-        "pull",
-        &base,
-        &state,
-        DurabilityEvent::FileSync,
-        INSTALL_CONTEXT,
-        3,
-    );
-    assert_eq!(
-        inspect_store(&base, "replica").unwrap(),
-        StoreKind::PendingBootstrap
-    );
-    let installed: Vec<_> = object_files(&base).into_iter().collect();
-    assert_eq!(installed.len(), 3, "{installed:?}");
-    let mut torn = vec![tear(&installed[0], false), tear(&installed[2], true)];
-    torn.sort();
-
-    command(&env, Action::Pull, &base, &state).unwrap();
-    let resumed = Store::open(replica, &ahead.origin.key);
-    assert_eq!(
-        (resumed.head.number(), resumed.contents()),
-        ahead.new_generation()
-    );
-    assert_eq!(damaged_evidence(&state), torn);
-}
-
-#[test]
-fn a_first_pull_killed_at_its_barrier_resumes_the_bootstrap() {
-    let env = Env::new();
-    let ahead = OneAhead::new(&env, "crash-bootstrap-barrier", 1_000);
-    command(&env, Action::Push, &ahead.origin.base, &ahead.state).unwrap();
-    let replica = TestDir::new("crash-bootstrap-barrier");
-    let base = replica.path().join("store");
-    std::fs::create_dir_all(&base).unwrap();
-    let state = replica.path().join("cli-state");
-
-    kill_at_checkpoint(
-        &env,
-        "pull",
-        &base,
-        &state,
-        DurabilityEvent::DirectorySync,
-        SYNC_INSTALLED_CONTEXT,
-        1,
-    );
-    assert_eq!(
-        inspect_store(&base, "replica").unwrap(),
-        StoreKind::PendingBootstrap
-    );
-
-    command(&env, Action::Pull, &base, &state).unwrap();
-    let resumed = Store::open(replica, &ahead.origin.key);
-    assert_eq!(
-        (resumed.head.number(), resumed.contents()),
-        ahead.new_generation()
-    );
+    assert_eq!((resumed.head.number, resumed.contents()), ahead.new_save());
 }

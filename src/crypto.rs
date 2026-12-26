@@ -1,37 +1,40 @@
 // SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
 
-//! Key derivation + authenticated encryption for the encrypted store.
+//! The passphrase and the keys of the encrypted store.
 //!
-//! A random data key encrypts every object of a store. It is kept in
+//! A random data key is the source of all keys of a store. It is kept in
 //! `_kdf.json`, locked with a key that comes from the passphrase through
 //! Argon2id with a random salt, so changing the passphrase rewrites only that
 //! file. Argon2id is memory-hard, so guessing a passphrase against files copied
 //! from cloud storage stays expensive.
 //!
-//! Every ciphertext uses XChaCha20-Poly1305 with a random 24-byte nonce. One
-//! long-lived key encrypts all objects of a store, and a repeated nonce would
-//! be catastrophic; 192 random bits make that practically impossible, which a
-//! 96-bit nonce would not.
+//! `docs/store-format-v4.md` defines the file, and `sealed.rs` encrypts the
+//! data.
 
+use crate::remote::unhex;
+use crate::sealed::{PageKey, derive};
+use crate::store::wire::{Wire, encode_count};
 use argon2::{Algorithm, Argon2, Params, Version};
-use blake2::{Blake2s256, Digest};
-use chacha20poly1305::{
-    XChaCha20Poly1305, XNonce,
-    aead::{Aead, AeadInOut, KeyInit, Payload},
-};
+use aws_lc_rs::constant_time::verify_slices_are_equal;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Version of [`KdfParams`] where they are stored on their own, beside a saved
-/// sign-in.
-pub const FORMAT_VERSION: u32 = 1;
+/// Version of [`KdfParams`] and of the encryption they belong to where they are
+/// stored on their own, beside a saved sign-in. Up to 0.29 it was 1.
+pub const FORMAT_VERSION: u32 = 2;
 
-/// Version of `_kdf.json`. Version 1 belongs to stores from before 0.28.
-pub(crate) const KEY_FILE_VERSION: u32 = 2;
+/// Version of `_kdf.json`. Version 1 belongs to stores from before 0.28, and
+/// version 2 to stores of 0.28 and 0.29.
+pub(crate) const KEY_FILE_VERSION: u32 = 3;
+
+const CIPHER: &str = "aes-256-gcm";
 
 /// Associated data of the locked data key, before the values it covers.
-const DATA_KEY_AAD: &[u8] = b"zerotrust-drive\0v3\0data-key\0";
+const KEY_FILE_AAD: &[u8] = b"zerotrust-drive v4 key file";
+const PASSPHRASE_CHECK_INFO: &[u8] = b"zerotrust-drive v4 passphrase check";
+const LOCK_INFO: &[u8] = b"zerotrust-drive v4 lock";
+const LOCKED_DATA_KEY_LEN: usize = 32 + crate::sealed::TAG_LEN;
 
 /// Argon2id salt length. 16 bytes is well above Argon2's 8-byte
 /// minimum and matches common practice.
@@ -44,18 +47,6 @@ const MAX_KDF_FILE_LEN: u64 = 64 * 1024;
 const MAX_M_COST_KIB: u32 = 256 * 1024;
 const MAX_T_COST: u32 = 10;
 const MAX_P_COST: u32 = 16;
-
-/// XChaCha20-Poly1305 extended nonce length (192-bit).
-#[cfg(test)]
-pub(crate) const XNONCE_LEN: usize = 24;
-#[cfg(not(test))]
-const XNONCE_LEN: usize = 24;
-
-/// Poly1305 authentication-tag length appended to every ciphertext.
-const TAG_LEN: usize = 16;
-
-/// Bytes added to each plaintext: 24-byte nonce + 16-byte tag.
-pub(crate) const CIPHERTEXT_OVERHEAD: u64 = (XNONCE_LEN + TAG_LEN) as u64;
 
 static KDF_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -164,10 +155,10 @@ impl std::fmt::Debug for StoreKey {
 /// Why a passphrase did not open a store.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum UnlockError {
-    /// It does not open the locked data key. A damaged `_kdf.json` looks the
-    /// same.
+    /// It does not match `_kdf.json`. A damaged `_kdf.json` can look the same.
     WrongPassphrase,
-    /// The passphrase could not be tried.
+    /// The passphrase could not be tried, or it is right and the file is
+    /// damaged.
     Failed(String),
 }
 
@@ -185,12 +176,15 @@ impl std::fmt::Display for UnlockError {
 #[serde(deny_unknown_fields)]
 pub(crate) struct KeyFile {
     format_version: u32,
+    cipher: String,
     algorithm: String,
     salt: Vec<u8>,
     m_cost: u32,
     t_cost: u32,
     p_cost: u32,
     pub(crate) store_id: [u8; 16],
+    /// Shows whether a passphrase is right before anything is decrypted.
+    passphrase_check: [u8; 32],
     locked_data_key: Vec<u8>,
     /// MD5 of the key files this one replaced, oldest first. It tells an older
     /// key record of a remote from a change made on another computer.
@@ -220,30 +214,52 @@ impl KeyFile {
         let passphrase_key = try_derive_key(passphrase, &settings)?;
         let mut file = Self {
             format_version: KEY_FILE_VERSION,
+            cipher: CIPHER.to_string(),
             algorithm: settings.algorithm,
             salt: settings.salt,
             m_cost: settings.m_cost,
             t_cost: settings.t_cost,
             p_cost: settings.p_cost,
             store_id: key.store_id,
-            locked_data_key: Vec::new(),
+            passphrase_check: derive(&passphrase_key, &key.store_id, &[PASSPHRASE_CHECK_INFO]),
+            locked_data_key: key.data_key.to_vec(),
             replaces,
         };
-        file.locked_data_key = encrypt_bytes(&passphrase_key, &key.data_key, &file.aad())?;
+        let aad = file.aad();
+        let tag =
+            file.lock_key(&passphrase_key)
+                .seal_with(LOCK_NONCE, &aad, &mut file.locked_data_key);
+        file.locked_data_key.extend_from_slice(&tag);
         Ok(file)
     }
 
     pub(crate) fn unlock(&self, passphrase: &str) -> Result<StoreKey, UnlockError> {
         let passphrase_key =
             try_derive_key(passphrase, &self.settings()).map_err(UnlockError::Failed)?;
-        let data_key = decrypt_bytes(&passphrase_key, &self.locked_data_key, &self.aad())
+        let check = derive(&passphrase_key, &self.store_id, &[PASSPHRASE_CHECK_INFO]);
+        verify_slices_are_equal(&check, &self.passphrase_check)
             .map_err(|_| UnlockError::WrongPassphrase)?;
+        let mut data_key = [0; 32];
+        self.lock_key(&passphrase_key)
+            .open_with(
+                LOCK_NONCE,
+                &self.aad(),
+                &self.locked_data_key,
+                &mut data_key,
+            )
+            .map_err(|_| {
+                UnlockError::Failed(
+                    "the passphrase is right, but the key file _kdf.json is damaged".into(),
+                )
+            })?;
         Ok(StoreKey {
-            data_key: data_key.try_into().map_err(|_| {
-                UnlockError::Failed("the locked data key has a wrong length".into())
-            })?,
+            data_key,
             store_id: self.store_id,
         })
+    }
+
+    fn lock_key(&self, passphrase_key: &[u8; 32]) -> PageKey {
+        PageKey::new(&derive(passphrase_key, &self.store_id, &[LOCK_INFO]))
     }
 
     /// Parses and checks the file. Nothing is derived from unchecked settings.
@@ -260,15 +276,18 @@ impl KeyFile {
             ));
         }
         let file: Self = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+        if file.cipher != CIPHER {
+            return Err(format!(
+                "unsupported cipher {:?} (expected {CIPHER})",
+                file.cipher
+            ));
+        }
         file.settings().validate()?;
-        if file.locked_data_key.len() as u64 != 32 + CIPHERTEXT_OVERHEAD {
+        if file.locked_data_key.len() != LOCKED_DATA_KEY_LEN {
             return Err("the locked data key has a wrong length".to_string());
         }
         if file.replaces.len() > MAX_REPLACED_KEY_FILES
-            || file
-                .replaces
-                .iter()
-                .any(|md5| crate::remote::unhex::<16>(md5).is_none())
+            || file.replaces.iter().any(|md5| unhex::<16>(md5).is_none())
         {
             return Err("the list of replaced key files is malformed".to_string());
         }
@@ -291,19 +310,33 @@ impl KeyFile {
     }
 
     /// Covers every other value of the file, so parts of two files cannot be
-    /// combined.
+    /// combined. Only `passphrase_check` is missing, which is checked itself.
     fn aad(&self) -> Vec<u8> {
-        [
-            DATA_KEY_AAD,
-            &self.store_id,
-            &self.salt,
-            &self.m_cost.to_le_bytes(),
-            &self.t_cost.to_le_bytes(),
-            &self.p_cost.to_le_bytes(),
-            self.replaces.concat().as_bytes(),
-        ]
-        .concat()
+        let replaces: Vec<[u8; 16]> = self
+            .replaces
+            .iter()
+            .map(|md5| unhex(md5).expect("parsed and created key files hold valid MD5s"))
+            .collect();
+        let mut aad = KEY_FILE_AAD.to_vec();
+        self.format_version.encode(&mut aad);
+        encode_bytes(self.cipher.as_bytes(), &mut aad);
+        encode_bytes(self.algorithm.as_bytes(), &mut aad);
+        encode_bytes(&self.salt, &mut aad);
+        self.m_cost.encode(&mut aad);
+        self.t_cost.encode(&mut aad);
+        self.p_cost.encode(&mut aad);
+        self.store_id.encode(&mut aad);
+        replaces.encode(&mut aad);
+        aad
     }
+}
+
+/// Every lock has a new salt and therefore a key that is used once.
+const LOCK_NONCE: [u8; 12] = [0; 12];
+
+fn encode_bytes(bytes: &[u8], out: &mut Vec<u8>) {
+    encode_count(bytes.len(), out);
+    out.extend_from_slice(bytes);
 }
 
 /// `_kdf.json` with the exact bytes it was parsed from, which a remote needs.
@@ -479,12 +512,39 @@ fn is_staged_key_file_name(name: &str) -> bool {
         .is_some_and(|(process, sequence)| is_number(process) && is_number(sequence))
 }
 
+/// Gives a store that a first pull fills the key file of the remote, or a newer
+/// one after an interruption. The caller holds the operation lock of the store.
+pub(crate) fn install_key_file(base_path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    remove_staged_key_files(base_path)?;
+    let current = load_key_file(base_path)?;
+    if let Some(current) = &current {
+        if current.bytes == bytes {
+            return Ok(());
+        }
+        if KeyFile::parse(bytes)?.store_id != current.file.store_id {
+            return Err(format!(
+                "{} belongs to a different store and is not replaced",
+                kdf_path(base_path).display()
+            ));
+        }
+    }
+    write_key_file(base_path, current.map(|file| file.bytes).as_deref(), bytes)
+}
+
 /// Replaces the bytes of `_kdf.json` in one step, provided that they are still
 /// `expected`. The caller holds the operation lock of the store. After an error
 /// or a crash the store has either the old file or the new one.
 pub(crate) fn replace_key_file(
     base_path: &std::path::Path,
     expected: &[u8],
+    bytes: &[u8],
+) -> Result<(), String> {
+    write_key_file(base_path, Some(expected), bytes)
+}
+
+fn write_key_file(
+    base_path: &std::path::Path,
+    expected: Option<&[u8]>,
     bytes: &[u8],
 ) -> Result<(), String> {
     use std::io::Write;
@@ -494,9 +554,12 @@ pub(crate) fn replace_key_file(
         .write_all(bytes)
         .and_then(|()| staged.sync_all())
         .map_err(|error| format!("write {}: {error}", temp.display()))
-        .and_then(|()| match read_key_file(base_path)? {
-            Some(current) if current == expected => Ok(()),
-            _ => Err(format!("{} changed in the meantime", path.display())),
+        .and_then(|()| {
+            if read_key_file(base_path)?.as_deref() == expected {
+                Ok(())
+            } else {
+                Err(format!("{} changed in the meantime", path.display()))
+            }
         })
         .and_then(|()| {
             std::fs::rename(&temp, &path)
@@ -597,7 +660,7 @@ where
     result
 }
 
-/// Creates the key file of a new store: a random data key, locked with
+/// Creates the key file of a new store: the random `key`, locked with
 /// `passphrase`.
 ///
 /// Only for a directory that holds no store. Beside existing ciphertext, a new
@@ -605,13 +668,13 @@ where
 pub(crate) fn create_key_file<F>(
     base_path: &std::path::Path,
     passphrase: &str,
+    key: &StoreKey,
     publication_guard: F,
-) -> Result<(StoredKeyFile, StoreKey), String>
+) -> Result<StoredKeyFile, String>
 where
     F: FnMut(KdfPublicationPhase) -> Result<(), String>,
 {
-    let key = StoreKey::random();
-    let file = KeyFile::lock(passphrase, &key, KdfParams::new_random())?;
+    let file = KeyFile::lock(passphrase, key, KdfParams::new_random())?;
     publish_key_file(base_path, &file, publication_guard)?;
     let stored = load_key_file(base_path)?.ok_or_else(|| {
         format!(
@@ -625,7 +688,7 @@ where
             kdf_path(base_path).display()
         ));
     }
-    Ok((stored, key))
+    Ok(stored)
 }
 
 /// Derives a 256-bit key from a passphrase with Argon2id, using the stored salt
@@ -647,218 +710,6 @@ pub(crate) fn derive_key(passphrase: &str, kdf: &KdfParams) -> [u8; 32] {
     try_derive_key(passphrase, kdf).expect("argon2 key derivation failed")
 }
 
-/// Identity of one exact ciphertext: its length and the BLAKE2s-256 digest of
-/// every byte.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct RecoveryFingerprint {
-    pub(crate) len: u64,
-    pub(crate) digest: [u8; 32],
-}
-
-/// Fingerprints a file without reading it into memory. Fails if its size
-/// changes meanwhile.
-pub(crate) fn ciphertext_fingerprint_bounded(
-    path: &std::path::Path,
-    max_len: u64,
-) -> Result<RecoveryFingerprint, String> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = options
-        .open(path)
-        .map_err(|e| format!("open {}: {e}", path.display()))?;
-    let metadata = file
-        .metadata()
-        .map_err(|e| format!("stat {}: {e}", path.display()))?;
-    if !metadata.is_file() {
-        return Err(format!(
-            "{} is not a regular ciphertext file",
-            path.display()
-        ));
-    }
-    let len = metadata.len();
-    if len > max_len {
-        return Err(format!(
-            "{} is unexpectedly large ({len} bytes; maximum {max_len})",
-            path.display()
-        ));
-    }
-    if len < CIPHERTEXT_OVERHEAD {
-        return Err(format!(
-            "{} is too short to be an XChaCha20-Poly1305 ciphertext",
-            path.display()
-        ));
-    }
-    let mut hasher = Blake2s256::new();
-    let mut total = 0u64;
-    let mut chunk = [0u8; 64 * 1024];
-    loop {
-        let read = file
-            .read(&mut chunk)
-            .map_err(|e| format!("hash {}: {e}", path.display()))?;
-        if read == 0 {
-            break;
-        }
-        total = total
-            .checked_add(read as u64)
-            .ok_or_else(|| format!("{} is too large to fingerprint", path.display()))?;
-        if total > len {
-            return Err(format!(
-                "{} grew while its ciphertext fingerprint was read",
-                path.display()
-            ));
-        }
-        hasher.update(&chunk[..read]);
-    }
-    let final_len = file
-        .metadata()
-        .map_err(|e| format!("restat {}: {e}", path.display()))?
-        .len();
-    if final_len != len || total != len {
-        return Err(format!(
-            "{} changed size while its ciphertext fingerprint was read (expected {len}, read {total}, final {final_len} bytes)",
-            path.display()
-        ));
-    }
-    Ok(RecoveryFingerprint {
-        len,
-        digest: hasher.finalize().into(),
-    })
-}
-
-pub(crate) fn ciphertext_bytes_fingerprint(bytes: &[u8]) -> Result<RecoveryFingerprint, String> {
-    if (bytes.len() as u64) < CIPHERTEXT_OVERHEAD {
-        return Err("data is too short to be an XChaCha20-Poly1305 ciphertext".to_string());
-    }
-    Ok(RecoveryFingerprint {
-        len: bytes.len() as u64,
-        digest: Blake2s256::digest(bytes).into(),
-    })
-}
-
-// Every caller binds a ciphertext to its logical identity through the
-// associated data (AAD), so bytes swapped between two names or two kinds of
-// object do not authenticate. AAD does not stop an attacker from restoring an
-// older authenticated copy under the same name; that needs a trusted monotonic
-// anchor the on-disk scheme does not have.
-
-/// Encrypts with XChaCha20-Poly1305 and the given AAD. The random 24-byte
-/// nonce is prepended.
-pub fn encrypt_bytes(key: &[u8; 32], plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, String> {
-    let mut nonce_bytes = [0u8; XNONCE_LEN];
-    fill_random(&mut nonce_bytes);
-    encrypt_bytes_with_nonce(key, plaintext, aad, nonce_bytes)
-}
-
-/// Deterministic core of [`encrypt_bytes`]: lays out `[nonce | ciphertext | tag]`
-/// in one allocation without shifting the ciphertext after encryption.
-fn encrypt_bytes_with_nonce(
-    key: &[u8; 32],
-    plaintext: &[u8],
-    aad: &[u8],
-    nonce_bytes: [u8; XNONCE_LEN],
-) -> Result<Vec<u8>, String> {
-    let total_len = plaintext
-        .len()
-        .checked_add(XNONCE_LEN + TAG_LEN)
-        .ok_or_else(|| "cannot allocate ciphertext buffer: length overflow".to_string())?;
-    let mut output = Vec::new();
-    output
-        .try_reserve_exact(total_len)
-        .map_err(|e| format!("cannot allocate ciphertext buffer: {e}"))?;
-    output.extend_from_slice(&nonce_bytes);
-    output.extend_from_slice(plaintext);
-
-    let cipher = XChaCha20Poly1305::new(key.into());
-    let nonce = XNonce::from(nonce_bytes);
-    let tag = cipher
-        .encrypt_inout_detached(&nonce, aad, (&mut output[XNONCE_LEN..]).into())
-        .map_err(|e| e.to_string())?;
-    output.extend_from_slice(&tag);
-    Ok(output)
-}
-
-/// Decrypts XChaCha20-Poly1305 with the given AAD; the first 24 bytes are the
-/// nonce. Fails if the AAD does not match the one used to encrypt.
-pub fn decrypt_bytes(key: &[u8; 32], data: &[u8], aad: &[u8]) -> Result<Vec<u8>, String> {
-    if data.len() < XNONCE_LEN + TAG_LEN {
-        return Err("ciphertext too short".to_string());
-    }
-    let cipher = XChaCha20Poly1305::new(key.into());
-    let nonce = XNonce::try_from(&data[..XNONCE_LEN]).map_err(|e| e.to_string())?;
-    cipher
-        .decrypt(
-            &nonce,
-            Payload {
-                msg: &data[XNONCE_LEN..],
-                aad,
-            },
-        )
-        .map_err(|e| e.to_string())
-}
-
-/// Encrypt an owned buffer in place, avoiding a second full-size allocation.
-/// The returned layout is identical to [`encrypt_bytes`].
-#[cfg(test)]
-fn encrypt_bytes_owned(key: &[u8; 32], plaintext: Vec<u8>, aad: &[u8]) -> Result<Vec<u8>, String> {
-    let mut nonce_bytes = [0u8; XNONCE_LEN];
-    fill_random(&mut nonce_bytes);
-    encrypt_bytes_owned_with_nonce(key, plaintext, aad, nonce_bytes)
-}
-
-/// Deterministic core of [`encrypt_bytes_owned`]. Known-answer and ledger
-/// tests pin the exact wire format with a fixed nonce.
-#[cfg(test)]
-pub(crate) fn encrypt_bytes_owned_with_nonce(
-    key: &[u8; 32],
-    mut plaintext: Vec<u8>,
-    aad: &[u8],
-    nonce_bytes: [u8; XNONCE_LEN],
-) -> Result<Vec<u8>, String> {
-    plaintext
-        .try_reserve(XNONCE_LEN + TAG_LEN)
-        .map_err(|e| format!("cannot allocate ciphertext buffer: {e}"))?;
-
-    let cipher = XChaCha20Poly1305::new(key.into());
-    let nonce = XNonce::from(nonce_bytes);
-    cipher
-        .encrypt_in_place(&nonce, aad, &mut plaintext)
-        .map_err(|e| e.to_string())?;
-
-    let ciphertext_len = plaintext.len();
-    plaintext.resize(ciphertext_len + XNONCE_LEN, 0);
-    plaintext.copy_within(0..ciphertext_len, XNONCE_LEN);
-    plaintext[..XNONCE_LEN].copy_from_slice(&nonce_bytes);
-    Ok(plaintext)
-}
-
-/// Decrypt an owned buffer in place. This keeps peak memory near one copy
-/// of the file instead of retaining both ciphertext and plaintext buffers.
-pub(crate) fn decrypt_bytes_owned(
-    key: &[u8; 32],
-    mut data: Vec<u8>,
-    aad: &[u8],
-) -> Result<Vec<u8>, String> {
-    if data.len() < XNONCE_LEN + TAG_LEN {
-        return Err("ciphertext too short".to_string());
-    }
-    let mut nonce_bytes = [0u8; XNONCE_LEN];
-    nonce_bytes.copy_from_slice(&data[..XNONCE_LEN]);
-    let encrypted_len = data.len() - XNONCE_LEN;
-    data.copy_within(XNONCE_LEN.., 0);
-    data.truncate(encrypted_len);
-
-    let cipher = XChaCha20Poly1305::new(key.into());
-    cipher
-        .decrypt_in_place(&XNonce::from(nonce_bytes), aad, &mut data)
-        .map_err(|e| e.to_string())?;
-    Ok(data)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -874,93 +725,6 @@ mod tests {
             t_cost: 1,
             p_cost: 1,
         }
-    }
-
-    #[test]
-    fn encryption_roundtrip() {
-        let key = derive_key("correct horse battery staple", &test_kdf());
-        let pt = b"the quick brown fox";
-        let ct = encrypt_bytes(&key, pt, b"aad").unwrap();
-        // Nonce (24) + tag (16) overhead, and ciphertext != plaintext.
-        assert!(ct.len() >= pt.len() + 24 + 16);
-        assert_ne!(&ct[24..], pt);
-        let rt = decrypt_bytes(&key, &ct, b"aad").unwrap();
-        assert_eq!(rt, pt);
-    }
-
-    #[test]
-    fn owned_buffers_keep_their_allocation_and_authentication() {
-        let key = derive_key("pw", &test_kdf());
-        let plaintext = b"owned buffer".to_vec();
-
-        let mut owned =
-            Vec::with_capacity(plaintext.len() + usize::try_from(CIPHERTEXT_OVERHEAD).unwrap());
-        owned.extend_from_slice(&plaintext);
-        let allocation = owned.as_ptr();
-        let ciphertext = encrypt_bytes_owned(&key, owned, b"name").unwrap();
-        assert_eq!(ciphertext.as_ptr(), allocation);
-        assert_eq!(
-            ciphertext.len() as u64,
-            plaintext.len() as u64 + CIPHERTEXT_OVERHEAD
-        );
-        assert_eq!(
-            decrypt_bytes(&key, &ciphertext, b"name").unwrap(),
-            plaintext
-        );
-        assert!(decrypt_bytes_owned(&key, ciphertext.clone(), b"other").is_err());
-
-        let allocation = ciphertext.as_ptr();
-        let decrypted = decrypt_bytes_owned(&key, ciphertext, b"name").unwrap();
-        assert_eq!(decrypted.as_ptr(), allocation);
-        assert_eq!(decrypted, plaintext);
-    }
-
-    #[test]
-    fn ciphertext_fingerprint_covers_middle_bytes() {
-        let dir = std::path::PathBuf::from("target/test-full-ciphertext-fingerprint");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let key = derive_key("pw", &test_kdf());
-        let path = dir.join("000001.age");
-        let mut ciphertext = encrypt_bytes(&key, b"fingerprinted body", b"name").unwrap();
-        std::fs::write(&path, &ciphertext).unwrap();
-        let before = ciphertext_fingerprint_bounded(&path, u64::MAX).unwrap();
-
-        ciphertext[XNONCE_LEN + 1] ^= 0x80;
-        std::fs::write(&path, &ciphertext).unwrap();
-        let after = ciphertext_fingerprint_bounded(&path, u64::MAX).unwrap();
-        assert_ne!(before, after);
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn nonce_is_24_bytes_and_random() {
-        let key = derive_key("pw", &test_kdf());
-        let a = encrypt_bytes(&key, b"x", b"").unwrap();
-        let b = encrypt_bytes(&key, b"x", b"").unwrap();
-        // Same plaintext, different nonce → different ciphertext prefix.
-        assert_ne!(a[..24], b[..24], "nonces must differ between calls");
-    }
-
-    #[test]
-    fn wrong_key_fails_to_decrypt() {
-        let k1 = derive_key("right", &test_kdf());
-        let mut other = test_kdf();
-        other.salt = vec![9u8; SALT_LEN];
-        let k2 = derive_key("right", &other); // same pw, different salt
-        let ct = encrypt_bytes(&k1, b"secret", b"").unwrap();
-        assert!(decrypt_bytes(&k2, &ct, b"").is_err());
-    }
-
-    #[test]
-    fn aad_mismatch_fails_to_decrypt() {
-        // The core anti-swap property: bytes encrypted under one name must not
-        // decrypt under another.
-        let key = derive_key("pw", &test_kdf());
-        let ct = encrypt_bytes(&key, b"file five", b"five").unwrap();
-        assert!(decrypt_bytes(&key, &ct, b"three").is_err());
-        assert_eq!(decrypt_bytes(&key, &ct, b"five").unwrap(), b"file five");
     }
 
     #[test]
@@ -1014,11 +778,24 @@ mod tests {
             |file| file.salt[0] ^= 1,
             |file| file.m_cost += 8,
             |file| file.t_cost += 1,
-            |file| file.locked_data_key[30] ^= 1,
+            |file| file.passphrase_check[31] ^= 1,
         ] {
             let mut changed = file.clone();
             change(&mut changed);
             assert_eq!(changed.unlock("pw"), Err(UnlockError::WrongPassphrase));
+        }
+        // The passphrase can be told apart from the damage here.
+        for change in [
+            (|file: &mut KeyFile| file.locked_data_key[30] ^= 1) as fn(&mut KeyFile),
+            |file| file.locked_data_key[47] ^= 1,
+            |file| file.replaces.push("00".repeat(16)),
+            |file| file.format_version += 1,
+            |file| file.cipher = "aes-256-gcm ".into(),
+        ] {
+            let mut changed = file.clone();
+            change(&mut changed);
+            assert!(matches!(changed.unlock("pw"), Err(UnlockError::Failed(_))));
+            assert_eq!(changed.unlock("no"), Err(UnlockError::WrongPassphrase));
         }
     }
 
@@ -1029,7 +806,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         assert!(load_key_file(&dir).unwrap().is_none());
 
-        let (stored, key) = create_key_file(&dir, "pw", |_| Ok(())).unwrap();
+        let key = StoreKey::random();
+        let stored = create_key_file(&dir, "pw", &key, |_| Ok(())).unwrap();
         let loaded = load_key_file(&dir).unwrap().unwrap();
         assert_eq!(loaded.file, stored.file);
         assert_eq!(loaded.bytes, std::fs::read(kdf_path(&dir)).unwrap());
@@ -1038,7 +816,7 @@ mod tests {
         assert_ne!(StoreKey::random(), StoreKey::random());
 
         let before = std::fs::read(kdf_path(&dir)).unwrap();
-        assert!(create_key_file(&dir, "pw", |_| Ok(())).is_err());
+        assert!(create_key_file(&dir, "pw", &key, |_| Ok(())).is_err());
         assert_eq!(std::fs::read(kdf_path(&dir)).unwrap(), before);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1138,11 +916,32 @@ mod tests {
     }
 
     #[test]
+    fn a_download_replaces_a_key_file_only_with_one_of_the_same_store() {
+        let dir = crate::remote::TestDir::new("install-key-file");
+        let lock = |passphrase, key: &StoreKey| {
+            let file = KeyFile::lock(passphrase, key, test_kdf()).unwrap();
+            file.to_bytes().unwrap()
+        };
+        let key = test_store_key();
+        let (old, new) = (lock("old", &key), lock("new", &key));
+        for bytes in [&old, &old, &new] {
+            install_key_file(dir.path(), bytes).unwrap();
+            assert_eq!(read_key_file(dir.path()).unwrap().unwrap(), *bytes);
+        }
+        let other = lock("new", &StoreKey::random());
+        let error = install_key_file(dir.path(), &other).unwrap_err();
+        assert!(error.contains("different store"), "{error}");
+        assert_eq!(read_key_file(dir.path()).unwrap().unwrap(), new);
+    }
+
+    #[test]
     fn untrusted_key_files_are_refused_before_derivation() {
         let valid = KeyFile::lock("pw", &test_store_key(), test_kdf()).unwrap();
         for change in [
             (|file: &mut KeyFile| file.format_version = 1) as fn(&mut KeyFile),
+            |file| file.format_version = 2,
             |file| file.format_version = KEY_FILE_VERSION + 1,
+            |file| file.cipher = "xchacha20-poly1305".to_string(),
             |file| file.algorithm = "argon2i".to_string(),
             |file| {
                 file.salt.pop();
@@ -1154,6 +953,8 @@ mod tests {
             |file| {
                 file.locked_data_key.pop();
             },
+            |file| file.replaces.push("not an MD5".to_string()),
+            |file| file.replaces = vec!["00".repeat(16); MAX_REPLACED_KEY_FILES + 1],
         ] {
             let mut file = valid.clone();
             change(&mut file);
@@ -1179,81 +980,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn short_ciphertext_is_rejected() {
-        let key = derive_key("pw", &test_kdf());
-        assert!(decrypt_bytes(&key, &[0u8; 10], b"").is_err());
-    }
-
-    // Known-answer tests: the expected bytes were captured from the 0.15.1
-    // dependency set (chacha20poly1305 0.10, argon2 0.5, blake2 0.10) and pin
-    // the on-disk format across dependency upgrades. A failure here means
-    // existing stores would stop decrypting - never "fix" it by updating the
-    // expected values without a versioned format change and an upgrade script.
+    // Known-answer tests pin the key file across dependency upgrades. A failure
+    // here means that existing stores would stop opening: never "fix" it by
+    // updating the expected values without a new format version and an upgrade
+    // script.
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
-    fn unhex(value: &str) -> Vec<u8> {
-        (0..value.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&value[i..i + 2], 16).unwrap())
-            .collect()
-    }
-
-    fn kat_key() -> [u8; 32] {
-        std::array::from_fn(|i| 0x80 + i as u8)
-    }
-
-    fn kat_nonce() -> [u8; XNONCE_LEN] {
-        std::array::from_fn(|i| 0x40 + i as u8)
-    }
-
-    const KAT_WIRE: &str = "404142434445464748494a4b4c4d4e4f50515253545556578b69019b2f8281298f3f13a19fd8f8754476520c692bfebd9dd92e8c6223bc3ffc04d7a684cd1c";
-
-    const KAT_LOCKED_DATA_KEY: &str = "404142434445464748494a4b4c4d4e4f5051525354555657c1c977d0f078c441add9e144bcfb19b020a5cbbeed6a4d8ae3844fcb6fee39b97c27b7167a7db911be5926da3cfaa4a9";
-
-    #[test]
-    fn kat_ciphertext_wire_format_is_stable() {
-        let key = kat_key();
-        let aad = b"zerotrust-drive\x00v1\x00blob\x00000001.age";
-        let ciphertext =
-            encrypt_bytes_with_nonce(&key, b"zerotrust-drive v1 blob", aad, kat_nonce()).unwrap();
-        assert_eq!(hex(&ciphertext), KAT_WIRE);
-        let owned_ciphertext = encrypt_bytes_owned_with_nonce(
-            &key,
-            b"zerotrust-drive v1 blob".to_vec(),
-            aad,
-            kat_nonce(),
-        )
-        .unwrap();
-        assert_eq!(hex(&owned_ciphertext), KAT_WIRE);
-        assert_eq!(
-            decrypt_bytes_owned(&key, unhex(KAT_WIRE), aad).unwrap(),
-            b"zerotrust-drive v1 blob"
-        );
-    }
-
+    // Computed with an independent implementation: OpenSSL's Argon2id, HKDF and
+    // AES-GCM through Python's `cryptography`.
     #[test]
     fn kat_key_file_is_stable() {
-        let settings = test_kdf();
-        let mut file = KeyFile::lock("pw", &test_store_key(), settings.clone()).unwrap();
-        file.locked_data_key = encrypt_bytes_with_nonce(
-            &derive_key("pw", &settings),
-            &test_store_key().data_key,
-            &file.aad(),
-            kat_nonce(),
-        )
-        .unwrap();
-        let mut aad = b"zerotrust-drive\0v3\0data-key\0".to_vec();
-        aad.extend_from_slice(&test_store_key().store_id);
-        aad.extend_from_slice(&settings.salt);
-        aad.extend_from_slice(&[8, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
-        assert_eq!(hex(&file.aad()), hex(&aad));
-        assert_eq!(hex(&file.locked_data_key), KAT_LOCKED_DATA_KEY);
-        assert_eq!(file.unlock("pw").unwrap(), test_store_key());
+        for (replaces, aad, locked) in [
+            (
+                Vec::new(),
+                KAT_KEY_FILE_AAD.to_string() + "00000000",
+                KAT_LOCKED_DATA_KEY,
+            ),
+            (
+                vec!["a1".repeat(16), "b2".repeat(16)],
+                KAT_KEY_FILE_AAD.to_string() + "02000000" + &"a1".repeat(16) + &"b2".repeat(16),
+                KAT_RELOCKED_DATA_KEY,
+            ),
+        ] {
+            let passphrase = "correct horse battery staple";
+            let file = KeyFile::lock_replacing(passphrase, &test_store_key(), test_kdf(), replaces)
+                .unwrap();
+            assert_eq!(hex(&file.passphrase_check), KAT_PASSPHRASE_CHECK);
+            assert_eq!(hex(&file.aad()), aad);
+            assert_eq!(hex(&file.locked_data_key), locked);
+            assert_eq!(file.unlock(passphrase).unwrap(), test_store_key());
+        }
     }
+
+    const KAT_PASSPHRASE_CHECK: &str =
+        "733e93d75909fc26c4b014cdd78065b75dca74bbab3ba78f239d43d9ff008870";
+    const KAT_KEY_FILE_AAD: &str = "7a65726f74727573742d6472697665207634206b65792066696c65030000000b0000006165732d3235362d67636d080000006172676f6e326964100000000707070707070707070707070707070708000000010000000100000044444444444444444444444444444444";
+    const KAT_LOCKED_DATA_KEY: &str = "05bab6be60165cd90dad7138e7b52b5b2ed2501c0fc2d30e13e37adbc48690146ad7db0352f01dc8eb55efa92cb1c087";
+    const KAT_RELOCKED_DATA_KEY: &str = "05bab6be60165cd90dad7138e7b52b5b2ed2501c0fc2d30e13e37adbc4869014cf3d0c32c3216bb7467c48cb86e073aa";
 
     #[test]
     fn kat_argon2id_key_derivation_is_stable() {
@@ -1275,14 +1041,6 @@ mod tests {
         assert_eq!(
             hex(&derive_key("correct horse battery staple", &production)),
             "818259b6310026a8e0dbac5d2e6927abcfdb07b32258fac4f61b18b80f929085"
-        );
-    }
-
-    #[test]
-    fn kat_blake2s256_matches_rfc_7693() {
-        assert_eq!(
-            hex(&Blake2s256::digest(b"abc")),
-            "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982"
         );
     }
 }

@@ -3,7 +3,7 @@
 //! A service instance that can never start must not be restarted forever.
 //!
 //! Runs the shipped binary the way `zdrive service run` execs it, against a
-//! copy of the committed v3 format fixture with a wrong passphrase. The
+//! copy of the committed v4 format fixture with a wrong passphrase. The
 //! passphrase is checked before anything is mounted, so this needs no FUSE.
 
 use std::fs;
@@ -22,7 +22,7 @@ impl Sandbox {
         ));
         let _ = fs::remove_dir_all(&root);
         copy_tree(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/format/v3"),
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/format/v4"),
             &root.join("store"),
         );
         fs::create_dir_all(root.join("home")).unwrap();

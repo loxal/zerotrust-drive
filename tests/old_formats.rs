@@ -10,7 +10,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-const FORMATS: [&str; 3] = ["v0", "v1", "v2"];
+const FORMATS: [&str; 4] = ["v0", "v1", "v2", "v3"];
 
 fn passphrase_of(format: &str) -> &'static str {
     match format {
@@ -147,8 +147,8 @@ fn every_command_refuses_an_old_store_and_prints_its_upgrade() {
         for args in [
             &["--decrypted-dir", mount][..],
             &["--encrypted-dir", store, "--decrypted-dir", mount],
-            &["--gc"],
-            &["--compact"],
+            &["verify"],
+            &["--compact", "--confirm-sync-paused"],
             &["change-passphrase"],
             &["setup", "--yes", "--store", store],
             &["doctor"],
@@ -253,7 +253,7 @@ fn old_settings(sandbox: &Sandbox) -> Vec<PathBuf> {
 
 #[test]
 fn old_settings_are_refused_with_the_commands_that_upgrade_them() {
-    let sandbox = Sandbox::new("settings", "v3");
+    let sandbox = Sandbox::new("settings", "v4");
     let store = sandbox.store();
     let store = store.to_str().unwrap();
     let written = old_settings(&sandbox);
@@ -303,7 +303,8 @@ fn printed_commands(said: &str) -> String {
 }
 
 fn paste(sandbox: &Sandbox, commands: &str) {
-    let output = Command::new("sh")
+    let shell = std::env::var("ZDRIVE_TEST_SHELL").unwrap_or_else(|_| "sh".into());
+    let output = Command::new(shell)
         .arg("-c")
         .arg(commands)
         .env("ZEROTRUST_PASSPHRASE", passphrase_of(sandbox.format))
@@ -315,6 +316,7 @@ fn paste(sandbox: &Sandbox, commands: &str) {
 }
 
 /// Needs rustup and, unless they are cached, the scripts' dependencies.
+/// `ZDRIVE_TEST_SHELL` selects another shell than `sh`.
 #[test]
 #[ignore = "installs a Rust nightly and builds the upgrade scripts"]
 fn the_printed_commands_upgrade_what_was_refused() {
@@ -322,14 +324,14 @@ fn the_printed_commands_upgrade_what_was_refused() {
         let sandbox = Sandbox::new("paste", format);
         paste(
             &sandbox,
-            &printed_commands(&text(&sandbox.zdrive(&["--gc"]))),
+            &printed_commands(&text(&sandbox.zdrive(&["verify"]))),
         );
-        let opened = sandbox.zdrive(&["--gc"]);
+        let opened = sandbox.zdrive(&["verify"]);
         assert!(opened.status.success(), "{format}: {}", text(&opened));
         let backup = sandbox.xdg(&format!("data/store.{format}-backup"));
         assert!(backup.is_dir(), "{format}");
     }
-    let sandbox = Sandbox::new("paste-settings", "v3");
+    let sandbox = Sandbox::new("paste-settings", "v4");
     let written = old_settings(&sandbox);
     let refused = text(&sandbox.zdrive(&["--remote", "gdrive", "--decrypted-dir", "mnt"]));
     paste(&sandbox, &printed_commands(&refused));

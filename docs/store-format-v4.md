@@ -24,7 +24,8 @@ is the current state of the drive.
 
 The index, the content tree and the binary encoding are nearly the same as in v3.
 zdrive contains no v3 reader. It recognises older stores by their file names and
-prints the upgrade command.
+prints the upgrade command. `git show v0.28.0:docs/store-format-v3.md`
+describes the old format.
 
 ## Files
 
@@ -99,13 +100,16 @@ forged data: the tag of a page has 128 bits.
 
 HKDF is HKDF-SHA256 of RFC 5869, always extract and then expand, with 32 bytes of
 output. These are all its uses. Integers are little endian, `||` joins bytes, and
-an id is 16 random bytes that are new for every message.
+an id is 16 random bytes that are new for every message. The authenticator of a
+root record is the output itself: only somebody with the data key can compute it,
+and it tells nothing about the key.
 
 | Purpose | Key material | Salt | `info` |
 |---|---|---|---|
 | `passphrase_check` | Argon2id output | store id | `zerotrust-drive v4 passphrase check` |
 | Key of the lock | Argon2id output | store id | `zerotrust-drive v4 lock` |
 | Key of a save | data key | store id | `zerotrust-drive v4 save` \|\| number 64 \|\| id |
+| Authenticator of a root record of a remote | data key | store id | `zerotrust-drive v4 remote head` \|\| number 64 \|\| id of the save |
 | Key of a cleanup record of a remote | data key | store id | `zerotrust-drive v4 remote epoch` \|\| epoch 64 \|\| record id \|\| id |
 | Key of a saved sign-in | Argon2id output | its Argon2id salt | `zerotrust-drive v4 sign-in ` \|\| name of the remote \|\| id |
 
@@ -184,6 +188,10 @@ option.
 The plain bytes of one chunk of at most 4 MiB, on a fixed 4 MiB grid. zdrive does
 not store trailing zeros, and does not store an all-zero chunk at all. A chunk of
 fewer than 4 MiB reads as if zeros followed.
+
+A save can hold data that no index refers to. A program can go on writing to a
+file that was deleted while it was open, and zdrive saves such data only when it
+needs the memory. Compaction removes it later.
 
 ### Tree node
 
@@ -286,16 +294,20 @@ store, and the record: about 20 KB in a store with 100,000 files.
 
 ## A new store
 
-1. `_kdf.json` is written under a staging name and synced, and so is its
+1. The [note](#when-the-newest-save-is-missing) on this computer is written and
+   synced. It says that this computer created the store and saved nothing yet.
+2. `_kdf.json` is written under a staging name and synced, and so is its
    directory. Then it gets its name without ever replacing an existing file, and
    the directory is synced again.
-2. `_zdrive-v4/` and `saves/` are created. Each one is synced, and so is the
+3. `_zdrive-v4/` and `saves/` are created. Each one is synced, and so is the
    directory that holds it.
-3. The first save gets number 1.
+4. The first save gets number 1.
 
-A crash in between leaves no save. zdrive never treats such a directory as an
-empty drive that it may set up again: with a `_kdf.json` it opens only with the
-passphrase chosen then.
+A crash in between leaves no save. zdrive never sets up such a directory again:
+with a `_kdf.json` it opens only with the passphrase chosen then. It also opens
+only on the computer whose note says that nothing was saved yet. On another
+computer the saves may simply not have arrived yet, and starting with an empty
+drive there would create a second save number 1.
 
 ## Saving
 
@@ -364,7 +376,8 @@ id of the newest save it has seen in this store at this path.
   save in its history. Otherwise zdrive refuses the store and says so.
 - `--accept-older-state` skips this one check, once, and writes a new note. It
   skips no other check: a store with two newest saves or a missing file stays
-  refused. A store without any save is refused too if there is a note.
+  refused. A store without any save opens only if the note says that
+  this computer created it and saved nothing yet: number 0 with an id of zeros.
 - The note is written after each mount, save, download and compaction. A save does
   not wait until it is on the disk. That happens within seconds, at each mount and
   at each unmount. After a power failure the note can therefore be a few saves
@@ -416,8 +429,9 @@ Damage found at mount, in the index or a missing file, refuses the store.
 A download can consist of many save files, and none of them may be visible before
 all are there.
 
-1. Write all files to `incoming.partial/`, check that each can be decrypted, and
-   sync them. Then sync the directory itself.
+1. Write each file to `incoming.partial/<number>-<id>.partial`, check that every
+   page can be decrypted, sync it, and rename it to `<number>-<id>`. When all are
+   there, sync the directory.
 2. Read the new state from `saves/` and `incoming.partial/` together, with the
    checks 2 to 5 of a mount. The new newest save must have the current one in its
    history. If not, both sides changed, and nothing is added.
@@ -429,7 +443,11 @@ all are there.
 
 A mount or download that finds `incoming-<number>-<id>/` first repeats step 4. The
 named save must be in one of the two directories, otherwise zdrive refuses the
-store. A leftover `incoming.partial/` is removed.
+store.
+
+A leftover `incoming.partial/` belongs to a download that was interrupted in step 1.
+The next download keeps its finished files, after decrypting them once more, and
+fetches only the others. A drive that is mounted without a remote removes it.
 
 ## Compaction and cleanup
 
@@ -485,8 +503,12 @@ program or the storage behind it withholds one of the two saves, each computer
 sees a valid drive.
 
 `zdrive remote` avoids these problems: it uploads what a save needs first, checks
-it, and only then publishes the save. Its layout is described in
-`src/remote/format.rs`.
+it, and only then publishes the save. A remote holds the save files unchanged,
+collected in packs of about 64 MiB, and one small root record per published save.
+The layout is described in `src/remote/format.rs`. The provider can read the names,
+numbers and sizes of the save files, as it could in any synced folder. zdrive
+believes none of them: a root record counts only with its authenticator, and a save
+only once its pages were decrypted.
 
 A remote keeps `_kdf.json` as numbered key records that are never overwritten:
 `key-<store_id>-<number>-<md5>.json`, one per passphrase change. The highest

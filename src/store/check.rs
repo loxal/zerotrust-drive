@@ -12,9 +12,11 @@ use serde::{Deserialize, Serialize};
 use super::index::FileIndex;
 use super::saves::{ObjectRef, SaveId, Saves};
 use super::{State, content, io_invalid, note};
-use crate::remote::{read_private_file, write_private_file};
+use crate::crypto::load_key_file;
+use crate::remote::{hex, read_private_file, write_private_file};
 use crate::sealed::PAGE_LEN;
 
+const FILE_NAME: &str = "data-check.json";
 const RECORD_VERSION: u32 = 1;
 const MAX_RECORD_LEN: u64 = 16 * 1024 * 1024;
 /// A finished check starts again after this many seconds.
@@ -37,6 +39,8 @@ pub(crate) struct DamagedSave {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Record {
     version: u32,
+    /// Path of the store, for [`known`].
+    folder: String,
     /// Where an unfinished check goes on.
     next: Option<u64>,
     /// When the last complete check ended, in seconds since 1970.
@@ -54,19 +58,14 @@ pub(crate) struct DataCheck {
 impl DataCheck {
     /// An unreadable record only means that the check starts again.
     pub(crate) fn open(state: &Path, store_id: &[u8; 16], base: &Path) -> io::Result<Self> {
-        let path = note::directory(state, store_id, base)?.join("data-check.json");
-        let record = read_private_file(&path, MAX_RECORD_LEN)
-            .ok()
-            .flatten()
-            .and_then(|bytes| serde_json::from_slice::<Record>(&bytes).ok())
-            .filter(|record| record.version == RECORD_VERSION)
-            .unwrap_or_default();
+        let path = note::directory(state, store_id, base)?.join(FILE_NAME);
+        let mut record = read_record(&path).unwrap_or_default();
+        record.folder = base.canonicalize()?.to_string_lossy().into_owned();
         Ok(Self { path, record })
     }
 
-    /// When the last complete check ended, in seconds since 1970.
-    pub(crate) fn finished(&self) -> Option<u64> {
-        self.record.finished
+    pub(crate) fn health(&self) -> Health {
+        Health::of(&self.record)
     }
 
     pub(crate) fn damaged(&self) -> &[DamagedSave] {
@@ -149,6 +148,79 @@ impl DataCheck {
         let bytes = serde_json::to_vec(&self.record).map_err(io::Error::other)?;
         write_private_file(&self.path, &bytes).map_err(|error| io::Error::other(error.to_string()))
     }
+}
+
+fn read_record(path: &Path) -> Option<Record> {
+    let bytes = read_private_file(path, MAX_RECORD_LEN).ok()??;
+    let record: Record = serde_json::from_slice(&bytes).ok()?;
+    (record.version == RECORD_VERSION).then_some(record)
+}
+
+/// What the last check of one store found.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Health {
+    pub(crate) store: String,
+    /// When the last complete check ended, in seconds since 1970.
+    pub(crate) checked_at: Option<u64>,
+    pub(crate) damaged_files: usize,
+}
+
+impl Health {
+    fn of(record: &Record) -> Self {
+        Self {
+            store: record.folder.clone(),
+            checked_at: record.finished,
+            damaged_files: record.damaged.len(),
+        }
+    }
+
+    pub(crate) fn summary(&self) -> String {
+        let checked = self.checked_at.map_or_else(
+            || "not checked completely yet".to_string(),
+            |at| {
+                format!(
+                    "last checked completely on {}",
+                    crate::refusal::utc_text(at)
+                )
+            },
+        );
+        match self.damaged_files {
+            0 => format!("no known damage, {checked}"),
+            files => format!("{files} damaged encrypted file(s), {checked}"),
+        }
+    }
+
+    pub(crate) fn problem(&self) -> Option<String> {
+        (self.damaged_files > 0).then(|| {
+            format!(
+                "{} has {} damaged encrypted file(s). To list your files that need them: zdrive verify --encrypted-dir {}",
+                self.store,
+                self.damaged_files,
+                crate::service::shell_word(&self.store)
+            )
+        })
+    }
+}
+
+/// Every store of this computer that was checked and is still there.
+pub(crate) fn known(state: &Path) -> Vec<Health> {
+    let Ok(entries) = std::fs::read_dir(state.join("stores")) else {
+        return Vec::new();
+    };
+    let mut known: Vec<Health> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let record = read_record(&entry.path().join(FILE_NAME))?;
+            let key_file = load_key_file(Path::new(&record.folder)).ok()??;
+            let name = entry.file_name();
+            let store_id = hex(&key_file.file.store_id);
+            name.to_str()?
+                .starts_with(&store_id)
+                .then(|| Health::of(&record))
+        })
+        .collect();
+    known.sort_by(|left, right| left.store.cmp(&right.store));
+    known
 }
 
 /// What damaged data means for the user.

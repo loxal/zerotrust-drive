@@ -17,6 +17,7 @@ use crate::remote::config::{
 };
 use crate::remote::tls::{self, Connection};
 use crate::service::{self, Runner};
+use crate::store::check::{self, Health};
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct DoctorArgs {
@@ -35,6 +36,8 @@ pub(crate) struct Report {
     bundled_client: Bundled,
     remotes: Vec<Remote>,
     services: Vec<Service>,
+    /// What the checks of the encrypted data found.
+    stores: Vec<Health>,
     /// Linux only.
     systemd: Option<Systemd>,
     telemetry: Option<Telemetry>,
@@ -220,6 +223,7 @@ fn gather(runner: &dyn Runner) -> Report {
         bundled_client: Bundled { desktop, device },
         remotes: Vec::new(),
         services: Vec::new(),
+        stores: Vec::new(),
         systemd: None,
         telemetry: None,
         problems: Vec::new(),
@@ -253,6 +257,9 @@ fn gather(runner: &dyn Runner) -> Report {
                 .into_iter()
                 .map(|status| service_entry(status, &mut report.problems))
                 .collect();
+            report.stores = check::known(&paths.state);
+            let damage = report.stores.iter().filter_map(Health::problem);
+            report.problems.extend(damage);
             for advice in crate::upgrade::known_old_data(&paths) {
                 // A refused service already said so.
                 if !report.problems.iter().any(|known| known.contains(&advice)) {
@@ -730,6 +737,12 @@ impl Report {
                 out.push_str(&format!("  {}\n", service.summary));
             }
         }
+        if !self.stores.is_empty() {
+            out.push_str("encrypted data:\n");
+            for health in &self.stores {
+                out.push_str(&format!("  {}: {}\n", health.store, health.summary()));
+            }
+        }
         if let Some(systemd) = &self.systemd {
             let option = |value: Option<bool>| value.map_or("unknown", yes);
             out.push_str(&format!(
@@ -794,6 +807,7 @@ pub(crate) fn plain_report_for_tests(paths: &Paths) -> (String, serde_json::Valu
         },
         remotes: listed,
         services: Vec::new(),
+        stores: Vec::new(),
         systemd: None,
         telemetry: None,
         problems: Vec::new(),
@@ -1188,6 +1202,11 @@ mod tests {
             },
             remotes: Vec::new(),
             services: Vec::new(),
+            stores: vec![Health {
+                store: "/data/store".to_string(),
+                checked_at: None,
+                damaged_files: 1,
+            }],
             systemd: None,
             telemetry: None,
             problems: Vec::new(),
@@ -1200,6 +1219,10 @@ mod tests {
         let text = report.to_text();
         assert!(text.contains("bundled Google client: desktop yes, device no"));
         assert!(text.contains("problems: none"));
+        assert!(
+            text.contains("encrypted data:\n  /data/store: 1 damaged encrypted file(s),"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -1235,6 +1258,7 @@ mod tests {
             },
             remotes: Vec::new(),
             services: Vec::new(),
+            stores: Vec::new(),
             systemd: Some(ubuntu),
             telemetry: None,
             problems: Vec::new(),
@@ -1321,6 +1345,7 @@ mod tests {
             },
             remotes: listed,
             services: Vec::new(),
+            stores: Vec::new(),
             systemd: None,
             telemetry: None,
             problems: Vec::new(),
@@ -1624,6 +1649,7 @@ mod tests {
             },
             remotes: listed,
             services: Vec::new(),
+            stores: Vec::new(),
             systemd: None,
             telemetry: None,
             problems: Vec::new(),

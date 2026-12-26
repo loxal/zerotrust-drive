@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
 
 //! `zdrive change-passphrase` with the shipped binary and a copy of the
-//! committed v3 format fixture. Needs no FUSE.
+//! committed v4 format fixture. Needs no FUSE.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -62,7 +62,7 @@ impl Sandbox {
         self.zdrive(
             Some(passphrase),
             None,
-            &["--encrypted-dir", "store", "--gc"],
+            &["verify", "--encrypted-dir", "store"],
         )
         .status
         .success()
@@ -98,7 +98,7 @@ fn stderr(output: &Output) -> String {
 
 #[test]
 fn the_new_passphrase_opens_the_store_and_the_old_one_no_longer_does() {
-    let sandbox = Sandbox::new("roundtrip", "v3");
+    let sandbox = Sandbox::new("roundtrip", "v4");
     assert!(sandbox.opens_with(OLD));
     let changed = sandbox.change(Some(OLD), Some(NEW), &[]);
     assert!(changed.status.success(), "{changed:?}");
@@ -115,7 +115,7 @@ fn the_new_passphrase_opens_the_store_and_the_old_one_no_longer_does() {
 
 #[test]
 fn a_relative_passphrase_file_is_found_from_the_callers_directory() {
-    let sandbox = Sandbox::new("relative", "v3");
+    let sandbox = Sandbox::new("relative", "v4");
     let file = sandbox.0.join("secret");
     fs::write(&file, OLD).unwrap();
     fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
@@ -126,7 +126,7 @@ fn a_relative_passphrase_file_is_found_from_the_callers_directory() {
 
 #[test]
 fn a_wrong_or_missing_passphrase_changes_nothing() {
-    let sandbox = Sandbox::new("wrong", "v3");
+    let sandbox = Sandbox::new("wrong", "v4");
     let before = sandbox.key_file();
     let wrong = sandbox.change(Some("not the passphrase"), Some(NEW), &[]);
     assert_eq!(wrong.status.code(), Some(1), "{wrong:?}");
@@ -137,7 +137,7 @@ fn a_wrong_or_missing_passphrase_changes_nothing() {
 
 #[test]
 fn an_older_store_is_sent_to_its_upgrade_script() {
-    for format in ["v0", "v1", "v2"] {
+    for format in ["v0", "v1", "v2", "v3"] {
         let sandbox = Sandbox::new(format, format);
         let refused = sandbox.change(Some(OLD), Some(NEW), &[]);
         assert_eq!(refused.status.code(), Some(1), "{refused:?}");

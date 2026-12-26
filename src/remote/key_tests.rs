@@ -446,8 +446,7 @@ fn garbage_collection_works_across_a_passphrase_change() {
             &env.remote(),
             &b.store.key,
             &b.paths.remote_state(&remote_name()),
-            None,
-            Some(&mut b.state(&env)),
+            Some((&b.store.store, &b.state(&env))),
             options,
         )
         .unwrap();

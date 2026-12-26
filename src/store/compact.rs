@@ -89,6 +89,11 @@ pub(crate) fn compact(
 }
 
 fn set_aside_unused(store: &Store, usage: &Usage) -> io::Result<()> {
+    // A save that another computer added since would look unused.
+    store
+        .saves()
+        .check_unchanged()
+        .map_err(|failure| failure.error)?;
     let unused: Vec<SaveId> = store
         .saves()
         .list()?

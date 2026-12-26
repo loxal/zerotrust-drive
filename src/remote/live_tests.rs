@@ -151,17 +151,10 @@ impl Live {
         state: &Path,
     ) -> Result<Summary, RemoteError> {
         let started = Instant::now();
-        let kind = inspect_store(base, "store").map_err(RemoteError::Local)?;
-        admit(action, kind, &RemoteName::parse("live").unwrap(), "store")?;
-        let outcome = execute(
-            action,
-            kind,
-            &self.remote(),
-            base,
-            "store",
-            PASSPHRASE,
-            state,
-        );
+        let target = Target::for_test(base, state)?;
+        let name = RemoteName::parse("live").unwrap();
+        admit(action, target.kind, &name, target.display)?;
+        let outcome = execute(action, &self.remote(), &target, PASSPHRASE);
         eprintln!("{action:?} took {:.2?}", started.elapsed());
         if let Ok(summary) = &outcome {
             for line in &summary.lines {

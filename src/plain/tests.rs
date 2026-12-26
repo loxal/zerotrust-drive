@@ -1115,7 +1115,7 @@ fn a_failed_state_write_at_any_point_loses_nothing() {
 
 #[test]
 fn refuses_unmarked_store_and_binned_folders() {
-    use crate::remote::gdrive::{OLD_STORE_MARKER, STORE_MARKER};
+    use crate::remote::gdrive::{OLD_STORE_MARKERS, STORE_MARKER};
 
     let env = Env::new();
     let unmarked = env.fake.insert(ROOT_ID, "Plain", Some(FOLDER_MIME), b"");
@@ -1125,7 +1125,7 @@ fn refuses_unmarked_store_and_binned_folders() {
     assert!(error.contains("not marked for plain sync"), "{error}");
 
     // Stores of older versions stay protected as well.
-    for marker in [STORE_MARKER, OLD_STORE_MARKER] {
+    for marker in [STORE_MARKER].into_iter().chain(OLD_STORE_MARKERS) {
         let id = env.drive.generate_ids(1).unwrap().remove(0);
         let props = BTreeMap::from([(MARKER_KEY.to_string(), marker.to_string())]);
         let store = env

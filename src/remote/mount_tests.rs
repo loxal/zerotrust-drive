@@ -7,10 +7,9 @@ use crate::fs::ZeroTrustFs;
 use crate::remote::TestDir;
 use crate::remote::fake::{FakeDrive, Fault, Op};
 use crate::remote::gdrive::{GoogleDrive, TokenSource};
-use crate::remote::sync::tests::{Env, PASSPHRASE, Store, content};
+use crate::remote::sync::tests::{Env, PASSPHRASE, Store, content, newest};
 use crate::remote::tls::{TlsPolicy, opt_out_command};
 use crate::remote::tls_tests::{Supports, TlsServer, refusal_text};
-use crate::store::testing::load;
 
 const FAST: Timing = Timing {
     watch: Duration::from_millis(40),
@@ -60,7 +59,7 @@ fn edit(ztfs: &ZeroTrustFs, bytes: &[u8]) {
 }
 
 fn local_number(store: &Store) -> u64 {
-    load(&store.base, &store.key).unwrap().1.number()
+    newest(store).number
 }
 
 fn remote_has(env: &Env, number: u64) -> bool {
@@ -262,7 +261,7 @@ fn a_diverged_remote_blocks_writes_and_names_the_way_out() {
     // The same generation number with different contents.
     let ztfs = mount(&store);
     edit(&ztfs, &content(9, 200));
-    assert_eq!(local_number(&store), other.head.number());
+    assert_eq!(local_number(&store), other.head.number);
     let mut replicator = prepared(&env, &store)
         .start_with(ztfs.inner.clone(), FAST)
         .unwrap();
@@ -470,6 +469,8 @@ fn startup_catch_up_goes_offline_within_shared_deadline() {
             display: "test-store".to_string(),
             passphrase: PASSPHRASE.to_string(),
             state_dir: &state_dir,
+            state_root: state_root.path(),
+            accept_older_state: false,
             startup_deadline: Duration::from_millis(350),
         },
         env.fake.client(),
@@ -501,6 +502,8 @@ fn startup_catch_up_goes_offline_within_shared_deadline() {
             display: "test-store".to_string(),
             passphrase: PASSPHRASE.to_string(),
             state_dir: &state_dir,
+            state_root: state_root.path(),
+            accept_older_state: false,
             startup_deadline: Duration::from_millis(350),
         },
         env.fake.client(),
@@ -515,6 +518,88 @@ fn startup_catch_up_goes_offline_within_shared_deadline() {
     assert_eq!(local_number(&store), base_gen);
     assert!(prepared.provider.deadline().is_none());
     env.fake.set_delay(None);
+}
+
+/// Only a folder that was never pushed to may count as empty: a mount that takes
+/// an incomplete remote for one would go on from an older save.
+#[test]
+fn a_remote_that_lost_a_pack_is_not_taken_for_an_empty_one() {
+    let env = Env::new();
+    let store = Store::origin("mount-lost-pack");
+    drop(prepared(&env, &store));
+    env.push(&store).unwrap();
+    let mut other = env.clone_store("mount-lost-pack-other");
+    let packs: Vec<String> = env.named(".zpk").into_iter().map(|file| file.id).collect();
+    other.write("b.bin", content(5, 1000));
+    env.push(&other).unwrap();
+    let new = env.named(".zpk").into_iter().map(|file| file.id);
+    let new: Vec<String> = new.filter(|id| !packs.contains(id)).collect();
+    assert_eq!(new.len(), 1);
+    env.fake.remove(&new[0]);
+
+    let state_root = TestDir::new("mount-lost-pack-state");
+    let result = prepare_with(
+        Startup {
+            name: name(),
+            folder_id: env.folder.clone(),
+            folder_hint: "ZeroTrust Drive",
+            kind: StoreKind::Ready,
+            base: &store.base,
+            display: "test-store".to_string(),
+            passphrase: PASSPHRASE.to_string(),
+            state_dir: &state_root.path().join("state"),
+            state_root: state_root.path(),
+            accept_older_state: false,
+            startup_deadline: LIMIT,
+        },
+        env.fake.client(),
+        || Ok(()),
+    );
+    let error = result.err().unwrap().to_string();
+    assert!(error.contains("is in no intact pack"), "{error}");
+}
+
+#[test]
+fn a_store_that_lost_its_newest_save_gets_it_back_only_on_request() {
+    let env = Env::new();
+    let mut store = Store::origin("mount-lost-save");
+    let state_root = TestDir::new("mount-lost-save-state");
+    let state_dir = state_root.path().join("state");
+    let start = |store: &Store, accept_older_state| {
+        prepare_with(
+            Startup {
+                name: name(),
+                folder_id: env.folder.clone(),
+                folder_hint: "ZeroTrust Drive",
+                kind: StoreKind::Ready,
+                base: &store.base,
+                display: "test-store".to_string(),
+                passphrase: PASSPHRASE.to_string(),
+                state_dir: &state_dir,
+                state_root: state_root.path(),
+                accept_older_state,
+                startup_deadline: LIMIT,
+            },
+            env.fake.client(),
+            || Ok(()),
+        )
+    };
+    env.push(&store).unwrap();
+    let mut other = env.clone_store("mount-lost-save-other");
+    other.write("b.txt", content(5, 1000));
+    env.push(&other).unwrap();
+    // The download is noted as seen, so its loss is noticed.
+    drop(start(&store, false).unwrap());
+    store.reload();
+    assert_eq!(store.contents(), other.contents());
+    std::fs::remove_file(store.save_path(&newest(&store))).unwrap();
+
+    let error = start(&store, false).err().unwrap().to_string();
+    assert!(error.contains("--accept-older-state"), "{error}");
+    drop(start(&store, true).unwrap());
+    store.reload();
+    assert_eq!(store.contents(), other.contents());
+    drop(start(&store, false).unwrap());
 }
 
 #[test]
@@ -547,6 +632,8 @@ fn bootstrap_uses_production_retry_policy_instead_of_startup_cap() {
             display: "bootstrap-store".to_string(),
             passphrase: PASSPHRASE.to_string(),
             state_dir: &state_dir,
+            state_root: state_root.path(),
+            accept_older_state: false,
             startup_deadline: Duration::from_millis(40),
         },
         env.fake.client(),
@@ -581,6 +668,8 @@ fn mount_replicates_commits_and_releases_lease_through_non_drive_provider() {
             display: "mem-store".to_string(),
             passphrase: PASSPHRASE.to_string(),
             state_dir: &state_dir,
+            state_root: state_root.path(),
+            accept_older_state: false,
             startup_deadline: Duration::from_secs(5),
         },
         provider.clone(),
@@ -644,6 +733,8 @@ fn mount_replicates_commits_and_releases_lease_against_yandex_disk_http() {
             display: "yandex-store".to_string(),
             passphrase: PASSPHRASE.to_string(),
             state_dir: &state_dir,
+            state_root: state_root.path(),
+            accept_older_state: false,
             startup_deadline: Duration::from_secs(5),
         },
         fake.client(),
@@ -794,6 +885,8 @@ fn a_refused_key_exchange_ends_the_start_instead_of_mounting_offline() {
             display: "test-store".to_string(),
             passphrase: PASSPHRASE.to_string(),
             state_dir: &state_root.path().join("state"),
+            state_root: state_root.path(),
+            accept_older_state: false,
             startup_deadline: LIMIT,
         },
         drive,

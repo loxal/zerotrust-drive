@@ -5,9 +5,9 @@
 //! Before the mount, the local store catches up with the remote: an empty
 //! directory is filled from it and an existing replica fast-forwards. While
 //! the drive is mounted, every local root publication wakes the replicator
-//! thread, which pushes the newest generation; a burst of commits becomes
+//! thread, which pushes the newest save; a burst of commits becomes
 //! one push. When idle, it watches the remote for another writer and renews
-//! this replica's lease. On unmount it pushes the final generation within a
+//! this replica's lease. On unmount it pushes the final save within a
 //! bounded wait.
 //!
 //! Remote trouble never touches local durability. Transient failures retry
@@ -26,7 +26,7 @@ use crate::refusal::{self, Class, Failure};
 use crate::telemetry::{self, Field, Level};
 
 use super::RemoteError;
-use super::cli::{self, Action, StoreKind};
+use super::cli::{self, Action, StoreKind, Target};
 use super::config::{Paths, RemoteConfig, RemoteMode, RemoteName};
 use super::keys::KeyStatus;
 use super::lease;
@@ -34,8 +34,8 @@ use super::provider::RemoteProvider;
 use super::state::RemoteState;
 use super::sync::{self, LocalStore, PushReport, Relation, Remote, Watch};
 
-/// Exit status of a mount that ended before the remote held its final
-/// generation (`EX_TEMPFAIL`). Local data is durable either way.
+/// Exit status of a mount that ended before the remote held its last
+/// save (`EX_TEMPFAIL`). Local data is durable either way.
 pub(crate) const EXIT_UNSYNCED: i32 = 75;
 /// How long an unmount waits for the final push.
 pub(crate) const FINAL_WAIT: Duration = Duration::from_secs(600);
@@ -79,7 +79,7 @@ impl Timing {
 /// How automatic sync ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
-    /// The remote holds the final local generation.
+    /// The remote holds the final local save.
     Synced(u64),
     /// Another replica's fresh lease kept the mount read-only.
     ReadOnly,
@@ -117,6 +117,7 @@ pub(crate) fn prepare(
     base: &Path,
     lock: &crate::DriveOperationLock,
     passphrase_file: Option<&Path>,
+    accept_older_state: bool,
     terminal: Option<&mut TerminalReader>,
 ) -> Result<Prepared, Failure> {
     let refused =
@@ -155,7 +156,9 @@ pub(crate) fn prepare(
             base,
             display,
             passphrase,
+            state_root: &paths.state,
             state_dir: &state_dir,
+            accept_older_state,
             startup_deadline: STARTUP_DEADLINE,
         },
         provider,
@@ -171,7 +174,9 @@ struct Startup<'a> {
     base: &'a Path,
     display: String,
     passphrase: String,
+    state_root: &'a Path,
     state_dir: &'a Path,
+    accept_older_state: bool,
     startup_deadline: Duration,
 }
 
@@ -188,7 +193,9 @@ fn prepare_with<P: RemoteProvider + 'static>(
         base,
         display,
         passphrase,
+        state_root,
         state_dir,
+        accept_older_state,
         startup_deadline,
     } = startup;
     let policy = provider.retry_policy();
@@ -210,15 +217,15 @@ fn prepare_with<P: RemoteProvider + 'static>(
     };
     note(&name, &format!("syncing with {folder_hint}"));
     revalidate()?;
-    match cli::execute(
-        Action::Pull,
+    let target = Target {
         kind,
-        &remote,
         base,
-        &display,
-        &passphrase,
+        display: &display,
+        state_root,
         state_dir,
-    ) {
+        accept_older_state,
+    };
+    match cli::execute(Action::Pull, &remote, &target, &passphrase) {
         Ok(summary) => {
             for line in summary.lines {
                 note(&name, &line);
@@ -228,12 +235,19 @@ fn prepare_with<P: RemoteProvider + 'static>(
             online = false;
             offline(&name, provider.display_name(), &error);
         }
-        Err(RemoteError::NotFound(_)) if kind != StoreKind::PendingBootstrap => {
+        Err(missing @ (RemoteError::NoStore(_) | RemoteError::NotFound(_)))
+            if kind != StoreKind::PendingBootstrap =>
+        {
             match provider.get(&folder_id) {
-                Ok(folder) if !folder.trashed => note(
-                    &name,
-                    "the remote holds no store yet; the first upload creates it",
-                ),
+                Ok(folder) if !folder.trashed => {
+                    if !matches!(missing, RemoteError::NoStore(_)) {
+                        return Err(refusal(&name, &missing));
+                    }
+                    note(
+                        &name,
+                        "the remote holds no store yet; the first upload creates it",
+                    );
+                }
                 Ok(_) | Err(RemoteError::NotFound(_)) => {
                     return Err(Failure::refused(
                         Class::DriveFolder,
@@ -448,11 +462,11 @@ struct Shared {
 struct Signal {
     /// A local root was published since the replicator last looked.
     dirty: bool,
-    /// The drive is unmounted: push the final generation.
+    /// The drive is unmounted: push the final save.
     stop: bool,
     /// Leave the final push unfinished.
     abandoned: bool,
-    /// The final push uploaded a new generation.
+    /// The final push uploaded a new save.
     uploaded: bool,
     outcome: Option<Outcome>,
 }
@@ -483,7 +497,7 @@ pub(crate) struct Replicator {
 }
 
 impl Replicator {
-    /// Pushes the final generation after the drive was unmounted and its
+    /// Pushes the final save after the drive was unmounted and its
     /// state flushed. Waits at most `limit`; a signal abandons the wait.
     pub(crate) fn finish(&mut self, limit: Duration) -> Outcome {
         let Some(thread) = self.thread.take() else {
@@ -523,11 +537,11 @@ impl Replicator {
                     announced = true;
                     let hint = if crate::shutdown::is_unattended() {
                         format!(
-                            "uploading the final generation for up to {} s; the next start uploads whatever is left",
+                            "uploading the final save for up to {} s; the next start uploads whatever is left",
                             limit.as_secs()
                         )
                     } else {
-                        "uploading the final generation; press Ctrl+C to leave it for the next push"
+                        "uploading the final save; press Ctrl+C to leave it for the next push"
                             .to_string()
                     };
                     note(&self.name, &hint);
@@ -564,7 +578,7 @@ fn report(name: &RemoteName, display: &str, outcome: &Outcome) -> i32 {
     let retry = format!("zdrive remote push --remote {name} --encrypted-dir {display}");
     match outcome {
         Outcome::Synced(number) => {
-            note(name, &format!("holds the final generation {number}"));
+            note(name, &format!("holds the final save {number}"));
             0
         }
         Outcome::ReadOnly => 0,
@@ -606,7 +620,7 @@ enum Step {
 
 /// Schedule of the replicator loop.
 struct Plan {
-    /// A local generation may be newer than the remote head.
+    /// A local save may be newer than the remote head.
     pending: bool,
     retry_at: Option<Instant>,
     delay: Duration,
@@ -680,10 +694,9 @@ impl Worker {
             log: &log,
         };
         let local = LocalStore {
-            base: &inner.base_path,
             key: &inner.key,
             kdf_bytes: inner.key_file(),
-            pin: inner.namespace_pin(),
+            store: &inner.store,
             display,
         };
         operation(&remote, &local, state)
@@ -789,7 +802,7 @@ impl Worker {
         }
     }
 
-    /// Pushes until the remote holds the final generation, retrying
+    /// Pushes until the remote holds the final save, retrying
     /// transient failures until the unmount stops waiting.
     fn finish(&mut self, shared: &Shared, plan: &Plan) -> Outcome {
         if !plan.pending
@@ -856,14 +869,9 @@ impl Worker {
             note(
                 &self.name,
                 &format!(
-                    "uploaded generation {}: {}",
+                    "uploaded save {}: {}",
                     report.number,
-                    cli::transfer(
-                        report.generations,
-                        report.objects,
-                        report.packs,
-                        report.bytes
-                    )
+                    cli::transfer(report.saves, report.packs, report.bytes)
                 ),
             );
         }
@@ -909,7 +917,8 @@ impl Worker {
             | RemoteError::Format(_)
             | RemoteError::PostQuantum(_)
             | RemoteError::Integrity(_)
-            | RemoteError::NotFound(_) => Step::Halt(Outcome::Failed(error.to_string())),
+            | RemoteError::NotFound(_)
+            | RemoteError::NoStore(_) => Step::Halt(Outcome::Failed(error.to_string())),
         }
     }
 
@@ -917,14 +926,14 @@ impl Worker {
     fn blocked(&self, watch: &Watch) -> Outcome {
         let remote = watch.remote.map_or_else(
             || "another store".to_string(),
-            |number| format!("generation {number}"),
+            |number| format!("save {number}"),
         );
         let unpushed = self
             .state
             .record
             .synced
             .as_ref()
-            .is_none_or(|synced| synced.number != watch.local);
+            .is_none_or(|synced| synced.number() != Some(watch.local));
         let advice = if watch.relation == Relation::RemoteAhead && !unpushed {
             "unmount and mount again to fast-forward to it".to_string()
         } else {
@@ -934,7 +943,7 @@ impl Worker {
             )
         };
         Outcome::Blocked(format!(
-            "another replica published {remote} while local generation {} was mounted; {advice}",
+            "another replica published {remote} while local save {} was mounted; {advice}",
             watch.local
         ))
     }

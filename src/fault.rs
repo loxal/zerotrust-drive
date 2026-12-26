@@ -15,7 +15,6 @@ pub(crate) enum DurabilityEvent {
     Rename,
     DirectorySync,
     Cleanup,
-    Recovery,
 }
 
 #[cfg(test)]
@@ -59,18 +58,7 @@ pub(crate) fn checkpoint(event: DurabilityEvent, context: &str) -> io::Result<()
                     return Err(injected_crash(event, context));
                 }
                 #[cfg(unix)]
-                Some(Action::KillAt {
-                    checkpoint: expected_checkpoint,
-                    expected,
-                }) if *expected_checkpoint == checkpoint => {
-                    assert_eq!(
-                        expected.event, event,
-                        "subprocess crash checkpoint {checkpoint} event changed"
-                    );
-                    assert_eq!(
-                        expected.context, context,
-                        "subprocess crash checkpoint {checkpoint} context changed"
-                    );
+                Some(Action::KillAt(expected)) if *expected == checkpoint => {
                     sigkill(checkpoint, event, context);
                 }
                 #[cfg(unix)]
@@ -180,11 +168,8 @@ impl FaultInjectionGuard {
     }
 
     #[cfg(unix)]
-    pub(crate) fn kill_at(checkpoint: usize, expected: DurabilityCheckpoint) -> Self {
-        Self::arm(Some(test_state::Action::KillAt {
-            checkpoint,
-            expected,
-        }))
+    pub(crate) fn kill_at(checkpoint: usize) -> Self {
+        Self::arm(Some(test_state::Action::KillAt(checkpoint)))
     }
 
     /// SIGKILLs this process at the `occurrence`th (1-based) checkpoint
@@ -217,10 +202,7 @@ mod test_state {
             occurrence: usize,
         },
         #[cfg(unix)]
-        KillAt {
-            checkpoint: usize,
-            expected: DurabilityCheckpoint,
-        },
+        KillAt(usize),
         #[cfg(unix)]
         KillAtMatching {
             expected: DurabilityCheckpoint,

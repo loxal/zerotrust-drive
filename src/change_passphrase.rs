@@ -359,7 +359,7 @@ mod tests {
     use crate::service::Platform;
     use crate::service::testing::{FakeRunner, exit, host};
     use crate::store::testing::{
-        TEST_PASSPHRASE, cheap_kdf, commit_index, index_with_file, load, test_key, write_key_file,
+        TEST_PASSPHRASE, cheap_kdf, empty_index, test_key, write_key_file,
     };
 
     const NEW: &str = "the next passphrase";
@@ -379,7 +379,13 @@ mod tests {
             std::fs::create_dir(&store).unwrap();
             let store = std::fs::canonicalize(store).unwrap();
             write_key_file(&store, &test_key());
-            commit_index(&store, &test_key(), &index_with_file("kept.txt"), None).unwrap();
+            crate::store::Store::create_directories(&store).unwrap();
+            let saves = crate::store::Store::open(&store, &test_key()).unwrap();
+            let writer = saves.begin(None).unwrap();
+            let files = std::collections::BTreeMap::new();
+            saves
+                .commit(writer, &mut None, &empty_index(), &files)
+                .unwrap();
             Self { dir, paths, store }
         }
 
@@ -485,7 +491,8 @@ mod tests {
         assert!(!report.lines.iter().any(|line| line.contains("next sync")));
         assert!(setup.opens_with(NEW) && !setup.opens_with(TEST_PASSPHRASE));
         assert_eq!(entries(), before);
-        load(&setup.store, &test_key()).unwrap();
+        let saves = crate::store::Store::open(&setup.store, &test_key()).unwrap();
+        assert!(saves.load().unwrap().is_some());
     }
 
     #[test]

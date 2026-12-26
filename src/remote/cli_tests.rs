@@ -31,17 +31,10 @@ fn run_command(
     base: &Path,
     state: &Path,
 ) -> Result<Summary, RemoteError> {
-    let kind = inspect_store(base, "store").map_err(RemoteError::Local)?;
-    admit(action, kind, &RemoteName::parse("test").unwrap(), "store")?;
-    execute(
-        action,
-        kind,
-        &env.remote(),
-        base,
-        "store",
-        PASSPHRASE,
-        state,
-    )
+    let target = Target::for_test(base, state)?;
+    let name = RemoteName::parse("test").unwrap();
+    admit(action, target.kind, &name, target.display)?;
+    execute(action, &env.remote(), &target, PASSPHRASE)
 }
 
 #[test]
@@ -112,10 +105,7 @@ fn push_bootstrap_pull_status_and_verify_run_through_execute() {
     let origin_state = origin.dir.path().join("cli-state");
     let pushed = run_command(&env, Action::Push, &origin.base, &origin_state).unwrap();
     assert!(pushed.healthy);
-    assert!(
-        pushed.lines[0].starts_with("pushed generation"),
-        "{pushed:?}"
-    );
+    assert!(pushed.lines[0].starts_with("pushed save"), "{pushed:?}");
 
     let dir = TestDir::new("cli-replica");
     let base = dir.path().join("store");
@@ -124,7 +114,7 @@ fn push_bootstrap_pull_status_and_verify_run_through_execute() {
     assert_eq!(inspect_store(&base, "replica").unwrap(), StoreKind::Absent);
     let cloned = run_command(&env, Action::Pull, &base, &replica_state).unwrap();
     assert!(
-        cloned.lines[0].starts_with("new replica at generation"),
+        cloned.lines[0].starts_with("new replica at save 1"),
         "{cloned:?}"
     );
     assert_eq!(inspect_store(&base, "replica").unwrap(), StoreKind::Ready);
@@ -134,6 +124,8 @@ fn push_bootstrap_pull_status_and_verify_run_through_execute() {
         status.lines.contains(&"state: in sync".to_string()),
         "{status:?}"
     );
+    let checked = "local data: no known damage, not checked completely yet";
+    assert!(status.lines.contains(&checked.to_string()), "{status:?}");
 
     origin.write("later.txt", content(9, 5_000));
     run_command(&env, Action::Push, &origin.base, &origin_state).unwrap();
@@ -145,10 +137,7 @@ fn push_bootstrap_pull_status_and_verify_run_through_execute() {
         "{behind:?}"
     );
     let pulled = run_command(&env, Action::Pull, &base, &replica_state).unwrap();
-    assert!(
-        pulled.lines[0].starts_with("pulled generation"),
-        "{pulled:?}"
-    );
+    assert!(pulled.lines[0].starts_with("pulled save 2"), "{pulled:?}");
     let again = run_command(&env, Action::Push, &base, &replica_state).unwrap();
     assert!(again.lines[0].starts_with("up to date"), "{again:?}");
 
@@ -163,17 +152,8 @@ fn a_wrong_passphrase_is_named_and_touches_no_sync_state() {
     let env = Env::new();
     let origin = Store::origin("cli-wrong");
     let state = origin.dir.path().join("cli-state");
-    let kind = inspect_store(&origin.base, "store").unwrap();
-    let error = execute(
-        Action::Push,
-        kind,
-        &env.remote(),
-        &origin.base,
-        "store",
-        "not the passphrase",
-        &state,
-    )
-    .unwrap_err();
+    let target = Target::for_test(&origin.base, &state).unwrap();
+    let error = execute(Action::Push, &env.remote(), &target, "not the passphrase").unwrap_err();
     assert!(
         matches!(&error, RemoteError::Auth(message) if message.contains("wrong passphrase")),
         "{error}"
@@ -548,7 +528,7 @@ fn a_mirror_binds_my_drive_by_its_real_id() {
 #[test]
 fn a_folder_of_an_older_version_is_never_ignored_silently() {
     use crate::remote::fake::{FakeDrive, ROOT_ID};
-    use crate::remote::gdrive::{MARKER_KEY, OLD_STORE_MARKER, STORE_MARKER};
+    use crate::remote::gdrive::{MARKER_KEY, OLD_STORE_MARKERS, STORE_MARKER};
 
     let fake = FakeDrive::start();
     let drive = fake.client();
@@ -562,34 +542,31 @@ fn a_folder_of_an_older_version_is_never_ignored_silently() {
     let marker = |value: &str| {
         std::collections::BTreeMap::from([(MARKER_KEY.to_string(), value.to_string())])
     };
-    let old = drive
-        .create_folder_with(
-            ROOT_ID,
-            "ZeroTrust Drive",
-            &drive.generate_ids(1).unwrap().remove(0),
-            &marker(OLD_STORE_MARKER),
-        )
-        .unwrap()
-        .id;
+    let old = OLD_STORE_MARKERS.map(|value| {
+        let id = drive.generate_ids(1).unwrap().remove(0);
+        drive
+            .create_folder_with(ROOT_ID, "ZeroTrust Drive", &id, &marker(value))
+            .unwrap()
+            .id
+    });
 
     let before = fake.files().len();
     let error = choose("ZeroTrust Drive", false).unwrap_err();
     assert!(
-        error.contains(&old) && error.contains("--folder-name"),
+        old.iter().any(|id| error.contains(id)) && error.contains("--folder-name"),
         "{error}"
     );
     assert_eq!(fake.files().len(), before);
 
     // A chosen name starts a new drive, and is found again without asking.
     let (new, _) = choose("Second drive", true).unwrap();
-    assert_ne!(new.id, old);
+    assert!(!old.contains(&new.id));
     assert_eq!(new.app_properties, marker(STORE_MARKER));
     let (again, _) = choose("ZeroTrust Drive", false).unwrap();
     assert_eq!(again.id, new.id);
-    assert_eq!(
-        fake.file(&old).unwrap().app_properties,
-        marker(OLD_STORE_MARKER)
-    );
+    for (id, value) in old.iter().zip(OLD_STORE_MARKERS) {
+        assert_eq!(fake.file(id).unwrap().app_properties, marker(value));
+    }
 }
 
 #[test]
@@ -862,7 +839,6 @@ fn yandex_remote_auth_flags_parse_and_accept_provider_aliases() {
 
 #[test]
 fn remote_gc_cli_flags_validation_and_passphrase_refusal() {
-    // Parses flags including the --prune-before-checkpoint alias.
     match remote_command(&[
         "remote",
         "gc",
@@ -870,7 +846,6 @@ fn remote_gc_cli_flags_validation_and_passphrase_refusal() {
         "gd",
         "--apply",
         "--confirm-no-active-writers",
-        "--prune-before-checkpoint",
         "--repack",
         "--repack-min-dead-percent",
         "75",
@@ -884,7 +859,6 @@ fn remote_gc_cli_flags_validation_and_passphrase_refusal() {
             assert!(args.encrypted_dir.is_none());
             assert!(args.apply);
             assert!(args.confirm_no_active_writers);
-            assert!(args.prune_pre_checkpoint);
             assert!(args.repack);
             assert_eq!(args.repack_min_dead_percent, 75);
             assert_eq!(args.repack_max_bytes, 1_048_576);
@@ -945,7 +919,7 @@ fn remote_gc_cli_runs_with_and_without_encrypted_dir_and_refuses_plain_remote() 
     let preview_with_local = execute_gc(
         "test",
         &env.remote(),
-        Some((&origin.base, "store", &origin_state)),
+        Some(&Target::for_test(&origin.base, &origin_state).unwrap()),
         remote_dir,
         PASSPHRASE,
         GcOptions::default(),

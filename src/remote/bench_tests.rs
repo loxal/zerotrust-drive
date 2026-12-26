@@ -11,9 +11,8 @@
 //!   fresh folder below the remote's folder.
 //!
 //! The clock starts once the store is durable locally. The native poller
-//! also records how long Drive showed a `_root.age` whose objects it did
-//! not hold yet: the window in which another machine would read a broken
-//! store. Each workload appends one JSON line per arm to
+//! also records how long Drive showed a save without the older ones that it
+//! needs: the window in which another machine would read a broken store. Each workload appends one JSON line per arm to
 //! `ZDRIVE_BENCH_OUT`. Drive for desktop itself is never touched.
 //!
 //! ```fish
@@ -43,16 +42,14 @@ use crate::remote::TestDir;
 use crate::remote::cli::Action;
 use crate::remote::cli::live::{Account, Live, check_mirror, empty_replica};
 use crate::remote::gdrive::GoogleDrive;
-use crate::remote::sync::tests::{PASSPHRASE, Store, content};
-use crate::store::testing::load;
+use crate::remote::sync::tests::{PASSPHRASE, Store, content, newest};
 
 const MIB: usize = 1 << 20;
 /// The store's chunk size: each edit below rewrites one chunk.
 const CHUNK: usize = 4 * MIB;
 /// The only file of a single-file store.
 const ONLY_FILE: u64 = 2;
-const ROOT: &str = "_root.age";
-const OBJECTS: &str = "_zdrive-v3/objects";
+const SAVES: &str = "_zdrive-v4/saves/";
 
 /// Relative path to size and md5 of every file below a directory.
 type Manifest = BTreeMap<String, (u64, [u8; 16])>;
@@ -118,26 +115,26 @@ fn child_folder(drive: &GoogleDrive, parent: &str, name: &str) -> Option<String>
         .map(|file| file.id)
 }
 
-/// The root a store published and every file another machine needs to
-/// open it: the key material and the objects present when it was
-/// published. Objects are immutable, so their size identifies them.
+/// A save and every file another machine needs to open it: the key file and
+/// the saves present when it was made. Saves are immutable, so their size
+/// identifies them.
 struct Generation {
-    root: [u8; 16],
+    save: String,
     needs: BTreeMap<String, u64>,
 }
 
 impl Generation {
     fn capture(base: &Path) -> Self {
-        let root = crate::remote::md5_bytes(&std::fs::read(base.join(ROOT)).unwrap());
         let mut needs = BTreeMap::new();
-        for entry in std::fs::read_dir(base.join(OBJECTS)).unwrap() {
+        for entry in std::fs::read_dir(base.join(SAVES)).unwrap() {
             let entry = entry.unwrap();
             let name = entry.file_name().into_string().unwrap();
-            needs.insert(format!("{OBJECTS}/{name}"), entry.metadata().unwrap().len());
+            needs.insert(format!("{SAVES}{name}"), entry.metadata().unwrap().len());
         }
+        let save = needs.keys().next_back().unwrap().clone();
         let kdf = std::fs::metadata(base.join("_kdf.json")).unwrap().len();
         needs.insert("_kdf.json".to_string(), kdf);
-        Self { root, needs }
+        Self { save, needs }
     }
 }
 
@@ -146,19 +143,17 @@ impl Generation {
 struct Observed {
     /// The first poll at which Drive held every file of the final store.
     complete: Option<Instant>,
-    /// The first poll at which Drive held the final root, the key material
-    /// and every object: what another machine needs to open the store, and
-    /// what `zdrive` uploads. Drive for desktop also uploads the store's
-    /// local evidence files, which `zdrive` does not replicate.
+    /// The first poll at which Drive held the key file and every save: what
+    /// another machine needs to open the store, and what `zdrive` uploads.
     replicated: Option<Instant>,
     polls: u64,
-    /// Polls that showed a known root with objects of it missing.
+    /// Polls that showed a known save with files missing that it needs.
     broken_polls: u64,
     most_missing: usize,
     first_broken: Option<Instant>,
     last_broken: Option<Instant>,
-    /// Polls that showed a root no local generation published.
-    unknown_roots: u64,
+    /// Polls that showed a save this computer never made.
+    unknown_saves: u64,
     remote_files: usize,
     missing_at_end: usize,
     /// Up to ten files of the final store Drive lacked when polling ended.
@@ -190,11 +185,12 @@ fn observe_native(
             .unwrap_or_default();
         let at = Instant::now();
         seen.polls += 1;
-        if let Some((_, Some(root))) = remote.get(ROOT) {
+        let newest = remote.keys().rfind(|path| path.starts_with(SAVES));
+        if let Some(newest) = newest {
             let generations = generations.lock().unwrap();
             match generations
                 .iter()
-                .find(|generation| generation.root == *root)
+                .find(|generation| generation.save == *newest)
             {
                 Some(generation) => {
                     let missing = generation
@@ -211,7 +207,7 @@ fn observe_native(
                         seen.last_broken = Some(at);
                     }
                 }
-                None => seen.unknown_roots += 1,
+                None => seen.unknown_saves += 1,
             }
         }
         if let Some(last) = last.lock().unwrap().as_ref() {
@@ -430,14 +426,10 @@ impl Bench {
     }
 }
 
-/// The bytes a replica shares with its origin: the root, the key material
-/// and every object. Each was authenticated on the way in.
+/// The bytes a replica shares with its origin: the key file and every save.
+/// Each was authenticated on the way in.
 fn is_replicated(path: &str) -> bool {
-    path == ROOT
-        || path == "_kdf.json"
-        || path
-            .strip_prefix(OBJECTS)
-            .is_some_and(|rest| rest.starts_with('/'))
+    path == "_kdf.json" || path.starts_with(SAVES)
 }
 
 fn replicated(base: &Path) -> Manifest {
@@ -491,7 +483,7 @@ fn bulk(workload: &str, files: Vec<(String, Vec<u8>)>) {
                     "broken_polls": seen.broken_polls, "most_missing": seen.most_missing,
                     "broken_seconds": seen.first_broken.zip(seen.last_broken)
                         .map(|(first, last)| (last - first).as_secs_f64()),
-                    "unknown_roots": seen.unknown_roots,
+                    "unknown_saves": seen.unknown_saves,
                 }));
                 native_finished &= seen.complete.is_some();
                 std::thread::sleep(Duration::from_secs(30));
@@ -643,7 +635,7 @@ fn bench_edits() {
                     "broken_polls": seen.broken_polls, "most_missing": seen.most_missing,
                     "broken_seconds": seen.first_broken.zip(seen.last_broken)
                         .map(|(first, last)| (last - first).as_secs_f64()),
-                    "unknown_roots": seen.unknown_roots,
+                    "unknown_saves": seen.unknown_saves,
                 }));
                 native_finished &= seen.complete.is_some();
                 std::thread::sleep(Duration::from_secs(30));
@@ -677,7 +669,7 @@ fn bench_edits() {
                     edit(&ztfs, number, file_len);
                 }
                 let durable = Instant::now();
-                let generation = load(&store.base, &store.key).unwrap().1.number();
+                let generation = newest(&store).number;
                 let outcome = replicator.finish(Duration::from_secs(3_600));
                 let took = durable.elapsed();
                 assert_eq!(outcome, Outcome::Synced(generation));

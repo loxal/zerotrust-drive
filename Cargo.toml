@@ -11,15 +11,10 @@ rust-version = "1.101"
 fuser = "0.23"
 # AES-256-GCM, HKDF and SHA-256 for the store. rustls uses the same library.
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "alloc"] }
-# AEAD: XChaCha20-Poly1305 (24-byte nonce).
-chacha20poly1305 = "0.11"
 # Memory-hard passphrase KDF (Argon2id).
 # Only raw key derivation is used, so the PHC password-hash API stays off.
 argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
-# Streaming full-ciphertext fingerprints for crash-recovery manifests.
-blake2 = "0.11"
-# Operating-system CSPRNG for salts, nonces and object identifiers; the
-# RustCrypto AEAD crates no longer re-export `OsRng`.
+# Operating-system CSPRNG for salts, keys and identifiers.
 getrandom = "0.4"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }

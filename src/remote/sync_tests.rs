@@ -8,11 +8,10 @@ use crate::remote::cli::unlock_remote;
 use crate::remote::fake::{FakeDrive, Fault, Op, REFRESH_TOKEN, ROOT_ID};
 use crate::remote::gdrive::{FOLDER_MIME, GoogleDrive};
 use crate::remote::oauth::{Endpoints, RefreshTokenSource, test_client};
-use crate::store::testing::{
-    cheap_kdf, commit_index, empty_index, file_entry, load, read_file_range, recover, with_objects,
-    write_file_range,
-};
-use crate::store::{FileContent, FileIndex, InodeKind};
+use crate::store;
+use crate::store::content::{ChunkUpdate, FileContent, write_chunks};
+use crate::store::index::FileIndex;
+use crate::store::testing::{cheap_kdf, empty_index, file_entry, files, load_to_save, names};
 
 pub(crate) const PASSPHRASE: &str = "sync-test-passphrase";
 pub(crate) const CANARY: &[u8] = b"PLAINTEXT-CANARY-7f3a";
@@ -121,26 +120,29 @@ impl Env {
         .unwrap()
     }
 
-    /// Fills a new empty directory from the remote, as a first pull does.
+    /// Fills `dir/store` from the remote, as a first pull does.
+    fn first_pull(
+        &self,
+        dir: &TestDir,
+        passphrase: &str,
+    ) -> Result<(PullReport, StoreKey), RemoteError> {
+        let base = dir.path().join("store");
+        std::fs::create_dir_all(&base).unwrap();
+        let found = remote_key(&self.remote()).unwrap();
+        let key = unlock_remote(&found.bytes, passphrase)?;
+        let mut state = RemoteState::open(&dir.path().join("state"), &self.folder).unwrap();
+        let report = bootstrap(&self.remote(), &base, "replica", &key, &found, &mut state)?;
+        assert_eq!(report.outcome, PullOutcome::Bootstrapped);
+        Ok((report, key))
+    }
+
     fn bootstrap_into(
         &self,
         dir: TestDir,
         passphrase: &str,
     ) -> Result<Store, (TestDir, RemoteError)> {
-        let base = dir.path().join("store");
-        std::fs::create_dir_all(&base).unwrap();
-        let found = remote_key(&self.remote()).unwrap();
-        let key = match unlock_remote(&found.bytes, passphrase) {
-            Ok(key) => key,
-            Err(error) => return Err((dir, error)),
-        };
-        let mut state = RemoteState::open(&dir.path().join("state"), &self.folder).unwrap();
-        match bootstrap(&self.remote(), &base, "replica", &key, &found, &mut state) {
-            Ok(report) => {
-                assert_eq!(report.outcome, PullOutcome::Bootstrapped);
-                drop(state);
-                Ok(Store::open(dir, &key))
-            }
+        match self.first_pull(&dir, passphrase) {
+            Ok((_, key)) => Ok(Store::open(dir, &key)),
             Err(error) => Err((dir, error)),
         }
     }
@@ -157,10 +159,37 @@ pub(crate) struct Store {
     pub(crate) base: PathBuf,
     pub(crate) key: StoreKey,
     pub(crate) kdf_bytes: Vec<u8>,
-    pub(crate) pin: NamespacePin,
-    pub(crate) head: CommitState,
+    pub(crate) store: store::Store,
+    pub(crate) head: SaveId,
+    saved: Saved,
     index: FileIndex,
     contents: BTreeMap<String, Vec<u8>>,
+}
+
+/// Saves `files`, each with these bytes as its whole content.
+fn save_files(
+    store: &store::Store,
+    saved: &mut Option<Saved>,
+    index: &mut FileIndex,
+    files: &[(&str, Vec<u8>)],
+) {
+    let mut writer = store.begin(saved.as_ref()).unwrap();
+    let mut contents = BTreeMap::new();
+    for (name, bytes) in files {
+        let len = bytes.len() as u64;
+        let inode = index
+            .child(1, name)
+            .unwrap_or_else(|| index.create(file_entry(name, &FileContent::Zeros, 0)));
+        index.get_mut(inode).unwrap().size = len;
+        let updates = (0..)
+            .zip(bytes.chunks(store::CHUNK_SIZE))
+            .map(|(chunk, bytes)| ChunkUpdate { chunk, bytes });
+        let content =
+            write_chunks(&mut writer, &FileContent::Zeros, 0, len, None, updates).unwrap();
+        contents.insert(inode, content);
+    }
+    store.commit(writer, saved, index, &contents).unwrap();
+    index.committed(contents);
 }
 
 impl Store {
@@ -175,25 +204,10 @@ impl Store {
         let key = StoreKey::random();
         let key_file = KeyFile::lock(PASSPHRASE, &key, cheap_kdf()).unwrap();
         save_key_file(&base, &key_file).unwrap();
-        let mut index = empty_index();
-        for (name, plaintext) in files {
-            put_file(&base, &key, &mut index, name, plaintext);
-        }
-        let head = commit_index(&base, &key, &index, None).unwrap();
-        index.committed(BTreeMap::new());
-        Self {
-            kdf_bytes: std::fs::read(base.join("_kdf.json")).unwrap(),
-            pin: NamespacePin::capture(&base).unwrap(),
-            dir,
-            base,
-            key,
-            head,
-            index,
-            contents: files
-                .iter()
-                .map(|(name, plaintext)| (name.to_string(), plaintext.clone()))
-                .collect(),
-        }
+        store::Store::create_directories(&base).unwrap();
+        let store = store::Store::open(&base, &key).unwrap();
+        save_files(&store, &mut None, &mut empty_index(), files);
+        Self::open(dir, &key)
     }
 
     pub(crate) fn origin(label: &str) -> Self {
@@ -206,57 +220,76 @@ impl Store {
     /// Opens a replica the way the CLI does after a bootstrap.
     pub(crate) fn open(dir: TestDir, key: &StoreKey) -> Self {
         let base = dir.path().join("store");
-        recover(&base, key).unwrap();
-        let (head, _) = with_objects(&base, key, replica::local_head).unwrap();
-        let mut store = Self {
+        let store = store::Store::open(&base, key).unwrap();
+        store.finish_download().unwrap();
+        let State { saved, index, .. } = load_to_save(&store);
+        Self {
             kdf_bytes: std::fs::read(base.join("_kdf.json")).unwrap(),
-            pin: NamespacePin::capture(&base).unwrap(),
             dir,
             base,
             key: key.clone(),
-            head,
-            index: empty_index(),
-            contents: BTreeMap::new(),
-        };
-        store.reload();
-        store
+            head: saved.save,
+            contents: files(&store, &index),
+            store,
+            saved,
+            index,
+        }
     }
 
     /// Re-reads the head and files after a pull.
     pub(crate) fn reload(&mut self) {
-        let (index, head) = load(&self.base, &self.key).unwrap();
-        self.contents = index
-            .iter()
-            .filter(|(_, entry)| entry.kind == InodeKind::File)
-            .map(|(_, entry)| {
-                let len = usize::try_from(entry.size).unwrap();
-                let plaintext =
-                    read_file_range(&self.base, &self.key, &entry.content, entry.size, 0, len)
-                        .unwrap();
-                (entry.name.clone(), plaintext)
-            })
-            .collect();
-        self.head = head;
+        self.store = store::Store::open(&self.base, &self.key).unwrap();
+        self.store.finish_download().unwrap();
+        let State { saved, index, .. } = load_to_save(&self.store);
+        self.contents = files(&self.store, &index);
+        self.head = saved.save;
+        self.saved = saved;
         self.index = index;
     }
 
     pub(crate) fn write(&mut self, name: &str, plaintext: Vec<u8>) {
-        put_file(&self.base, &self.key, &mut self.index, name, &plaintext);
-        self.head = commit_index(&self.base, &self.key, &self.index, Some(&self.head)).unwrap();
-        self.index.committed(BTreeMap::new());
+        let mut saved = Some(self.saved.clone());
+        let files = [(name, plaintext)];
+        save_files(&self.store, &mut saved, &mut self.index, &files);
+        self.saved = saved.unwrap();
+        self.head = self.saved.save;
+        let [(_, plaintext)] = files;
         self.contents.insert(name.to_string(), plaintext);
+    }
+
+    /// Runs `zdrive --compact`.
+    pub(crate) fn compact(&mut self) {
+        let state = load_to_save(&self.store);
+        let plan = store::Plan::new(&self.store, &state).unwrap();
+        let note = store::Note::open(
+            &self.dir.path().join("note"),
+            &self.key.store_id,
+            &self.base,
+        );
+        store::compact(&self.store, state, &plan, &note).unwrap();
+        self.reload();
     }
 
     pub(crate) fn contents(&self) -> BTreeMap<String, Vec<u8>> {
         self.contents.clone()
     }
 
+    pub(crate) fn save_path(&self, save: &SaveId) -> PathBuf {
+        self.store.saves().dir().path().join(save.file_name())
+    }
+
+    /// What a remote names as its newest save if this store published it.
+    pub(crate) fn root_record(&self) -> (String, Vec<u8>) {
+        let bytes = encode_root(&KeySource::new(&self.key), &self.head);
+        let name = root_record_name(self.head.number, &md5_bytes(&bytes));
+        (name, bytes.to_vec())
+    }
+
     pub(crate) fn local(&self) -> LocalStore<'_> {
         LocalStore {
-            base: &self.base,
             key: &self.key,
             kdf_bytes: &self.kdf_bytes,
-            pin: &self.pin,
+            store: &self.store,
             display: "test-store",
         }
     }
@@ -266,26 +299,14 @@ impl Store {
     }
 }
 
-/// Stores `plaintext` as the whole content of `name`.
-pub(crate) fn put_file(
-    base: &Path,
-    key: &StoreKey,
-    index: &mut FileIndex,
-    name: &str,
-    plaintext: &[u8],
-) {
-    let (content, size) =
-        write_file_range(base, key, &FileContent::Zeros, 0, 0, plaintext).unwrap();
-    match index.child(1, name) {
-        Some(inode) => {
-            let entry = index.get_mut(inode).unwrap();
-            entry.content = content;
-            entry.size = size;
-        }
-        None => {
-            index.create(file_entry(name, &content, size));
-        }
-    }
+/// The newest save on the disk, which may be newer than the opened one.
+pub(crate) fn newest(store: &Store) -> SaveId {
+    *saves(store).last().unwrap()
+}
+
+/// The saves that the store has files of.
+fn saves(store: &Store) -> Vec<SaveId> {
+    store.store.saves().list().unwrap().saves
 }
 
 /// Times a first pull of many small files from the fake Drive, the local
@@ -340,11 +361,9 @@ fn bench_first_pull_of_many_small_files() {
     let line = serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
         "files": count,
-        "objects": report.objects,
-        "packs": report.packs,
+        "saves": report.saves,
         "bytes": report.bytes,
         "elapsed_ms": elapsed.as_secs_f64() * 1000.0,
-        "per_object_us": elapsed.as_secs_f64() * 1e6 / report.objects.max(1) as f64,
         "loadavg_1m": load[0],
         "temp_dir": std::env::temp_dir(),
     })
@@ -379,14 +398,14 @@ fn push_then_bootstrap_round_trips_every_file_as_ciphertext_only() {
     let env = Env::new();
     let origin = Store::origin("round-trip-origin");
     let report = env.push(&origin).unwrap();
-    assert_eq!(report.number, origin.head.number());
+    assert_eq!(report.number, origin.head.number);
     assert_eq!(report.previous, None);
     assert_eq!((report.packs, report.up_to_date), (1, false));
-    assert!(report.objects >= 4, "{report:?}");
+    assert_eq!(report.saves, 1, "{report:?}");
 
     let replica = env.clone_store("round-trip-replica");
     assert_eq!(replica.contents(), origin.contents());
-    assert_eq!(replica.head.generation, origin.head.generation);
+    assert_eq!(replica.head, origin.head);
     assert!(!bootstrap_pending(&replica.base).unwrap());
     for file in env.fake.files() {
         assert!(
@@ -406,39 +425,35 @@ fn push_then_bootstrap_round_trips_every_file_as_ciphertext_only() {
         PullOutcome::UpToDate
     );
     assert_eq!(env.status(&replica).relation, Relation::Equal);
-    assert_eq!(root_records(&env, origin.head.number()), 1);
+    assert_eq!(root_records(&env, origin.head.number), 1);
 }
 
 #[test]
-fn incremental_push_and_pull_fast_forward_several_generations_both_ways() {
+fn incremental_push_and_pull_fast_forward_several_saves_both_ways() {
     let env = Env::new();
     let mut origin = Store::origin("incremental-origin");
     env.push(&origin).unwrap();
     let mut replica = env.clone_store("incremental-replica");
-    let first = origin.head.number();
+    let first = origin.head.number;
 
     origin.write("b.txt", content(3, 5_000));
     origin.write("a.txt", content(4, 70_000));
     let pushed = env.push(&origin).unwrap();
     assert_eq!(
-        (pushed.previous, pushed.generations, pushed.packs),
+        (pushed.previous, pushed.saves, pushed.packs),
         (Some(first), 2, 1)
     );
 
     let pulled = env.pull(&mut replica).unwrap();
     assert_eq!(pulled.outcome, PullOutcome::Advanced);
-    assert_eq!(
-        (pulled.generations, pulled.packs),
-        (2, 1),
-        "only the new pack is fetched"
-    );
-    assert_eq!(pulled.number, origin.head.number());
+    assert_eq!(pulled.saves, 2, "only the new saves are fetched");
+    assert_eq!(pulled.number, origin.head.number);
     assert_eq!(replica.contents(), origin.contents());
 
     replica.write("c.txt", content(5, 1));
     env.push(&replica).unwrap();
     let back = env.pull(&mut origin).unwrap();
-    assert_eq!((back.outcome, back.generations), (PullOutcome::Advanced, 1));
+    assert_eq!((back.outcome, back.saves), (PullOutcome::Advanced, 1));
     assert_eq!(origin.contents(), replica.contents());
     assert_eq!(env.status(&origin).relation, Relation::Equal);
     assert!(env.verify(&origin, true).problems.is_empty());
@@ -519,165 +534,81 @@ fn a_different_store_cannot_push_into_the_folder() {
 }
 
 #[test]
-fn pull_without_a_remote_store_is_not_found() {
+fn pull_without_a_remote_store_says_so() {
     let env = Env::new();
     let mut origin = Store::origin("empty-remote");
     assert!(matches!(
         env.pull(&mut origin),
-        Err(RemoteError::NotFound(_))
+        Err(RemoteError::NoStore(_))
     ));
     assert_eq!(env.status(&origin).relation, Relation::NoRemoteStore);
 }
 
 #[test]
-fn a_damaged_pack_is_reported_and_its_objects_are_uploaded_again() {
+fn a_damaged_pack_is_reported_and_its_saves_are_uploaded_again() {
+    const REPAIR: &str = "re-uploading the saves of damaged remote packs";
     let env = Env::new();
     let mut origin = Store::origin("damaged-origin");
-    let first = env.push(&origin).unwrap();
-    let pack = only_pack(&env);
-    let mut damaged = pack.content.clone();
-    damaged[100] ^= 0xff;
-    env.fake.overwrite(&pack.id, &damaged);
+    env.push(&origin).unwrap();
+    let damage = |pack: &crate::remote::fake::FakeFile| {
+        let mut damaged = pack.content.clone();
+        damaged[100] ^= 0xff;
+        env.fake.overwrite(&pack.id, &damaged);
+    };
+    damage(&only_pack(&env));
 
-    let report = env.verify(&origin, false);
-    assert!(
-        report
-            .problems
-            .iter()
-            .any(|problem| problem.contains("damaged")),
-        "{report:?}"
-    );
-    assert!(
-        report
-            .problems
-            .iter()
-            .any(|problem| problem.contains("no intact pack")),
-        "{report:?}"
-    );
+    let problems = env.verify(&origin, false).problems;
+    for expected in ["is damaged", "no intact pack"] {
+        assert!(
+            problems.iter().any(|problem| problem.contains(expected)),
+            "{problems:?}"
+        );
+    }
 
-    let push_with_notes = |store: &Store| -> (PushReport, PushWalkProbe, Vec<String>) {
+    let push_with_notes = |store: &Store| -> (PushReport, bool) {
         let notes: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let log = |message: &str| lock(&notes).push(message.to_string());
         let remote = Remote {
-            provider: &env.drive,
-            folder_id: &env.folder,
             log: &log,
+            ..env.remote()
         };
-        let probe = PushWalkProbeGuard::new();
         let pushed = push(&remote, &store.local(), &mut store.state(&env.folder)).unwrap();
-        let snap = probe.snapshot();
-        (pushed, snap, notes.into_inner().unwrap())
+        let notes = notes.into_inner().unwrap();
+        (pushed, notes.iter().any(|note| note == REPAIR))
     };
 
-    // Push 2: the damaged pack forces an Origin walk and re-uploads its objects.
-    origin.write("b.txt", content(14, 10));
-    let (repaired, walk2, notes2) = push_with_notes(&origin);
-    assert!(
-        repaired.objects > first.objects,
-        "{repaired:?} vs {first:?}"
+    origin.write("b.txt", content(14, 1_000));
+    let (pushed, repaired) = push_with_notes(&origin);
+    assert_eq!((pushed.saves, repaired), (2, true));
+    assert_eq!(
+        env.clone_store("damaged-replica").contents(),
+        origin.contents()
     );
-    assert!(walk2.took_origin_repair, "{walk2:?}");
-    assert_eq!(walk2.walked_generations, vec![1, 2]);
-    assert!(
-        notes2
+    let problems = env.verify(&origin, true).problems;
+    assert_eq!(problems.len(), 1, "{problems:?}");
+
+    let before: HashSet<String> = env.named(".zpk").into_iter().map(|file| file.id).collect();
+    origin.write("c.txt", content(15, 1_000));
+    let (pushed, repaired) = push_with_notes(&origin);
+    assert_eq!((pushed.saves, repaired), (1, false), "it was repaired once");
+
+    let packs = env.named(".zpk");
+    damage(
+        packs
             .iter()
-            .any(|note| note.contains("re-uploading the objects of damaged remote packs")),
-        "{notes2:?}"
+            .find(|file| !before.contains(&file.id))
+            .unwrap(),
     );
-    let cache2 = origin.state(&env.folder).load_pack_cache().unwrap();
-    let comp2 = cache2.compensated_damaged.as_ref().unwrap();
-    assert_eq!(comp2.generation_number, origin.head.number());
-    assert!(comp2.packs.contains(&pack.name));
-
-    let replica = env.clone_store("damaged-replica");
-    assert_eq!(replica.contents(), origin.contents());
-    let report = env.verify(&origin, true);
-    assert_eq!(report.problems.len(), 1, "{report:?}");
-
-    // Push 3: the already-compensated damaged pack takes the Ancestor fast path
-    // without walking any generation below the synced head or printing the note.
-    let packs_before_push3: HashSet<String> =
-        env.named(".zpk").into_iter().map(|file| file.id).collect();
-    origin.write("c.txt", content(15, 10));
-    let (push3, walk3, notes3) = push_with_notes(&origin);
-    assert!(!push3.up_to_date);
-    assert!(!walk3.took_origin_repair, "{walk3:?}");
-    assert_eq!(walk3.walked_generations, vec![3]);
-    assert!(
-        notes3
-            .iter()
-            .all(|note| !note.contains("re-uploading the objects of damaged remote packs")),
-        "fast-path push should not print re-upload note: {notes3:?}"
-    );
-    let report = env.verify(&origin, true);
-    assert_eq!(report.problems.len(), 1, "{report:?}");
-
-    // Corrupting a second pack triggers Origin compensation again.
-    let pack3 = env
-        .named(".zpk")
-        .into_iter()
-        .find(|file| !packs_before_push3.contains(&file.id))
-        .expect("push 3 pack");
-    let mut damaged3 = pack3.content.clone();
-    damaged3[64] ^= 0xff;
-    env.fake.overwrite(&pack3.id, &damaged3);
-
     origin.write("d.txt", content(16, 10));
-    let (push4, walk4, notes4) = push_with_notes(&origin);
-    assert!(push4.objects > push3.objects, "{push4:?} vs {push3:?}");
-    assert!(walk4.took_origin_repair, "{walk4:?}");
-    assert_eq!(walk4.walked_generations, vec![1, 2, 3, 4]);
-    assert!(
-        notes4
-            .iter()
-            .any(|note| note.contains("re-uploading the objects of damaged remote packs")),
-        "{notes4:?}"
-    );
-    let cache4 = origin.state(&env.folder).load_pack_cache().unwrap();
-    let comp4 = cache4.compensated_damaged.as_ref().unwrap();
-    assert_eq!(comp4.generation_number, origin.head.number());
-    assert!(comp4.packs.contains(&pack.name));
-    assert!(comp4.packs.contains(&pack3.name));
+    let (pushed, repaired) = push_with_notes(&origin);
+    assert_eq!((pushed.saves, repaired), (2, true));
+    let problems = env.verify(&origin, true).problems;
+    assert_eq!(problems.len(), 2, "{problems:?}");
 
-    // Push 5: both damaged packs are now compensated -> back to Ancestor fast path.
-    origin.write("e.txt", content(17, 10));
-    let (_, walk5, notes5) = push_with_notes(&origin);
-    assert!(!walk5.took_origin_repair, "{walk5:?}");
-    assert_eq!(walk5.walked_generations, vec![5]);
-    assert!(
-        notes5
-            .iter()
-            .all(|note| !note.contains("re-uploading the objects of damaged remote packs")),
-        "{notes5:?}"
-    );
-    let report = env.verify(&origin, true);
-    assert_eq!(report.problems.len(), 2, "{report:?}");
-
-    // A second replica without a compensated cache walks Origin once to verify
-    // everything is already intact, prints no re-upload note (0 objects re-uploaded),
-    // and then takes the Ancestor fast path on its next push.
     let mut peer = env.clone_store("damaged-peer");
     peer.write("f.txt", content(18, 10));
-    let (_, walk6, notes6) = push_with_notes(&peer);
-    assert!(walk6.took_origin_repair, "{walk6:?}");
-    assert_eq!(walk6.walked_generations, vec![1, 2, 3, 4, 5, 6]);
-    assert!(
-        notes6
-            .iter()
-            .all(|note| !note.contains("re-uploading the objects of damaged remote packs")),
-        "Origin verification with 0 re-uploaded objects must not print note: {notes6:?}"
-    );
-
-    peer.write("g.txt", content(19, 10));
-    let (_, walk7, notes7) = push_with_notes(&peer);
-    assert!(!walk7.took_origin_repair, "{walk7:?}");
-    assert_eq!(walk7.walked_generations, vec![7]);
-    assert!(
-        notes7
-            .iter()
-            .all(|note| !note.contains("re-uploading the objects of damaged remote packs")),
-        "{notes7:?}"
-    );
+    let (pushed, repaired) = push_with_notes(&peer);
+    assert_eq!((pushed.saves, repaired), (1, false));
 }
 
 #[test]
@@ -691,13 +622,13 @@ fn a_bootstrap_without_an_intact_copy_fails_closed_and_resumes() {
     env.fake.overwrite(&pack.id, &damaged);
 
     let (dir, error) = match env.bootstrap_into(TestDir::new("closed-replica"), PASSPHRASE) {
-        Ok(_) => panic!("bootstrapped without the objects"),
+        Ok(_) => panic!("bootstrapped without the saves"),
         Err(failure) => failure,
     };
     assert!(matches!(error, RemoteError::NotFound(_)), "{error}");
     let base = dir.path().join("store");
     assert!(bootstrap_pending(&base).unwrap());
-    assert!(replica::read_root_bytes(&base).unwrap().is_none());
+    assert!(!store::has_saves(&base).unwrap());
 
     env.fake.overwrite(&pack.id, &pack.content);
     let replica = env
@@ -708,180 +639,185 @@ fn a_bootstrap_without_an_intact_copy_fails_closed_and_resumes() {
     assert!(!bootstrap_pending(&replica.base).unwrap());
 }
 
-/// The local object files of the store at `base`.
-pub(crate) fn object_files(base: &Path) -> std::collections::BTreeSet<PathBuf> {
-    let objects = store::namespace_directory(base).join(store::OBJECTS_DIRECTORY);
-    std::fs::read_dir(objects)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .collect()
-}
-
-/// Leaves the object file at `path` as power loss before its barrier can:
-/// cut short, or at full length but zeroed. Its torn bytes.
-pub(crate) fn tear(path: &Path, cut: bool) -> Vec<u8> {
-    use std::os::unix::fs::FileExt as _;
-    let len = std::fs::metadata(path).unwrap().len();
-    let file = OpenOptions::new().write(true).open(path).unwrap();
-    if cut {
-        file.set_len(len / 2).unwrap();
-    } else {
-        file.write_all_at(&vec![0; len as usize], 0).unwrap();
-    }
-    std::fs::read(path).unwrap()
-}
-
-/// The bytes kept under `state/damaged`, sorted.
-pub(crate) fn damaged_evidence(state: &Path) -> Vec<Vec<u8>> {
-    let dir = state.join("damaged");
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return Vec::new();
-    };
-    let mut kept: Vec<Vec<u8>> = entries
-        .map(|entry| {
-            use std::os::unix::fs::PermissionsExt as _;
-            let path = entry.unwrap().path();
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600, "{}", path.display());
-            std::fs::read(path).unwrap()
-        })
-        .collect();
-    kept.sort();
-    kept
-}
-
-/// Every replicated object is installed before the one barrier, and the
-/// barrier precedes the publication `published` names.
-fn assert_one_barrier_before(checkpoints: &[DurabilityCheckpoint], published: &str) {
-    let position = |context: &str| -> Vec<(usize, DurabilityEvent)> {
-        checkpoints
-            .iter()
-            .enumerate()
-            .filter(|(_, checkpoint)| checkpoint.context == context)
-            .map(|(index, checkpoint)| (index, checkpoint.event))
+/// Every downloaded save is on the disk before the first of them gets into the
+/// store, and that takes the same number of directory syncs for any number of
+/// saves.
+fn assert_downloaded_before_added(checkpoints: &[DurabilityCheckpoint], saves: usize) {
+    let positions = |event, context: &str| -> Vec<usize> {
+        let wanted = DurabilityCheckpoint::new(event, context);
+        (0..checkpoints.len())
+            .filter(|&at| checkpoints[at] == wanted)
             .collect()
     };
-    let installs = position(replica::INSTALL_CONTEXT);
-    assert!(!installs.is_empty(), "{checkpoints:?}");
-    assert!(
-        installs
-            .iter()
-            .all(|(_, event)| *event != DurabilityEvent::DirectorySync),
-        "an install syncs its directory: {checkpoints:?}"
-    );
-    let barriers = position(replica::SYNC_INSTALLED_CONTEXT);
+    let received = positions(DurabilityEvent::Rename, "received save");
+    let synced = positions(DurabilityEvent::FileSync, "received save");
+    let complete = positions(DurabilityEvent::Rename, "download");
+    let added = positions(DurabilityEvent::Rename, "downloaded save");
     assert_eq!(
-        barriers,
-        vec![(barriers[0].0, DurabilityEvent::DirectorySync)],
+        [received.len(), synced.len(), complete.len(), added.len()],
+        [saves, saves, 1, saves],
         "{checkpoints:?}"
     );
-    let barrier = barriers[0].0;
-    assert!(installs.iter().all(|(index, _)| *index < barrier));
-    let publication = *position(published)
-        .first()
-        .unwrap_or_else(|| panic!("no {published:?} in {checkpoints:?}"));
-    assert!(barrier < publication.0, "{checkpoints:?}");
+    assert!(synced.iter().zip(&received).all(|(sync, name)| sync < name));
+    let directory_syncs = |range: std::ops::Range<usize>| {
+        checkpoints[range]
+            .iter()
+            .filter(|checkpoint| checkpoint.event == DurabilityEvent::DirectorySync)
+            .count()
+    };
+    let [first, last] = [received[0], received[saves - 1]];
+    assert_eq!(directory_syncs(first..last), 0, "{checkpoints:?}");
+    assert_eq!(directory_syncs(last..complete[0]), 1, "{checkpoints:?}");
+    assert!(
+        directory_syncs(complete[0]..added[0]) > 0,
+        "{checkpoints:?}"
+    );
 }
 
 #[test]
-fn a_pull_makes_its_objects_durable_with_one_barrier_before_publishing() {
+fn a_pull_adds_its_saves_only_once_all_of_them_are_on_the_disk() {
     let env = Env::new();
     let mut origin = Store::origin("barrier-origin");
     env.push(&origin).unwrap();
-
     let recorder = FaultInjectionGuard::record();
     let mut replica = env.clone_store("barrier-replica");
-    assert_one_barrier_before(&recorder.checkpoints(), "publish replicated root");
+    assert_downloaded_before_added(&recorder.checkpoints(), 1);
 
-    origin.write("b.txt", content(3, 5_000));
-    origin.write("c.txt", content(4, 90_000));
+    for seed in 3..8 {
+        origin.write(&format!("{seed}.txt"), content(seed, 5_000));
+    }
     env.push(&origin).unwrap();
     let recorder = FaultInjectionGuard::record();
-    assert_eq!(
-        env.pull(&mut replica).unwrap().outcome,
-        PullOutcome::Advanced
-    );
-    assert_one_barrier_before(&recorder.checkpoints(), "publish authenticated manifest");
+    env.pull(&mut replica).unwrap();
+    assert_downloaded_before_added(&recorder.checkpoints(), 5);
     drop(recorder);
     assert_eq!(replica.contents(), origin.contents());
 }
 
 #[test]
-fn torn_objects_of_an_interrupted_pull_are_kept_as_evidence_and_replaced() {
+fn a_pull_goes_on_after_an_interruption_at_any_step() {
     let env = Env::new();
-    let mut origin = Store::origin("torn-pull-origin");
+    let mut origin = Store::origin("resume-origin");
     env.push(&origin).unwrap();
-    let mut replica = env.clone_store("torn-pull-replica");
-    let old = replica.contents();
-    let before = object_files(&replica.base);
+    let old = origin.contents();
+    let label = |step: usize| format!("resume-{step}");
+    let mut replicas = vec![env.clone_store(&label(0))];
     origin.write("b.txt", content(3, 5_000));
     origin.write("c.txt", content(4, 90_000));
-    env.push(&origin).unwrap();
 
-    let failing = FaultInjectionGuard::fail_at_matching(
-        DurabilityCheckpoint::new(DurabilityEvent::FileSync, replica::INSTALL_CONTEXT),
-        3,
-    );
+    // The replicas of the old state are made before the remote moves on.
+    let mut steps = {
+        let ahead = Env::new();
+        ahead.push(&origin).unwrap();
+        let recorder = FaultInjectionGuard::record();
+        ahead.clone_store("resume-count");
+        recorder.checkpoints().len()
+    };
+    replicas.extend((1..=steps).map(|step| env.clone_store(&label(step))));
+    env.push(&origin).unwrap();
+    let recorder = FaultInjectionGuard::record();
+    let mut state = replicas[0].state(&env.folder);
+    pull(&env.remote(), &replicas[0].local(), &mut state).unwrap();
+    steps = steps.min(recorder.checkpoints().len());
+    drop(recorder);
+    drop(state);
+
+    let mut finished = 0;
+    for (step, replica) in (1..=steps).zip(&mut replicas[1..]) {
+        let failing = FaultInjectionGuard::fail_at(step);
+        let error = pull(
+            &env.remote(),
+            &replica.local(),
+            &mut replica.state(&env.folder),
+        )
+        .expect_err(&format!("step {step} of {steps}"));
+        drop(failing);
+        assert!(error.to_string().contains("injected crash"), "{error}");
+        replica.reload();
+        let interrupted = replica.contents();
+        assert!(
+            interrupted == old || interrupted == origin.contents(),
+            "step {step} left a mixture"
+        );
+        let report = env.pull(replica).unwrap();
+        if interrupted == old {
+            assert_eq!(report.outcome, PullOutcome::Advanced, "step {step}");
+        } else {
+            finished += 1;
+            assert_eq!(report.outcome, PullOutcome::UpToDate, "step {step}");
+        }
+        assert_eq!(replica.contents(), origin.contents());
+        assert!(env.verify(replica, true).problems.is_empty());
+        assert_eq!(names(&replica.base.join(store::STORE_DIR)), ["saves"]);
+    }
+    assert!(finished > 0 && finished < steps, "{finished} of {steps}");
+}
+
+#[test]
+fn a_first_pull_goes_on_after_an_interruption_at_any_step() {
+    let env = Env::new();
+    let mut origin = Store::origin("resume-first-origin");
+    origin.write("b.txt", content(3, 5_000));
+    env.push(&origin).unwrap();
+    let recorder = FaultInjectionGuard::record();
+    env.first_pull(&TestDir::new("resume-first"), PASSPHRASE)
+        .unwrap();
+    let steps = recorder.checkpoints().len();
+    drop(recorder);
+    assert!(steps > 10, "{steps}");
+
+    for step in 1..=steps {
+        let dir = TestDir::new(&format!("resume-first-{step}"));
+        let failing = FaultInjectionGuard::fail_at(step);
+        let error = env.first_pull(&dir, PASSPHRASE).unwrap_err();
+        drop(failing);
+        assert!(error.to_string().contains("injected crash"), "{error}");
+        assert!(bootstrap_pending(&dir.path().join("store")).unwrap());
+        let replica = env
+            .bootstrap_into(dir, PASSPHRASE)
+            .map_err(|(_, error)| error)
+            .unwrap();
+        assert_eq!(replica.contents(), origin.contents(), "step {step}");
+        assert!(!bootstrap_pending(&replica.base).unwrap());
+    }
+}
+
+/// Only what an interruption left intact is not downloaded again.
+#[test]
+fn a_pull_uses_the_intact_saves_of_an_interrupted_one() {
+    let env = Env::new();
+    let mut origin = Store::origin("torn-origin");
+    env.push(&origin).unwrap();
+    let mut replica = env.clone_store("torn-replica");
+    let mut saves = Vec::new();
+    for seed in 3..7 {
+        origin.write(&format!("{seed}.txt"), content(seed, 90_000));
+        saves.push(origin.head);
+    }
+    env.push(&origin).unwrap();
+    let last = DurabilityCheckpoint::new(DurabilityEvent::Rename, "received save");
+    let failing = FaultInjectionGuard::fail_at_matching(last, saves.len());
     let error = env.pull(&mut replica).unwrap_err();
     drop(failing);
     assert!(error.to_string().contains("injected crash"), "{error}");
-    assert_eq!(replica.contents(), old, "nothing was published");
-    let installed: Vec<_> = object_files(&replica.base)
-        .difference(&before)
-        .cloned()
-        .collect();
-    assert_eq!(installed.len(), 3, "{installed:?}");
-    let mut torn = vec![tear(&installed[0], true), tear(&installed[1], false)];
-    torn.sort();
 
-    assert_eq!(
-        env.pull(&mut replica).unwrap().outcome,
-        PullOutcome::Advanced
-    );
+    let partial = replica.base.join(store::STORE_DIR).join("incoming.partial");
+    assert_eq!(names(&partial).len(), saves.len());
+    // Power loss can leave a file cut short, or full of zeros.
+    let path = |at: usize| partial.join(saves[at].file_name());
+    let len = std::fs::metadata(path(0)).unwrap().len();
+    let cut = OpenOptions::new().write(true).open(path(0)).unwrap();
+    cut.set_len(len / 2).unwrap();
+    std::fs::write(path(1), vec![0; len as usize]).unwrap();
+
+    let report = env.pull(&mut replica).unwrap();
+    assert_eq!((report.outcome, report.saves), (PullOutcome::Advanced, 2));
     assert_eq!(replica.contents(), origin.contents());
-    assert_eq!(
-        damaged_evidence(&replica.dir.path().join("state")),
-        torn,
-        "exactly the torn objects are kept; the intact one is reused"
-    );
     assert!(env.verify(&replica, true).problems.is_empty());
 }
 
 #[test]
-fn torn_objects_of_an_interrupted_bootstrap_are_replaced_when_it_resumes() {
-    let env = Env::new();
-    let origin = Store::origin("torn-bootstrap-origin");
-    env.push(&origin).unwrap();
-
-    let failing = FaultInjectionGuard::fail_at_matching(
-        DurabilityCheckpoint::new(DurabilityEvent::FileSync, replica::INSTALL_CONTEXT),
-        2,
-    );
-    let (dir, error) = match env.bootstrap_into(TestDir::new("torn-bootstrap"), PASSPHRASE) {
-        Ok(_) => panic!("the bootstrap ignored its injected failure"),
-        Err(failure) => failure,
-    };
-    drop(failing);
-    assert!(error.to_string().contains("injected crash"), "{error}");
-    let base = dir.path().join("store");
-    assert!(bootstrap_pending(&base).unwrap());
-    assert!(replica::read_root_bytes(&base).unwrap().is_none());
-    let installed: Vec<_> = object_files(&base).into_iter().collect();
-    assert_eq!(installed.len(), 2, "{installed:?}");
-    let torn = tear(&installed[1], true);
-
-    let state = dir.path().join("state");
-    let replica = env
-        .bootstrap_into(dir, PASSPHRASE)
-        .map_err(|(_, error)| error)
-        .unwrap();
-    assert_eq!(replica.contents(), origin.contents());
-    assert!(!bootstrap_pending(&replica.base).unwrap());
-    assert_eq!(damaged_evidence(&state), vec![torn]);
-}
-
-#[test]
-fn object_digests_reject_a_consistently_named_but_corrupted_pack() {
+fn a_consistently_named_but_corrupted_pack_is_not_used() {
     let env = Env::new();
     let origin = Store::origin("forged-origin");
     env.push(&origin).unwrap();
@@ -899,7 +835,7 @@ fn object_digests_reject_a_consistently_named_but_corrupted_pack() {
 
     env.fake.remove(&pack.id);
     match env.bootstrap_into(TestDir::new("forged-only"), PASSPHRASE) {
-        Ok(_) => panic!("installed a corrupted object"),
+        Ok(_) => panic!("installed a corrupted save"),
         Err((_, error)) => assert!(matches!(error, RemoteError::Integrity(_)), "{error}"),
     }
 }
@@ -937,8 +873,8 @@ fn listing_lag_neither_breaks_nor_duplicates_publication() {
     origin.write("b.txt", content(16, 10));
     env.push(&origin).unwrap();
     env.drain_faults();
-    assert_eq!(root_records(&env, origin.head.number() - 1), 1);
-    assert_eq!(root_records(&env, origin.head.number()), 1);
+    assert_eq!(root_records(&env, origin.head.number - 1), 1);
+    assert_eq!(root_records(&env, origin.head.number), 1);
     assert_eq!(env.named("zdrive-remote.json").len(), 1);
     let replica = env.clone_store("lag-replica");
     assert_eq!(replica.contents(), origin.contents());
@@ -965,14 +901,14 @@ fn an_ambiguous_root_create_converges_on_its_saved_id() {
         .pending_root
         .clone()
         .unwrap();
-    assert_eq!(root_records(&env, origin.head.number()), 1);
+    assert_eq!(root_records(&env, origin.head.number), 1);
 
     for _ in 0..10 {
         env.fake.fault(Op::List, Fault::ListLag);
     }
     assert!(env.push(&origin).unwrap().up_to_date);
     env.drain_faults();
-    assert_eq!(root_records(&env, origin.head.number()), 1);
+    assert_eq!(root_records(&env, origin.head.number), 1);
     let state = origin.state(&env.folder).record;
     assert!(state.pending_root.is_none());
     assert_eq!(state.synced.unwrap().record, pending.file_id);
@@ -994,7 +930,7 @@ fn a_quota_failure_is_typed_and_the_sealed_pack_is_resumed() {
     env.fake.set_quota(None);
     let report = env.push(&origin).unwrap();
     assert_eq!(report.packs, 1);
-    assert!(report.objects >= 4, "{report:?}");
+    assert_eq!(report.saves, 1, "{report:?}");
     assert_eq!(env.named(".zpk").len(), 1);
     assert!(
         origin
@@ -1029,6 +965,70 @@ fn an_interrupted_resumable_upload_resumes_its_session() {
     );
 }
 
+/// What an interrupted push had created, and someone then moved to the bin or
+/// deleted for good, is created again under a new id.
+#[test]
+fn a_file_thrown_away_after_an_interrupted_push_is_created_again() {
+    let interruptions: [(&str, &str, Op, Op); 4] = [
+        ("folder", "s", Op::CreateFolder, Op::CreateFolder),
+        ("small", ".zpk", Op::Multipart, Op::Multipart),
+        ("root", ".zr", Op::Multipart, Op::Multipart),
+        ("large", ".zpk", Op::Chunk, Op::QuerySession),
+    ];
+    for (label, suffix, created, retried) in interruptions {
+        for deleted in [false, true] {
+            let case = format!("thrown-away-{label}-{deleted}");
+            let env = match label {
+                "folder" | "small" => Env::new(),
+                _ => Env::resumable(),
+            };
+            let mut origin = Store::origin(&case);
+            if label != "folder" {
+                env.push(&origin).unwrap();
+                let size = if label == "small" { 1000 } else { 300_000 };
+                origin.write("b.bin", content(17, size));
+            }
+            let earlier: Vec<String> = env.named(suffix).into_iter().map(|f| f.id).collect();
+            if label == "large" {
+                // The first of two chunks and the questions before each pass.
+                env.fake.fault(created, Fault::PartialChunk(usize::MAX));
+                for _ in 0..2 {
+                    env.fake
+                        .fault(retried, Fault::Delay(std::time::Duration::ZERO));
+                }
+            }
+            env.fake.fault(created, Fault::CommitThenDrop);
+            env.fake.fault(retried, Fault::Status(400, "badRequest"));
+            let failed = env.push(&origin);
+            assert!(
+                matches!(failed, Err(RemoteError::Protocol(_))),
+                "{case}: {failed:?}"
+            );
+            let created: Vec<String> = env
+                .named(suffix)
+                .into_iter()
+                .map(|file| file.id)
+                .filter(|id| !earlier.contains(id))
+                .collect();
+            assert!(!created.is_empty(), "{case}");
+            for id in &created {
+                match deleted {
+                    true => env.fake.remove(id),
+                    false => env.fake.trash_foreign(id, true),
+                }
+            }
+
+            env.push(&origin)
+                .unwrap_or_else(|error| panic!("{case}: {error}"));
+            assert_eq!(env.fake.pending_faults(), 0, "{case}");
+            let report = env.verify(&origin, true);
+            assert!(report.problems.is_empty(), "{case}: {:?}", report.problems);
+            assert_eq!(env.clone_store(&case).contents(), origin.contents());
+            assert!(env.push(&origin).unwrap().up_to_date, "{case}");
+        }
+    }
+}
+
 struct RevokedGrant;
 
 impl crate::remote::gdrive::TokenSource for RevokedGrant {
@@ -1061,7 +1061,7 @@ fn a_revoked_grant_fails_as_auth_and_changes_nothing() {
     let refused = push(&remote, &origin.local(), &mut origin.state(&env.folder));
     assert!(matches!(refused, Err(RemoteError::Auth(_))), "{refused:?}");
     assert_eq!(origin.state(&env.folder).record, before);
-    assert_eq!(env.push(&origin).unwrap().number, origin.head.number());
+    assert_eq!(env.push(&origin).unwrap().number, origin.head.number);
 }
 
 #[test]
@@ -1073,58 +1073,45 @@ fn verify_walks_the_complete_remote_closure() {
     env.push(&origin).unwrap();
     let report = env.verify(&origin, true);
     assert!(report.problems.is_empty(), "{report:?}");
-    assert_eq!(report.number, Some(origin.head.number()));
-    assert_eq!((report.generations, report.packs), (2, 2));
-    assert!(report.objects >= 6, "{report:?}");
+    assert_eq!(report.number, Some(origin.head.number));
+    assert_eq!((report.saves, report.packs), (2, 2));
 }
 
+/// `take_reads` returns the lengths of the reads of the only pack since its
+/// last call, and `corrupt` damages what the provider sends from now on.
 pub(crate) fn check_fresh_verification(
     remote: &Remote<'_>,
     origin: &Store,
-    id: &str,
     bytes: &[u8],
     take_reads: impl Fn() -> Vec<usize>,
     corrupt: impl Fn(),
 ) {
     let state = origin.state(remote.folder_id);
-    let incoming = state.incoming_dir();
-    let path = incoming_pack_path(&incoming, id);
     assert!(bytes.len() > HEADER_PROBE as usize);
-    let interrupted = incoming.join(format!("{VERIFY_PREFIX}{}", hex(&[42; 16])));
-    std::fs::write(&interrupted, bytes).unwrap();
-    let report = verify(remote, &origin.local(), &state, false).unwrap();
-    assert!(report.problems.is_empty(), "{report:?}");
-    assert!(interrupted.exists());
     take_reads();
-    for saved in [None, Some(bytes), Some(&bytes[..123])] {
-        if let Some(prefix) = saved {
-            std::fs::write(&path, prefix).unwrap();
-        }
+    let quick = verify(remote, &origin.local(), &state, false).unwrap();
+    assert!(quick.problems.is_empty(), "{quick:?}");
+    let reads = take_reads();
+    assert!(
+        !reads.contains(&bytes.len()),
+        "{reads:?} of {}",
+        bytes.len()
+    );
+    for _ in 0..2 {
         let report = verify(remote, &origin.local(), &state, true).unwrap();
         assert!(report.problems.is_empty(), "{report:?}");
-        assert_eq!(take_reads(), [HEADER_PROBE as usize, bytes.len()]);
-        assert_eq!(
-            std::fs::read_dir(&incoming).unwrap().count(),
-            usize::from(saved.is_some())
-        );
-        if let Some(prefix) = saved {
-            assert_eq!(std::fs::read(&path).unwrap(), prefix);
-        }
+        let reads = take_reads();
+        assert_eq!(reads[0], HEADER_PROBE as usize);
+        assert!(reads.contains(&bytes.len()), "{reads:?}");
     }
-    std::fs::write(&path, bytes).unwrap();
     corrupt();
     let report = verify(remote, &origin.local(), &state, true).unwrap();
-    assert!(
-        report.problems.iter().any(|issue| issue.contains("md5")),
-        "{report:?}"
-    );
-    assert_eq!(take_reads(), [HEADER_PROBE as usize, bytes.len()]);
-    assert_eq!(std::fs::read(&path).unwrap(), bytes);
-    assert_eq!(std::fs::read_dir(incoming).unwrap().count(), 1);
+    assert!(!report.problems.is_empty());
+    assert!(take_reads().contains(&bytes.len()));
 }
 
 #[test]
-fn google_full_verify_fetches_fresh_bytes_and_preserves_pull_progress() {
+fn google_full_verify_fetches_fresh_bytes() {
     let env = Env::new();
     let origin = Store::origin("verify-google");
     env.push(&origin).unwrap();
@@ -1132,7 +1119,6 @@ fn google_full_verify_fetches_fresh_bytes_and_preserves_pull_progress() {
     check_fresh_verification(
         &env.remote(),
         &origin,
-        &pack.id,
         &pack.content,
         || {
             env.fake
@@ -1149,50 +1135,48 @@ fn google_full_verify_fetches_fresh_bytes_and_preserves_pull_progress() {
 }
 
 #[test]
-fn yandex_bootstrap_uses_only_the_admitted_suffix() {
+fn a_first_pull_from_yandex_reads_only_the_ranges_it_needs() {
     use crate::remote::provider::RemoteProvider;
     use crate::remote::yandex_fake::FakeYandexDisk;
 
     let fake = FakeYandexDisk::start();
     let client = fake.client();
-    let folder = "disk:/resume";
+    let folder = "disk:/ranges";
     client.resolve_folder_path(folder).unwrap();
     let remote = Remote {
         provider: &client,
         folder_id: folder,
         log: &quiet,
     };
-    let origin = Store::origin("yandex-resume");
+    let origin = Store::origin("yandex-ranges");
     push(&remote, &origin.local(), &mut origin.state(folder)).unwrap();
     let pack = client
         .list(&format!("{folder}/packs"))
         .unwrap()
         .pop()
         .unwrap();
-    let bytes = client.download_bytes(&pack, pack.size.unwrap()).unwrap();
-    let dir = TestDir::new("yandex-admission");
+    let dir = TestDir::new("yandex-ranges-replica");
     let base = dir.path().join("store");
     std::fs::create_dir(&base).unwrap();
     let found = remote_key(&remote).unwrap();
     let mut state = RemoteState::open(&dir.path().join("state"), folder).unwrap();
-    let path = incoming_pack_path(&state.incoming_dir(), &pack.id);
-    let prefix = bytes.len() / 2;
-    std::fs::write(&path, &bytes[..prefix]).unwrap();
-    let needed = INCOMING_FREE_RESERVE + (bytes.len() - prefix) as u64;
+    let needed = INCOMING_FREE_RESERVE
+        + std::fs::metadata(origin.save_path(&origin.head))
+            .unwrap()
+            .len();
     {
         let _low = FreeBytesGuard::new(needed - 1);
         let result = bootstrap(&remote, &base, "replica", &origin.key, &found, &mut state);
         assert!(matches!(result, Err(RemoteError::Local(_))), "{result:?}");
-        assert!(!base.join(store::ROOT_FILE).exists());
-        assert_eq!(std::fs::read(&path).unwrap(), &bytes[..prefix]);
+        assert!(!store::has_saves(&base).unwrap());
     }
     fake.take_downloads(&pack.id);
     let _exact = FreeBytesGuard::new(needed);
     bootstrap(&remote, &base, "replica", &origin.key, &found, &mut state).unwrap();
-    assert_eq!(
-        fake.take_downloads(&pack.id),
-        [(Some(format!("bytes={prefix}-")), bytes.len() - prefix)]
-    );
+    let reads = fake.take_downloads(&pack.id);
+    assert!(reads.iter().all(|(range, _)| range.is_some()), "{reads:?}");
+    let read: usize = reads.iter().map(|(_, len)| len).sum();
+    assert!(read < 2 * pack.size.unwrap() as usize, "{reads:?}");
     assert_eq!(Store::open(dir, &origin.key).contents(), origin.contents());
 }
 
@@ -1316,7 +1300,7 @@ fn a_new_marker_replaces_the_cached_layout() {
 }
 
 #[test]
-fn a_known_record_never_hides_a_rival_generation() {
+fn a_known_record_never_hides_a_rival_save() {
     let env = Env::new();
     let mut origin = Store::origin("rival-origin");
     env.push(&origin).unwrap();
@@ -1326,16 +1310,11 @@ fn a_known_record_never_hides_a_rival_generation() {
     env.push(&origin).unwrap();
     assert_eq!(env.status(&origin).relation, Relation::Equal);
 
-    // The replica's generation of the same number, published beside it.
-    let rival = replica::read_root_bytes(&replica.base).unwrap().unwrap();
+    // The replica's save of the same number, published beside it.
+    let (rival_name, rival) = replica.root_record();
     let roots = env.named(".zr")[0].parents[0].clone();
-    env.fake.insert(
-        &roots,
-        &root_record_name(replica.head.number(), &md5_bytes(&rival)),
-        None,
-        &rival,
-    );
-    assert_eq!(replica.head.number(), origin.head.number());
+    env.fake.insert(&roots, &rival_name, None, &rival);
+    assert_eq!(replica.head.number, origin.head.number);
     assert_eq!(env.status(&origin).relation, Relation::Forked);
     assert!(matches!(env.push(&origin), Err(RemoteError::Diverged(_))));
     assert!(matches!(
@@ -1379,44 +1358,73 @@ fn a_concurrent_lower_numbered_record_makes_the_later_push_diverge() {
         "expected Diverged, got {result:?}"
     );
     assert_eq!(env.named(".zr").len(), 3);
-    assert_eq!(root_records(&env, a.head.number()), 1);
-    assert_eq!(root_records(&env, b.head.number()), 1);
+    assert_eq!(root_records(&env, a.head.number), 1);
+    assert_eq!(root_records(&env, b.head.number), 1);
+
+    // B's own record is the newest one, but every later command still reports
+    // the fork, also after another save.
+    let refused = |b: &mut Store| {
+        for result in [
+            env.push(b).map(|_| ()),
+            env.pull(b).map(|_| ()),
+            env.push(b).map(|_| ()),
+        ] {
+            assert!(
+                matches!(result, Err(RemoteError::Diverged(_))),
+                "{result:?}"
+            );
+        }
+        assert_eq!(env.status(b).relation, Relation::Forked);
+        let mut state = b.state(&env.folder);
+        let seen = watch(&env.remote(), &b.local(), &mut state).unwrap();
+        assert_eq!(seen.relation, Relation::Forked);
+        assert_eq!(synced_head(&b.local(), &state).unwrap(), None);
+    };
+    refused(&mut b);
+    let published = b.head.number;
+    b.write("b3.txt", content(34, 10));
+    refused(&mut b);
+    assert_eq!(root_records(&env, b.head.number), 0);
+
+    // Whoever removes A's record decides for B's history.
+    let rival = root_record_name(a.head.number, &[0; 16]);
+    let rival = rival.split('-').next().unwrap();
+    let rivals: Vec<_> = env.named(".zr");
+    let rival = rivals.iter().find(|file| file.name.starts_with(rival));
+    env.fake.remove(&rival.unwrap().id);
+    let pushed = env.push(&b).unwrap();
+    assert_eq!(pushed.previous, Some(published));
+    assert_eq!(env.status(&b).relation, Relation::Equal);
+    assert!(env.verify(&b, true).problems.is_empty());
 }
 
 #[test]
-fn an_intermediate_record_on_the_same_lineage_does_not_diverge() {
+fn an_intermediate_record_of_the_same_history_does_not_diverge() {
     let env = Env::resumable();
     let origin = Store::origin("same-lineage-mid-origin");
     env.push(&origin).unwrap();
     let mut b = env.clone_store("same-lineage-mid-b");
 
     b.write("b1.bin", content(33, 300_000));
-    let mid_number = b.head.number();
-    let mid_generation = b.head.generation;
-    let mid_bytes = replica::read_root_bytes(&b.base).unwrap().unwrap();
-    let mid_md5 = md5_bytes(&mid_bytes);
+    let mid = b.head;
+    let (mid_name, mid_bytes) = b.root_record();
 
     b.write("b2.txt", content(34, 10));
     env.fake
         .fault(Op::Multipart, Fault::Status(400, "badRequest"));
     assert!(matches!(env.push(&b), Err(RemoteError::Protocol(_))));
 
-    // Publish B's own intermediate generation directly into roots/, then hide
+    // Publish B's own intermediate save directly into roots/, then hide
     // it until B's confirmation listing so confirm_root must inspect it.
     let roots = env.named(".zr")[0].parents[0].clone();
-    let mid_id = env.fake.insert(
-        &roots,
-        &root_record_name(mid_number, &mid_md5),
-        None,
-        &mid_bytes,
-    );
+    let mid_id = env.fake.insert(&roots, &mid_name, None, &mid_bytes);
 
     for _ in 0..5 {
         env.fake.fault(Op::List, Fault::ListLag);
     }
     let report = env.push(&b).unwrap();
     assert_eq!(env.fake.pending_faults(), 0);
-    assert_eq!(report.number, b.head.number());
+    assert_eq!(report.number, b.head.number);
     assert!(!report.up_to_date);
     assert_eq!(env.named(".zr").len(), 3);
 
@@ -1428,70 +1436,57 @@ fn an_intermediate_record_on_the_same_lineage_does_not_diverge() {
         .iter()
         .find(|file| {
             parse_root_record_name(&file.name)
-                .is_some_and(|(number, _)| number == origin.head.number())
+                .is_some_and(|(number, _)| number == origin.head.number)
         })
         .unwrap();
-    let chain = HashMap::from([
-        (origin.head.number(), origin.head.generation),
-        (mid_number, mid_generation),
-        (b.head.number(), b.head.generation),
-    ]);
+    let check = |remote: &Remote<'_>, listing: &[RemoteFile], known: &[KnownRecord]| {
+        let mut history = b.saved.history(b.store.saves());
+        let before = origin.head.number;
+        check_intermediate_roots(
+            remote,
+            listing,
+            &b.key,
+            before,
+            &b.head,
+            &mut history,
+            known,
+        )
+    };
     let known = [
         KnownRecord {
             id: origin_record.id.clone(),
             authenticated: origin_record.md5().map(|md5| Authenticated {
-                number: origin.head.number(),
-                generation: origin.head.generation,
+                save: origin.head,
                 md5,
             }),
         },
         KnownRecord {
             id: mid_id,
             authenticated: Some(Authenticated {
-                number: mid_number,
-                generation: mid_generation,
-                md5: mid_md5,
+                save: mid,
+                md5: md5_bytes(&mid_bytes),
             }),
         },
     ];
-    let (checked, sent) = requests(&env, || {
-        check_intermediate_roots(
-            &env.remote(),
-            &listing,
-            &b.key,
-            origin.head.number(),
-            b.head.number(),
-            &chain,
-            &known,
-        )
-    });
+    let (checked, sent) = requests(&env, || check(&env.remote(), &listing, &known));
     checked.unwrap();
     assert!(!sent.contains_key(&Op::Media), "{sent:?}");
 
     // A damaged record (whose md5 contradicts its name) is ignored.
     let damaged_id = env.fake.insert(
         &roots,
-        &root_record_name(mid_number, &[0xaa; 16]),
+        &root_record_name(mid.number, &[0xaa; 16]),
         None,
         b"truncated-or-mismatched",
     );
     let listing_with_damaged = RemoteProvider::list(&env.drive, &roots).unwrap();
-    check_intermediate_roots(
-        &env.remote(),
-        &listing_with_damaged,
-        &b.key,
-        origin.head.number(),
-        b.head.number(),
-        &chain,
-        &known,
-    )
-    .unwrap();
+    check(&env.remote(), &listing_with_damaged, &known).unwrap();
     env.fake.remove(&damaged_id);
 
     // A consistently named record that fails authentication is warned and
-    // ignored (safe against forgery since it cannot name a generation).
-    let bogus = b"not-an-authenticated-root-record";
-    let bogus_name = root_record_name(mid_number, &md5_bytes(bogus));
+    // ignored (safe against forgery since it cannot name a save).
+    let bogus = &[b'x'; ROOT_RECORD_LEN as usize];
+    let bogus_name = root_record_name(mid.number, &md5_bytes(bogus));
     env.fake.insert(&roots, &bogus_name, None, bogus);
     let listing_with_bogus = RemoteProvider::list(&env.drive, &roots).unwrap();
     let notes: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -1501,16 +1496,7 @@ fn an_intermediate_record_on_the_same_lineage_does_not_diverge() {
         folder_id: &env.folder,
         log: &log,
     };
-    check_intermediate_roots(
-        &remote,
-        &listing_with_bogus,
-        &b.key,
-        origin.head.number(),
-        b.head.number(),
-        &chain,
-        &known,
-    )
-    .unwrap();
+    check(&remote, &listing_with_bogus, &known).unwrap();
     let notes = notes.into_inner().unwrap();
     assert!(
         notes
@@ -1528,15 +1514,15 @@ fn a_concurrent_rival_at_before_makes_the_later_push_diverge() {
     let mut a = env.clone_store("rival-before-a");
     let mut b = env.clone_store("rival-before-b");
 
-    // B advances and publishes generation 2 (`before` for B's next push),
-    // while A stays on generation 1 and commits a rival generation 2.
+    // B publishes save 2 (`before` for B's next push), while A stays on save 1
+    // and makes a rival save 2.
     b.write("b1.txt", content(40, 10));
     env.push(&b).unwrap();
-    let before_number = b.head.number();
+    let before_number = b.head.number;
     a.write("a1.txt", content(41, 10));
-    assert_eq!(a.head.number(), before_number);
+    assert_eq!(a.head.number, before_number);
 
-    // Prepare B's generation 3 with its pack already on the remote.
+    // Prepare B's save 3 with its pack already on the remote.
     b.write("b2.bin", content(42, 300_000));
     env.fake
         .fault(Op::Multipart, Fault::Status(400, "badRequest"));
@@ -1544,18 +1530,12 @@ fn a_concurrent_rival_at_before_makes_the_later_push_diverge() {
 
     // Inject A's rival root record at `before_number`.
     let roots = env.named(".zr")[0].parents[0].clone();
-    let rival_bytes = replica::read_root_bytes(&a.base).unwrap().unwrap();
-    let rival_md5 = md5_bytes(&rival_bytes);
-    let rival_id = env.fake.insert(
-        &roots,
-        &root_record_name(before_number, &rival_md5),
-        None,
-        &rival_bytes,
-    );
+    let (rival_name, rival) = a.root_record();
+    let rival_id = env.fake.insert(&roots, &rival_name, None, &rival);
 
     // Case 1: rival at `before_number` is visible in the pre-publish listing
     // (hidden only from the initial snapshot's 3 lists). `refuse_forks` on
-    // `current` must refuse before publishing B's generation 3.
+    // `current` must refuse before publishing B's save 3.
     for _ in 0..3 {
         env.fake.fault(Op::List, Fault::ListLag);
     }
@@ -1565,18 +1545,13 @@ fn a_concurrent_rival_at_before_makes_the_later_push_diverge() {
         matches!(pre_result, Err(RemoteError::Diverged(_))),
         "expected Diverged on pre-publish fork at before_number, got {pre_result:?}"
     );
-    assert_eq!(root_records(&env, b.head.number()), 0);
+    assert_eq!(root_records(&env, b.head.number), 0);
 
     // Case 2: rival at `before_number` is hidden until confirmation (snapshot
     // 3 lists + pre-publish 2 lists for roots and epoch folder). `confirm_root`
     // must still catch it.
     env.fake.remove(&rival_id);
-    env.fake.insert(
-        &roots,
-        &root_record_name(before_number, &rival_md5),
-        None,
-        &rival_bytes,
-    );
+    env.fake.insert(&roots, &rival_name, None, &rival);
     for _ in 0..5 {
         env.fake.fault(Op::List, Fault::ListLag);
     }
@@ -1587,55 +1562,7 @@ fn a_concurrent_rival_at_before_makes_the_later_push_diverge() {
         "expected Diverged on confirm fork at before_number, got {confirm_result:?}"
     );
     assert_eq!(root_records(&env, before_number), 2);
-    assert_eq!(root_records(&env, b.head.number()), 1);
-}
-
-#[test]
-fn pull_and_bootstrap_keep_a_bounded_number_of_pack_handles() {
-    let env = Env::new();
-    let mut origin = Store::origin("bounded-handles-origin");
-    env.push(&origin).unwrap();
-    let mut older = env.clone_store("bounded-handles-older");
-
-    for gen_idx in 0u8..7 {
-        origin.write(
-            &format!("gen-{gen_idx}.txt"),
-            content(30 + gen_idx, 128 + usize::from(gen_idx) * 32),
-        );
-        env.push(&origin).unwrap();
-    }
-    assert!(env.named(".zpk").len() >= 8);
-
-    let bootstrap_guard = PackHandleLimitGuard::new(2);
-    let fresh = env.clone_store("bounded-handles-fresh");
-    assert_eq!(fresh.contents(), origin.contents());
-    assert!(
-        bootstrap_guard.peak() <= 2 && bootstrap_guard.peak() > 0,
-        "peak handles during bootstrap: {}",
-        bootstrap_guard.peak()
-    );
-    assert!(
-        bootstrap_guard.opens() > 2,
-        "expected pack handle eviction during bootstrap, got {} opens",
-        bootstrap_guard.opens()
-    );
-    drop(bootstrap_guard);
-
-    let pull_guard = PackHandleLimitGuard::new(2);
-    let report = env.pull(&mut older).unwrap();
-    assert_eq!(report.outcome, PullOutcome::Advanced);
-    assert!(report.packs >= 7, "{report:?}");
-    assert_eq!(older.contents(), origin.contents());
-    assert!(
-        pull_guard.peak() <= 2 && pull_guard.peak() > 0,
-        "peak handles during pull: {}",
-        pull_guard.peak()
-    );
-    assert!(
-        pull_guard.opens() > 2,
-        "expected pack handle eviction during pull, got {} opens",
-        pull_guard.opens()
-    );
+    assert_eq!(root_records(&env, b.head.number), 1);
 }
 
 const NOFILE_CHILD: &str = "ZDRIVE_NOFILE_CHILD";
@@ -1750,7 +1677,7 @@ fn unauthenticatable_top_root_record_is_skipped_and_reported() {
 
     // Drop a self-consistent junk record at u64::MAX above the valid head.
     let roots_folder = env.named(".zr")[0].parents[0].clone();
-    let junk = b"stray-unauthenticatable-root-record";
+    let junk = &[b'x'; ROOT_RECORD_LEN as usize];
     let junk_name = root_record_name(u64::MAX, &md5_bytes(junk));
     env.fake.insert(&roots_folder, &junk_name, None, junk);
 
@@ -1770,7 +1697,7 @@ fn unauthenticatable_top_root_record_is_skipped_and_reported() {
     let notes = capture(&mut |remote| {
         let report = status(remote, &origin.local(), &mut origin.state(&env.folder)).unwrap();
         assert_eq!(report.relation, Relation::Equal);
-        assert_eq!(report.remote, Some(origin.head.number()));
+        assert_eq!(report.remote, Some(origin.head.number));
         assert_eq!(report.damaged_roots, 1);
     });
     assert!(
@@ -1782,8 +1709,8 @@ fn unauthenticatable_top_root_record_is_skipped_and_reported() {
 
     // Verify still audits the valid head's closure and lists the junk record.
     let report = env.verify(&origin, false);
-    assert_eq!(report.number, Some(origin.head.number()));
-    assert_eq!(report.generations, 1);
+    assert_eq!(report.number, Some(origin.head.number));
+    assert_eq!(report.saves, 1);
     assert!(
         report.problems.iter().any(
             |problem| problem.contains(&junk_name) && problem.contains("does not authenticate")
@@ -1800,14 +1727,14 @@ fn unauthenticatable_top_root_record_is_skipped_and_reported() {
     )
     .unwrap();
     assert_eq!(watched.relation, Relation::Equal);
-    assert_eq!(watched.remote, Some(origin.head.number()));
+    assert_eq!(watched.remote, Some(origin.head.number));
 
     // Push succeeds with a warning despite the u64::MAX junk record.
     origin.write("b.txt", content(51, 20));
     let notes = capture(&mut |remote| {
         let pushed = push(remote, &origin.local(), &mut origin.state(&env.folder)).unwrap();
         assert!(!pushed.up_to_date);
-        assert_eq!(pushed.number, origin.head.number());
+        assert_eq!(pushed.number, origin.head.number);
     });
     assert!(
         notes
@@ -1816,11 +1743,11 @@ fn unauthenticatable_top_root_record_is_skipped_and_reported() {
         "{notes:?}"
     );
 
-    // Pull on the second replica succeeds with a warning and advances to gen 2.
+    // Pull on the second replica succeeds with a warning and advances to save 2.
     let notes = capture(&mut |remote| {
         let pulled = pull(remote, &replica.local(), &mut replica.state(&env.folder)).unwrap();
         assert_eq!(pulled.outcome, PullOutcome::Advanced);
-        assert_eq!(pulled.number, origin.head.number());
+        assert_eq!(pulled.number, origin.head.number);
     });
     replica.reload();
     assert_eq!(replica.contents(), origin.contents());
@@ -1842,7 +1769,7 @@ fn unauthenticatable_top_root_record_is_skipped_and_reported() {
         let report =
             bootstrap(remote, &fresh_base, "fresh", &key, &found, &mut fresh_state).unwrap();
         assert_eq!(report.outcome, PullOutcome::Bootstrapped);
-        assert_eq!(report.number, origin.head.number());
+        assert_eq!(report.number, origin.head.number);
     });
     drop(fresh_state);
     assert_eq!(Store::open(fresh_dir, &key).contents(), origin.contents());
@@ -1857,17 +1784,12 @@ fn unauthenticatable_top_root_record_is_skipped_and_reported() {
     origin.write("c.txt", content(52, 10));
     replica.write("c.txt", content(53, 10));
     env.push(&origin).unwrap();
-    let rival_bytes = replica::read_root_bytes(&replica.base).unwrap().unwrap();
-    env.fake.insert(
-        &roots_folder,
-        &root_record_name(replica.head.number(), &md5_bytes(&rival_bytes)),
-        None,
-        &rival_bytes,
-    );
-    assert_eq!(origin.head.number(), replica.head.number());
+    let (rival_name, rival) = replica.root_record();
+    env.fake.insert(&roots_folder, &rival_name, None, &rival);
+    assert_eq!(origin.head.number, replica.head.number);
     let forked_status = env.status(&origin);
     assert_eq!(forked_status.relation, Relation::Forked);
-    assert_eq!(forked_status.remote, Some(origin.head.number()));
+    assert_eq!(forked_status.remote, Some(origin.head.number));
     assert_eq!(forked_status.damaged_roots, 1);
     assert!(matches!(env.push(&origin), Err(RemoteError::Diverged(_))));
     assert!(matches!(
@@ -1879,7 +1801,7 @@ fn unauthenticatable_top_root_record_is_skipped_and_reported() {
         forked_verify
             .problems
             .iter()
-            .any(|problem| problem.contains("different generations")),
+            .any(|problem| problem.contains("different saves")),
         "{forked_verify:?}"
     );
     assert!(
@@ -1891,7 +1813,7 @@ fn unauthenticatable_top_root_record_is_skipped_and_reported() {
     );
 
     // An md5-mismatched root record is also counted by status and listed by verify.
-    let bad_md5_name = root_record_name(origin.head.number() + 1, &[0xbb; 16]);
+    let bad_md5_name = root_record_name(origin.head.number + 1, &[0xbb; 16]);
     env.fake
         .insert(&roots_folder, &bad_md5_name, None, b"wrong-md5-bytes");
     assert_eq!(env.status(&origin).damaged_roots, 2);
@@ -1916,7 +1838,7 @@ fn bootstrap_with_wrong_passphrase_still_fails_with_auth_when_no_root_authentica
     // Add a junk top record too: with a wrong passphrase, zero records
     // authenticate, so bootstrap must still classify it as RemoteError::Auth.
     let roots_folder = env.named(".zr")[0].parents[0].clone();
-    let junk = b"junk-top-root-record";
+    let junk = &[b'x'; ROOT_RECORD_LEN as usize];
     let junk_name = root_record_name(u64::MAX, &md5_bytes(junk));
     env.fake.insert(&roots_folder, &junk_name, None, junk);
 
@@ -1948,7 +1870,7 @@ fn bootstrap_with_wrong_passphrase_still_fails_with_auth_when_no_root_authentica
     );
 
     // When the remote holds ONLY an unauthenticatable root record (no valid
-    // generations at all), bootstrap still returns Auth while an unlocked
+    // save at all), bootstrap still returns Auth while an unlocked
     // replica sees RemoteEmpty with damaged_roots == 1 and can push to heal it.
     for file in env.named(".zr") {
         if file.name != junk_name {
@@ -1990,712 +1912,218 @@ fn bootstrap_with_wrong_passphrase_still_fails_with_auth_when_no_root_authentica
         "{empty_verify:?}"
     );
     let healed = env.push(&origin).unwrap();
-    assert_eq!(healed.number, origin.head.number());
+    assert_eq!(healed.number, origin.head.number);
     assert_eq!(env.status(&origin).relation, Relation::Equal);
     assert_eq!(env.status(&origin).damaged_roots, 1);
 }
 
 #[test]
-fn consumed_incoming_packs_are_evicted_during_bootstrap_and_pull() {
-    let env = Env::new();
-    let mut origin = Store::origin("r3-evict-origin");
-    env.push(&origin).unwrap();
-    let mut older = env.clone_store("r3-evict-older");
-    let first_pack_bytes: u64 = env
-        .named(".zpk")
-        .iter()
-        .map(|file| file.content.len() as u64)
-        .sum();
-
-    for gen_idx in 0u8..7 {
-        origin.write(
-            &format!("gen-{gen_idx}.bin"),
-            content(70 + gen_idx, 4096 + usize::from(gen_idx) * 1024),
-        );
-        env.push(&origin).unwrap();
+fn a_download_refuses_early_when_the_disk_has_too_little_space() {
+    fn assert_refused(result: Result<PullReport, RemoteError>, needed: u64, free: u64) {
+        let Err(RemoteError::Local(message)) = result else {
+            panic!("expected RemoteError::Local, got {result:?}");
+        };
+        let required = needed + INCOMING_FREE_RESERVE;
+        for bytes in [required, needed, free] {
+            assert!(message.contains(&format!("{bytes} bytes")), "{message}");
+        }
     }
-    let packs = env.named(".zpk");
-    assert!(packs.len() >= 8, "expected >= 8 packs, got {}", packs.len());
-    let total_pack_bytes: u64 = packs.iter().map(|file| file.content.len() as u64).sum();
-    let pulled_pack_bytes = total_pack_bytes - first_pack_bytes;
-
-    // Bootstrap: each consumed pack is deleted from incoming/ during the walk.
-    let probe = IncomingProbeGuard::new();
-    let fresh = env.clone_store("r3-evict-fresh");
-    let snap = probe.snapshot();
-    drop(probe);
-    assert_eq!(fresh.contents(), origin.contents());
-    assert_eq!(snap.evictions, packs.len(), "{snap:?}");
-    assert_eq!(snap.files_before_clear, 0, "{snap:?}");
-    assert_eq!(snap.bytes_before_clear, 0, "{snap:?}");
-    assert_eq!(snap.incoming_after_eviction.len(), packs.len(), "{snap:?}");
-    assert!(
-        snap.incoming_after_eviction[0] < total_pack_bytes,
-        "first eviction should shrink incoming/ below total {total_pack_bytes}: {snap:?}"
-    );
-    assert!(
-        snap.incoming_after_eviction
-            .windows(2)
-            .all(|pair| pair[1] < pair[0]),
-        "incoming/ should shrink strictly after each pack eviction: {snap:?}"
-    );
-    assert_eq!(snap.incoming_after_eviction.last(), Some(&0), "{snap:?}");
-    assert!(
-        snap.peak_combined_bytes < total_pack_bytes + snap.installed_bytes,
-        "peak combined incoming + installed ({}) should stay well below 2x ({}): {snap:?}",
-        snap.peak_combined_bytes,
-        total_pack_bytes + snap.installed_bytes
-    );
-
-    // Pull: older replica catches up and evicts each consumed pack during the walk.
-    let probe = IncomingProbeGuard::new();
-    let report = env.pull(&mut older).unwrap();
-    let snap = probe.snapshot();
-    drop(probe);
-    assert_eq!(report.outcome, PullOutcome::Advanced);
-    assert!(report.packs >= 7, "{report:?}");
-    assert_eq!(older.contents(), origin.contents());
-    assert_eq!(snap.evictions, report.packs, "{snap:?}");
-    assert_eq!(snap.files_before_clear, 0, "{snap:?}");
-    assert_eq!(snap.bytes_before_clear, 0, "{snap:?}");
-    assert!(
-        snap.incoming_after_eviction[0] < pulled_pack_bytes,
-        "first pull eviction should shrink incoming/ below pulled total {pulled_pack_bytes}: {snap:?}"
-    );
-    assert!(
-        snap.incoming_after_eviction
-            .windows(2)
-            .all(|pair| pair[1] < pair[0]),
-        "incoming/ should shrink strictly during pull: {snap:?}"
-    );
-    assert_eq!(snap.incoming_after_eviction.last(), Some(&0), "{snap:?}");
-    assert!(
-        snap.peak_combined_bytes < pulled_pack_bytes + snap.installed_bytes,
-        "pull peak combined ({}) should stay below 2x ({}): {snap:?}",
-        snap.peak_combined_bytes,
-        pulled_pack_bytes + snap.installed_bytes
-    );
-}
-
-#[test]
-fn pull_and_bootstrap_refuse_early_on_low_free_space_and_account_for_resumed_bytes() {
     let env = Env::new();
-    let mut origin = Store::origin("r3-space-origin");
+    let mut origin = Store::origin("space-origin");
+    let size = |origin: &Store| {
+        std::fs::metadata(origin.save_path(&origin.head))
+            .unwrap()
+            .len()
+    };
+    let mut sizes = vec![size(&origin)];
     env.push(&origin).unwrap();
-    let mut older = env.clone_store("r3-space-older");
+    let mut older = env.clone_store("space-older");
     let old_contents = older.contents();
-    let first_pack_bytes: u64 = env
-        .named(".zpk")
-        .iter()
-        .map(|file| file.content.len() as u64)
-        .sum();
-
-    origin.write("b.bin", content(81, 8_192));
+    for (name, len) in [("b.bin", 8_192), ("c.bin", 12_288)] {
+        origin.write(name, content(81, len));
+        sizes.push(size(&origin));
+    }
     env.push(&origin).unwrap();
-    origin.write("c.bin", content(82, 12_288));
-    env.push(&origin).unwrap();
+    // The newest save tells which other ones are needed.
+    let newest = *sizes.last().unwrap();
+    let partial_len = |base: &Path| -> u64 {
+        let partial = base.join(store::STORE_DIR).join("incoming.partial");
+        std::fs::read_dir(partial)
+            .map(|files| {
+                files
+                    .map(|file| file.unwrap().metadata().unwrap().len())
+                    .sum()
+            })
+            .unwrap_or(0)
+    };
 
-    let packs = env.named(".zpk");
-    assert!(packs.len() >= 3, "expected >= 3 packs, got {}", packs.len());
-    let total_pack_bytes: u64 = packs.iter().map(|file| file.content.len() as u64).sum();
-    let pull_pack_bytes = total_pack_bytes - first_pack_bytes;
-
-    // 1. Bootstrap refuses early with Local naming required vs available bytes.
-    let dir = TestDir::new("r3-low-space-bootstrap");
+    let dir = TestDir::new("space-first");
     let base = dir.path().join("store");
     std::fs::create_dir_all(&base).unwrap();
     let found = remote_key(&env.remote()).unwrap();
-    let key = unlock_remote(&found.bytes, PASSPHRASE).unwrap();
     let mut state = RemoteState::open(&dir.path().join("state"), &env.folder).unwrap();
-
+    let mut first = || {
+        bootstrap(
+            &env.remote(),
+            &base,
+            "replica",
+            &origin.key,
+            &found,
+            &mut state,
+        )
+    };
     let low = FreeBytesGuard::new(1024);
-    let err = bootstrap(&env.remote(), &base, "replica", &key, &found, &mut state).unwrap_err();
-    let expected_required = total_pack_bytes + INCOMING_FREE_RESERVE;
-    match &err {
-        RemoteError::Local(message) => {
-            assert!(
-                message.contains(&expected_required.to_string()) && message.contains("1024"),
-                "expected required ({expected_required}) and available (1024) in: {message}"
-            );
-        }
-        other => panic!("expected RemoteError::Local, got {other:?}"),
-    }
-    assert_eq!(
-        std::fs::read_dir(state.incoming_dir()).unwrap().count(),
-        0,
-        "no pack file may be created in incoming/ on early refusal"
-    );
-    assert!(
-        object_files(&base).is_empty(),
-        "no object may be installed on early refusal"
-    );
-
-    // Retry with pack headers now cached: zero pack bodies are fetched.
-    let media_before = env.fake.count(Op::Media);
-    let err = bootstrap(&env.remote(), &base, "replica", &key, &found, &mut state).unwrap_err();
-    assert!(matches!(err, RemoteError::Local(_)), "{err:?}");
-    let media_delta = env.fake.count(Op::Media) - media_before;
-    assert!(
-        media_delta <= 1,
-        "expected at most 1 media read for the root record and 0 pack downloads, got {media_delta}"
-    );
-    assert_eq!(std::fs::read_dir(state.incoming_dir()).unwrap().count(), 0);
+    assert_refused(first(), newest, 1024);
+    assert_eq!(partial_len(&base), 0);
     drop(low);
 
-    // 2. Partial pack already in incoming/ reduces required bytes on resume.
-    let partial_pack = &packs[0];
-    let partial_len: u64 = 256.min(partial_pack.content.len() as u64 / 2);
-    assert!(partial_len > 0);
-    std::fs::write(
-        state
-            .incoming_dir()
-            .join(format!("{}.zpk", partial_pack.id)),
-        &partial_pack.content[..partial_len as usize],
-    )
-    .unwrap();
-    let remaining_bytes = total_pack_bytes - partial_len;
-    let resume_required = remaining_bytes + INCOMING_FREE_RESERVE;
-
-    let just_short = FreeBytesGuard::new(resume_required - 1);
-    let err = bootstrap(&env.remote(), &base, "replica", &key, &found, &mut state).unwrap_err();
-    match &err {
-        RemoteError::Local(message) => {
-            assert!(
-                message.contains(&resume_required.to_string())
-                    && message.contains(&remaining_bytes.to_string())
-                    && message.contains(&(resume_required - 1).to_string()),
-                "unexpected resume refusal message: {message}"
-            );
-        }
-        other => panic!("expected RemoteError::Local, got {other:?}"),
-    }
-    drop(just_short);
-
-    // Exactly enough for the remaining bytes plus reserve (less than full total + reserve) succeeds.
-    let exact_fit = FreeBytesGuard::new(resume_required);
-    let report = bootstrap(&env.remote(), &base, "replica", &key, &found, &mut state).unwrap();
-    drop(exact_fit);
+    // What an interrupted download left does not need the space again.
+    let failing = FaultInjectionGuard::fail_at_matching(
+        DurabilityCheckpoint::new(DurabilityEvent::Write, "received save"),
+        2,
+    );
+    first().unwrap_err();
+    drop(failing);
+    let partial = names(&base.join(store::STORE_DIR).join("incoming.partial"));
+    assert!(partial.contains(&origin.head.file_name()), "{partial:?}");
+    let missing = |(save, _): &(&SaveId, &u64)| !partial.contains(&save.file_name());
+    let order = saves(&origin);
+    let needed: u64 = order
+        .iter()
+        .zip(&sizes)
+        .filter(missing)
+        .map(|(_, size)| size)
+        .sum();
+    assert!(needed > 0, "{partial:?}");
+    let required = needed + INCOMING_FREE_RESERVE;
+    let low = FreeBytesGuard::new(required - 1);
+    assert_refused(first(), needed, required - 1);
+    drop(low);
+    let exact = FreeBytesGuard::new(required);
+    assert_eq!(first().unwrap().outcome, PullOutcome::Bootstrapped);
+    drop(exact);
     drop(state);
-    assert_eq!(report.outcome, PullOutcome::Bootstrapped);
-    assert_eq!(Store::open(dir, &key).contents(), origin.contents());
+    assert_eq!(Store::open(dir, &origin.key).contents(), origin.contents());
 
-    // 3. Pull refuses early before any pack download and succeeds once space is freed.
-    let low_pull = FreeBytesGuard::new(512);
-    let err = env.pull(&mut older).unwrap_err();
-    let pull_required = pull_pack_bytes + INCOMING_FREE_RESERVE;
-    match &err {
-        RemoteError::Local(message) => {
-            assert!(
-                message.contains(&pull_required.to_string()) && message.contains("512"),
-                "expected required ({pull_required}) and available (512) in: {message}"
-            );
-        }
-        other => panic!("expected RemoteError::Local, got {other:?}"),
-    }
-    assert_eq!(
-        std::fs::read_dir(older.state(&env.folder).incoming_dir())
-            .unwrap()
-            .count(),
-        0,
-        "pull refusal must leave incoming/ empty"
-    );
+    let low = FreeBytesGuard::new(512);
+    assert_refused(env.pull(&mut older), newest, 512);
+    assert_eq!(partial_len(&older.base), 0);
+    older.reload();
     assert_eq!(older.contents(), old_contents);
-
-    let media_before = env.fake.count(Op::Media);
-    let err = env.pull(&mut older).unwrap_err();
-    assert!(matches!(err, RemoteError::Local(_)), "{err:?}");
-    let media_delta = env.fake.count(Op::Media) - media_before;
-    assert!(
-        media_delta <= 1,
-        "cached-header pull refusal must download 0 packs, got {media_delta} media calls"
-    );
-    drop(low_pull);
-
-    let report = env.pull(&mut older).unwrap();
-    assert_eq!(report.outcome, PullOutcome::Advanced);
+    drop(low);
+    assert_eq!(env.pull(&mut older).unwrap().outcome, PullOutcome::Advanced);
     assert_eq!(older.contents(), origin.contents());
 }
 
-/// The checkpoint that arrives has no window, while this computer still keeps
-/// the generations of its own last compaction.
 #[test]
-fn a_compaction_elsewhere_does_not_stop_garbage_collection_here() {
-    let compact = |store: &Store, keep_generations| {
-        let options = crate::store::CompactOptions {
-            keep_generations,
-            evidence_only: false,
-            allow_behind_remote: false,
-        };
-        crate::store::compact(&store.base, PASSPHRASE, options)
-    };
-    let collect = |store: &Store| {
-        let plan = crate::store::gc_preview(&store.base, PASSPHRASE).unwrap();
-        if plan.candidate_objects > 0 {
-            crate::store::gc_quarantine(&store.base, PASSPHRASE, &plan.plan_id).unwrap();
+fn a_compacted_store_syncs_like_any_other() {
+    let env = Env::new();
+    let mut origin = Store::origin("compacted-origin");
+    env.push(&origin).unwrap();
+    let mut replica = env.clone_store("compacted-replica");
+    for seed in 1..6 {
+        origin.write("big.bin", content(seed, 300_000));
+        env.push(&origin).unwrap();
+    }
+    let contents = origin.contents();
+    let before = saves(&origin);
+    origin.compact();
+    assert_eq!(origin.contents(), contents);
+    let after = saves(&origin);
+    assert!(after.len() < before.len(), "{before:?} => {after:?}");
+    assert_eq!(env.status(&origin).relation, Relation::LocalAhead);
+
+    // The replica still has only the first save.
+    assert_eq!(env.status(&replica).relation, Relation::RemoteAhead);
+    env.push(&origin).unwrap();
+    let report = env.pull(&mut replica).unwrap();
+    assert_eq!(report.outcome, PullOutcome::Advanced);
+    assert_eq!(replica.contents(), contents);
+    let fresh = env.clone_store("compacted-fresh");
+    assert_eq!(fresh.contents(), contents);
+    assert_eq!(saves(&fresh), after, "only needed saves are downloaded");
+    for store in [&origin, &replica, &fresh] {
+        let problems = env.verify(store, true).problems;
+        assert!(problems.is_empty(), "{problems:?}");
+    }
+
+    replica.write("c.txt", content(9, 10));
+    env.push(&replica).unwrap();
+    env.pull(&mut origin).unwrap();
+    assert_eq!(origin.contents(), replica.contents());
+}
+
+/// The newest save on the remote can be one that a computer has set aside.
+#[test]
+fn a_compaction_does_not_hide_that_the_remote_is_behind() {
+    let env = Env::new();
+    let mut origin = Store::origin("behind-origin");
+    env.push(&origin).unwrap();
+    let published = origin.head;
+    for seed in 1..4 {
+        origin.write("big.bin", content(seed, 300_000));
+        origin.write("a.txt", content(seed, 400));
+    }
+    origin.compact();
+    assert!(!saves(&origin).contains(&published));
+    assert_eq!(env.status(&origin).relation, Relation::LocalAhead);
+    assert_eq!(
+        env.pull(&mut origin).unwrap().outcome,
+        PullOutcome::LocalAhead
+    );
+    let pushed = env.push(&origin).unwrap();
+    assert_eq!(pushed.previous, Some(published.number));
+    assert_eq!(pushed.saves, saves(&origin).len());
+    let problems = env.verify(&origin, true).problems;
+    assert!(problems.is_empty(), "{problems:?}");
+}
+
+/// Cut or altered copies are only found while downloading, and then only the
+/// saves in them come from another pack.
+#[test]
+fn a_damaged_copy_is_replaced_by_the_one_in_another_pack() {
+    let env = Env::new();
+    let mut origin = Store::origin("copies-origin");
+    for seed in 1..5 {
+        origin.write(&format!("{seed}.bin"), content(seed, 100_000));
+    }
+    env.push(&origin).unwrap();
+    let pack = only_pack(&env);
+    let PackHeader { entries, .. } =
+        parse_pack_header(&pack.content, pack.content.len() as u64).unwrap();
+    // Another pack holds the same saves in the opposite order. In each of the
+    // two packs another save is damaged.
+    let saves: Vec<(SaveId, Vec<u8>)> = entries
+        .iter()
+        .rev()
+        .map(|entry| {
+            let at = entry.offset as usize;
+            let bytes = pack.content[at..at + entry.len as usize].to_vec();
+            (entry.save, bytes)
+        })
+        .collect();
+    let list: Vec<_> = saves
+        .iter()
+        .map(|(save, bytes)| (*save, bytes.len() as u64))
+        .collect();
+    let mut other = encode_pack_header(0, &list).unwrap();
+    for (at, (_, bytes)) in saves.iter().enumerate() {
+        let start = other.len();
+        other.extend_from_slice(bytes);
+        if at == 0 {
+            other[start + 70_000] ^= 1;
         }
-        plan.candidate_objects
-    };
-    let env = Env::new();
-    let mut here = Store::create("compact-here", &[("shared.txt", content(1, 2048))]);
-    here.write("shared.txt", content(2, 2048));
-    here.write("shared.txt", content(3, 2048));
-    assert_eq!(
-        compact(&here, 2).unwrap().retained_prior_window,
-        Some((2, 3))
-    );
-    here.reload();
-    env.push(&here).unwrap();
-
-    let mut elsewhere = env
-        .bootstrap_into(TestDir::new("compact-elsewhere"), PASSPHRASE)
-        .unwrap_or_else(|(_, error)| panic!("{error}"));
-    elsewhere.write("shared.txt", content(5, 2048));
-    env.push(&elsewhere).unwrap();
-    compact(&elsewhere, 0).unwrap();
-    elsewhere.reload();
-    assert_eq!(env.push(&elsewhere).unwrap().number, 6);
-
-    env.pull(&mut here).unwrap();
-    assert_eq!(here.head.number(), 6);
-    assert!(collect(&here) > 0);
-    assert_eq!(collect(&here), 0);
-
-    here.write("shared.txt", content(7, 2048));
-    env.push(&here).unwrap();
-    assert_eq!(
-        compact(&here, 1).unwrap().retained_prior_window,
-        Some((7, 7))
-    );
-    assert!(collect(&here) > 0);
-
-    // A new computer has nothing from before the checkpoint.
-    here.reload();
-    env.push(&here).unwrap();
-    let fresh = env
-        .bootstrap_into(TestDir::new("compact-fresh"), PASSPHRASE)
-        .unwrap_or_else(|(_, error)| panic!("{error}"));
-    let error = compact(&fresh, 3).unwrap_err();
-    assert!(error.contains("a smaller --keep-generations"), "{error}");
-}
-
-/// A second remote is behind, and the computer that compacts does not know it.
-#[test]
-fn garbage_collection_keeps_what_a_remote_behind_needs_after_a_compaction_elsewhere() {
-    let compact = |store: &Store, keep_generations, evidence_only| {
-        let options = crate::store::CompactOptions {
-            keep_generations,
-            evidence_only,
-            allow_behind_remote: false,
-        };
-        crate::store::compact(&store.base, PASSPHRASE, options).unwrap()
-    };
-    let env = Env::new();
-    let second = env.fake.insert(ROOT_ID, "second", Some(FOLDER_MIME), b"");
-    let push_to_second = |store: &Store| {
-        let remote = Remote {
-            folder_id: &second,
-            ..env.remote()
-        };
-        let report = push(&remote, &store.local(), &mut store.state(&second));
-        report.unwrap().number
-    };
-    let mut here = Store::create("behind-here", &[("shared.txt", content(1, 2048))]);
-    here.write("shared.txt", content(2, 2048));
-    here.write("shared.txt", content(3, 2048));
-    assert_eq!(push_to_second(&here), 3);
-    here.write("shared.txt", content(4, 2048));
-    let window = compact(&here, 2, false).retained_prior_window;
-    assert_eq!(window, Some((3, 4)));
-    here.reload();
-    here.write("shared.txt", content(6, 2048));
-    here.write("shared.txt", content(7, 2048));
-    assert_eq!(env.push(&here).unwrap().number, 7);
-
-    let mut elsewhere = env
-        .bootstrap_into(TestDir::new("behind-elsewhere"), PASSPHRASE)
-        .unwrap_or_else(|(_, error)| panic!("{error}"));
-    compact(&elsewhere, 0, false);
-    elsewhere.reload();
-    assert_eq!(env.push(&elsewhere).unwrap().number, 8);
-
-    env.pull(&mut here).unwrap();
-    compact(&here, 0, true);
-    let plan = crate::store::gc_preview(&here.base, PASSPHRASE).unwrap();
-    assert!(plan.candidate_objects > 0);
-    crate::store::gc_quarantine(&here.base, PASSPHRASE, &plan.plan_id).unwrap();
-    here.reload();
-    here.write("shared.txt", content(9, 2048));
-    assert_eq!(push_to_second(&here), 9);
-
-    // With every remote up to date, the next compaction gives all of it up.
-    env.push(&here).unwrap();
-    compact(&here, 0, false);
-    let next = crate::store::gc_preview(&here.base, PASSPHRASE).unwrap();
-    assert!(next.candidate_objects > plan.candidate_objects);
-}
-
-#[test]
-fn compacted_lineage_push_pull_bootstrap_verify_and_behind_preflight() {
-    let env = Env::new();
-    let mut replica_a = Store::create("compact-remote-a", &[("shared.txt", content(1, 2048))]);
-
-    // Push G_1..G_2 and bootstrap Replica B at G_2 so Replica B will be behind later.
-    replica_a.write("shared.txt", content(2, 2048));
-    assert_eq!(env.push(&replica_a).unwrap().number, 2);
-
-    let mut replica_b = env
-        .bootstrap_into(TestDir::new("compact-remote-b"), PASSPHRASE)
-        .unwrap_or_else(|(_, error)| panic!("bootstrap replica_b failed: {error}"));
-    assert_eq!(replica_b.head.number(), 2);
-
-    // Advance Replica A through G_3..G_5 and push G_5 to remote.
-    for seed in 3..=5u8 {
-        replica_a.write("shared.txt", content(seed, 2048));
     }
-    let pushed5 = env.push(&replica_a).unwrap();
-    assert_eq!(pushed5.number, 5);
-    let gen5_ref = replica_a.head.generation;
-
-    // Compact Replica A (G_6, keep_generations: 0) and quarantine G_1..G_5 locally!
-    let report = crate::store::compact(
-        &replica_a.base,
-        PASSPHRASE,
-        crate::store::CompactOptions {
-            keep_generations: 0,
-            evidence_only: false,
-            allow_behind_remote: true,
-        },
-    )
-    .unwrap();
-    assert!(report.checkpoint_created);
-    assert_eq!(report.head_generation, 6);
-    replica_a.reload();
-
-    let preview = crate::store::gc_preview(&replica_a.base, PASSPHRASE).unwrap();
-    assert!(preview.candidate_objects >= 5);
-    let plan_id = preview.plan_id;
-    crate::store::gc_quarantine(&replica_a.base, PASSPHRASE, &plan_id).unwrap();
-    assert!(
-        !crate::store::replica::object_exists(&replica_a.base, &replica_a.pin, &gen5_ref).unwrap(),
-        "G_5 should be quarantined locally on Replica A before pushing G_6"
-    );
-
-    // Status and push on Replica A MUST succeed via ckpt.prior_head == G_5 without re-uploading chunks!
-    let st = env.status(&replica_a);
-    assert_eq!(st.relation, Relation::LocalAhead);
-    let pushed6 = env.push(&replica_a).unwrap();
-    assert_eq!(pushed6.number, 6);
-    assert_eq!(
-        pushed6.objects, 1,
-        "pushing checkpoint G_6 should upload ONLY the new generation object (reusing index & chunks)"
-    );
-
-    // Behind Replica B (at G_2) pulls G_6 across the checkpoint using append-only remote packs!
-    let pulled_b = env.pull(&mut replica_b).unwrap();
-    assert_eq!(pulled_b.outcome, PullOutcome::Advanced);
-    assert_eq!(replica_b.head.number(), 6);
-    assert_eq!(replica_b.contents(), replica_a.contents());
-
-    // Advance Replica A to G_7 and push.
-    replica_a.write("after.txt", content(7, 1024));
-    assert_eq!(env.push(&replica_a).unwrap().number, 7);
-
-    // Fresh Replica C bootstraps at G_7: must download ONLY G_6..G_7, NOT G_1..G_5!
-    let replica_c = env
-        .bootstrap_into(TestDir::new("compact-remote-c"), PASSPHRASE)
-        .unwrap_or_else(|(_, error)| panic!("bootstrap replica_c failed: {error}"));
-    assert_eq!(replica_c.head.number(), 7);
-    assert_eq!(replica_c.contents(), replica_a.contents());
-    assert!(
-        !crate::store::replica::object_exists(&replica_c.base, &replica_c.pin, &gen5_ref).unwrap(),
-        "fresh bootstrap at G_7 must not download pre-checkpoint G_5"
-    );
-    let gc_c = crate::store::gc_preview(&replica_c.base, PASSPHRASE).unwrap();
-    assert_eq!(gc_c.candidate_objects, 0);
-
-    // `remote verify` (shallow and full) passes cleanly on compacted lineage!
-    let v_shallow = env.verify(&replica_c, false);
-    assert!(v_shallow.problems.is_empty(), "{:?}", v_shallow.problems);
-    assert_eq!(v_shallow.generations, 2); // G_6 and G_7 only
-    let v_full = env.verify(&replica_c, true);
-    assert!(v_full.problems.is_empty(), "{:?}", v_full.problems);
-
-    // Behind-remote preflight check: verify `synced_heads_for_store_in` detects behind state
-    // when local head is ahead of synced remote head.
-    let state_root = replica_a.dir.path().join("state_preflight");
-    let remotes_root = state_root.join("remotes");
-    let main_remote_dir = remotes_root.join("origin").join("v3-0123456789abcdef");
-    let mut tracked = RemoteState::open(&main_remote_dir, &env.folder).unwrap();
-    let canonical_a = std::fs::canonicalize(&replica_a.base).unwrap();
-    tracked.record.synced = Some(SyncedHead {
-        number: 6,
-        generation: "00".repeat(48),
-        record: "rec_6".to_string(),
-        record_md5: None,
-        encrypted_dir: canonical_a.to_string_lossy().into_owned(),
-        unix_seconds: 1,
-    });
-    tracked.save().unwrap();
-    drop(tracked);
-
-    let matched =
-        crate::remote::state::synced_heads_for_store_in(&remotes_root, &canonical_a).unwrap();
-    assert_eq!(matched.len(), 1);
-    assert_eq!(matched[0].remote, "origin");
-    assert_eq!(matched[0].synced.number, 6);
-
-    // Local head at 9 with remote synced at 6 needs keep_generations >= 4.
-    let err = crate::store::ledger::check_behind_remotes(9, 0, &matched).unwrap_err();
-    assert!(
-        err.contains("remote 'origin'") && err.contains("--keep-generations 4"),
-        "unexpected behind-remote error: {err}"
-    );
-    crate::store::ledger::check_behind_remotes(9, 4, &matched).unwrap();
-    crate::store::ledger::check_behind_remotes(6, 0, &matched).unwrap();
-
-    // A pull records the head as synced while the push of it is unconfirmed.
-    let tracked = RemoteState::open(&main_remote_dir, &env.folder).unwrap();
-    tracked
-        .save_push_fence(&PendingPushFence::new(
-            crate::remote::format::root_record_name(6, &[1; 16]),
-            "rec_6".to_string(),
-            0,
-        ))
-        .unwrap();
-    let heads = || crate::remote::state::synced_heads_for_store_in(&remotes_root, &canonical_a);
-    for keep_generations in [0, 9] {
-        let err =
-            crate::store::ledger::check_behind_remotes(6, keep_generations, &heads().unwrap())
-                .unwrap_err();
-        assert!(err.contains("zdrive remote push origin"), "{err}");
+    let mut first = pack.content.clone();
+    first[entries[1].offset as usize + 50] ^= 1;
+    env.fake.remove(&pack.id);
+    for bytes in [&first, &other] {
+        let name = pack_name(&md5_bytes(bytes), bytes.len() as u64);
+        env.fake.insert(&pack.parents[0], &name, None, bytes);
     }
-    std::fs::write(main_remote_dir.join("push-fence.json"), b"{").unwrap();
-    assert!(heads().unwrap_err().contains("push-fence.json"));
-    tracked.clear_push_fence().unwrap();
-    crate::store::ledger::check_behind_remotes(6, 0, &heads().unwrap()).unwrap();
-}
 
-#[test]
-fn orphan_and_present_packs_are_skipped_on_subsequent_advancing_pulls() {
-    let env = Env::resumable();
-    let mut origin = Store::origin("r4-orphan-origin");
-    env.push(&origin).unwrap();
-    let pack1 = only_pack(&env);
-    let mut replica_a = env.clone_store("r4-orphan-a");
-    let mut replica_b = env.clone_store("r4-orphan-b");
-
-    // Bootstrap populates present_packs with pack1.
-    let cache_after_boot = replica_b.state(&env.folder).load_pack_cache().unwrap();
-    assert!(cache_after_boot.present_packs.contains(&pack1.name));
-    assert!(cache_after_boot.orphan_packs.is_empty());
-
-    // Replica A uploads a >256 KiB pack via resumable upload, then fails before
-    // publishing its root record (Op::Multipart), leaving an orphan pack behind.
-    replica_a.write("abandoned.bin", content(90, 300_000));
-    env.fake
-        .fault(Op::Multipart, Fault::Status(400, "badRequest"));
-    assert!(matches!(
-        env.push(&replica_a),
-        Err(RemoteError::Protocol(_))
-    ));
-    let orphan_pack = env
-        .named(".zpk")
-        .into_iter()
-        .find(|file| file.id != pack1.id)
-        .expect("orphan pack uploaded");
-    let orphan_bytes = orphan_pack.content.len() as u64;
-
-    // Origin publishes generation 2 (valid pack2).
-    origin.write("b.txt", content(91, 2_000));
-    env.push(&origin).unwrap();
-    let pack2 = env
-        .named(".zpk")
-        .into_iter()
-        .find(|file| file.id != pack1.id && file.id != orphan_pack.id)
-        .expect("pack2 uploaded");
-    let pack2_bytes = pack2.content.len() as u64;
-
-    // First advancing pull on Replica B fetches both pack2 and the unseen orphan pack,
-    // then classifies pack2 as present and orphan_pack as orphan.
-    let pull1 = env.pull(&mut replica_b).unwrap();
-    assert_eq!(pull1.outcome, PullOutcome::Advanced);
-    assert_eq!(pull1.packs, 2, "{pull1:?}");
-    assert_eq!(pull1.bytes, pack2_bytes + orphan_bytes, "{pull1:?}");
-    assert_eq!(replica_b.contents(), origin.contents());
-    let cache1 = replica_b.state(&env.folder).load_pack_cache().unwrap();
-    assert!(cache1.present_packs.contains(&pack1.name));
-    assert!(cache1.present_packs.contains(&pack2.name));
-    assert!(cache1.orphan_packs.contains(&orphan_pack.name));
-
-    // Origin publishes generation 3 (valid pack3).
-    origin.write("c.txt", content(92, 3_000));
-    let push3 = env.push(&origin).unwrap();
-    let pack3 = env
-        .named(".zpk")
-        .into_iter()
-        .find(|file| file.id != pack1.id && file.id != orphan_pack.id && file.id != pack2.id)
-        .expect("pack3 uploaded");
-    let pack3_bytes = pack3.content.len() as u64;
-
-    // Second advancing pull on Replica B skips both present packs (no object_exists
-    // stats on pack1/pack2) and the orphan pack (not re-downloaded).
-    let plan_checks = PlanObjectChecksGuard::new();
-    let pull2 = env.pull(&mut replica_b).unwrap();
-    let checked_objects = plan_checks.count();
-    drop(plan_checks);
-    assert_eq!(pull2.outcome, PullOutcome::Advanced);
-    assert_eq!(
-        pull2.packs, 1,
-        "orphan pack must not be re-downloaded: {pull2:?}"
-    );
-    assert_eq!(
-        pull2.bytes, pack3_bytes,
-        "pulled bytes must exclude the orphan pack: {pull2:?}"
-    );
-    assert_eq!(
-        checked_objects, push3.objects,
-        "plan_wanted should stat only the new pack's objects, not present/orphan packs"
-    );
-    assert_eq!(replica_b.contents(), origin.contents());
-
-    // Removing the orphan pack from the remote prunes it from the side cache on
-    // the next advancing pull.
-    env.fake.remove(&orphan_pack.id);
-    origin.write("d.txt", content(93, 1_000));
-    env.push(&origin).unwrap();
-    let pull3 = env.pull(&mut replica_b).unwrap();
-    assert_eq!(pull3.outcome, PullOutcome::Advanced);
-    assert_eq!(pull3.packs, 1);
-    assert_eq!(replica_b.contents(), origin.contents());
-    let cache3 = replica_b.state(&env.folder).load_pack_cache().unwrap();
-    assert!(
-        !cache3.orphan_packs.contains(&orphan_pack.name),
-        "disappeared orphan pack should be pruned: {cache3:?}"
-    );
-}
-
-#[test]
-fn skipped_orphan_pack_is_lazily_downloaded_if_a_later_root_references_it() {
-    let env = Env::resumable();
-    let mut origin = Store::origin("r4-lazy-origin");
-    env.push(&origin).unwrap();
-    let mut replica = env.clone_store("r4-lazy-replica");
-
-    // Advance origin to gen 2 and publish it.
-    origin.write("b.txt", content(94, 2_000));
-    env.push(&origin).unwrap();
-    let known_ids: HashSet<String> = env.named(".zpk").into_iter().map(|f| f.id).collect();
-
-    // Origin writes gen 3 (>256 KiB pack), uploads its pack, and fails on root publish.
-    origin.write("late.bin", content(95, 300_000));
-    env.fake
-        .fault(Op::Multipart, Fault::Status(400, "badRequest"));
-    assert!(matches!(env.push(&origin), Err(RemoteError::Protocol(_))));
-    let late_pack = env
-        .named(".zpk")
-        .into_iter()
-        .find(|file| !known_ids.contains(&file.id))
-        .expect("late pack uploaded");
-    let late_bytes = late_pack.content.len() as u64;
-
-    // Replica pulls gen 2 while late_pack has no root yet -> late_pack is cached as orphan.
-    let pull_gen2 = env.pull(&mut replica).unwrap();
-    assert_eq!(pull_gen2.outcome, PullOutcome::Advanced);
-    assert_eq!(pull_gen2.number, 2);
-    let cache = replica.state(&env.folder).load_pack_cache().unwrap();
-    assert!(
-        cache.orphan_packs.contains(&late_pack.name),
-        "expected {} in orphan_packs: {cache:?}",
-        late_pack.name
-    );
-
-    // Origin retries push and publishes root 3 referencing late_pack.
-    let retry = env.push(&origin).unwrap();
-    assert_eq!(retry.number, 3);
-    assert_eq!(retry.packs, 0, "late_pack is already remote");
-
-    // Replica pulls gen 3: late_pack was skipped in prefetch, so ensure() lazily
-    // downloads it once, installs its objects, and drops it from orphan_packs.
-    let pull_gen3 = env.pull(&mut replica).unwrap();
-    assert_eq!(pull_gen3.outcome, PullOutcome::Advanced);
-    assert_eq!(pull_gen3.number, 3);
-    assert_eq!(
-        pull_gen3.packs, 1,
-        "lazy fallback must download late_pack exactly once: {pull_gen3:?}"
-    );
-    assert_eq!(pull_gen3.bytes, late_bytes, "{pull_gen3:?}");
+    let problems = env.verify(&origin, true).problems;
+    assert_eq!(problems.len(), 2, "{problems:?}");
+    let replica = env.clone_store("copies-replica");
     assert_eq!(replica.contents(), origin.contents());
-    let cache_after_lazy = replica.state(&env.folder).load_pack_cache().unwrap();
-    assert!(
-        !cache_after_lazy.orphan_packs.contains(&late_pack.name),
-        "used pack must leave orphan_packs: {cache_after_lazy:?}"
-    );
-
-    // On the next advancing pull, late_pack is verified fully present and promoted
-    // into present_packs without being downloaded again.
-    origin.write("c.txt", content(96, 1_500));
-    env.push(&origin).unwrap();
-    let pull_gen4 = env.pull(&mut replica).unwrap();
-    assert_eq!(pull_gen4.outcome, PullOutcome::Advanced);
-    assert_eq!(pull_gen4.packs, 1, "{pull_gen4:?}");
-    assert_eq!(replica.contents(), origin.contents());
-    let cache_after_gen4 = replica.state(&env.folder).load_pack_cache().unwrap();
-    assert!(cache_after_gen4.present_packs.contains(&late_pack.name));
-    assert!(!cache_after_gen4.orphan_packs.contains(&late_pack.name));
-}
-
-#[test]
-fn pack_cache_invalidates_on_bootstrap_and_layout_change() {
-    let env = Env::new();
-    let mut origin = Store::origin("r4-invalidate-origin");
-    env.push(&origin).unwrap();
-    let pack1 = only_pack(&env);
-
-    // Seed a stale side cache in a state dir before bootstrapping a fresh store.
-    let dir = TestDir::new("r4-invalidate-boot");
-    let state_path = dir.path().join("state");
-    let stale_pack = pack_name(&[0xee; 16], 123);
-    {
-        let state = RemoteState::open(&state_path, &env.folder).unwrap();
-        let mut stale = PackCache::default();
-        stale.present_packs.insert(stale_pack.clone());
-        stale.orphan_packs.insert(pack_name(&[0xdd; 16], 456));
-        stale.compensated_damaged = Some(CompensatedDamaged {
-            generation_number: 99,
-            generation: "ab".repeat(48),
-            packs: std::collections::BTreeSet::from([pack_name(&[0xcc; 16], 789)]),
-        });
-        state.save_pack_cache(&stale).unwrap();
-    }
-    let replica = env
-        .bootstrap_into(dir, PASSPHRASE)
-        .map_err(|(_, error)| error)
-        .unwrap();
-    assert_eq!(replica.contents(), origin.contents());
-    let after_boot = replica.state(&env.folder).load_pack_cache().unwrap();
-    assert!(after_boot.present_packs.contains(&pack1.name));
-    assert!(!after_boot.present_packs.contains(&stale_pack));
-    assert!(after_boot.orphan_packs.is_empty());
-    assert!(after_boot.compensated_damaged.is_none());
-
-    // Changing the winning remote marker replaces the cached layout and clears
-    // any stale pack cache entries.
-    {
-        let state = origin.state(&env.folder);
-        let mut stale = PackCache::default();
-        stale.orphan_packs.insert(stale_pack.clone());
-        state.save_pack_cache(&stale).unwrap();
-    }
-    let ours = env.named("zdrive-remote.json").remove(0);
-    let theirs = env
-        .fake
-        .insert(&env.folder, "zdrive-remote.json", None, &ours.content);
-    assert!(theirs < ours.id);
-    origin.write("b.txt", content(97, 20));
-    env.push(&origin).unwrap();
-    let after_layout = origin.state(&env.folder).load_pack_cache().unwrap();
-    assert!(
-        !after_layout.orphan_packs.contains(&stale_pack),
-        "layout change must clear stale pack cache: {after_layout:?}"
-    );
 }

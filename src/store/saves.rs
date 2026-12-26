@@ -19,7 +19,7 @@ use crate::crypto::{StoreKey, fill_random};
 use crate::fault::{self, DurabilityEvent};
 use crate::sealed::{self, KeySource, PAGE_LEN, PageKey, SEALED_PAGE_LEN, TAG_LEN};
 
-const PARTIAL_SUFFIX: &str = ".partial";
+pub(super) const PARTIAL_SUFFIX: &str = ".partial";
 const NUMBER_DIGITS: usize = 20;
 /// Written to the file at once, and read at once by large reads.
 const BATCH_PAGES: usize = 16;
@@ -119,6 +119,46 @@ fn purpose(save: &SaveId) -> [u8; 24] {
     bytes
 }
 
+pub(crate) fn save_key(keys: &KeySource, save: &SaveId) -> PageKey {
+    keys.page_key(&[b"zerotrust-drive v4 save", &purpose(save)])
+}
+
+/// Copies the bytes of one save file as they are, and decrypts every page on
+/// the way. `false` means that a page is damaged. It and what comes after it
+/// are not copied.
+///
+/// `read` fills its buffer from the given offset on.
+pub(crate) fn copy_checked(
+    keys: &KeySource,
+    save: &SaveId,
+    file_len: u64,
+    read: &mut dyn FnMut(u64, &mut [u8]) -> io::Result<()>,
+    write: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<bool> {
+    const BATCH: u64 = (BATCH_PAGES * SEALED_PAGE_LEN) as u64;
+    if sealed::plain_len(file_len).is_none() {
+        return Ok(false);
+    }
+    let key = save_key(keys, save);
+    let mut buffer = vec![0; file_len.min(BATCH) as usize];
+    let mut plain = vec![0; PAGE_LEN];
+    let mut page = 0;
+    for start in (0..file_len).step_by(BATCH as usize) {
+        let batch = &mut buffer[..(file_len - start).min(BATCH) as usize];
+        read(start, batch)?;
+        for sealed in batch.chunks(SEALED_PAGE_LEN) {
+            let last = (page + 1) * SEALED_PAGE_LEN as u64 >= file_len;
+            let plain = &mut plain[..sealed.len() - TAG_LEN];
+            if key.open_into(page, last, sealed, plain).is_err() {
+                return Ok(false);
+            }
+            page += 1;
+        }
+        write(batch)?;
+    }
+    Ok(true)
+}
+
 /// What [`Saves::list`] found.
 #[derive(Debug, Default)]
 pub(crate) struct Listing {
@@ -126,6 +166,8 @@ pub(crate) struct Listing {
     pub(crate) saves: Vec<SaveId>,
     /// Names of saves that were never finished.
     pub(crate) unfinished: Vec<String>,
+    /// The state of the directory before its names were read.
+    modified: Option<Modified>,
 }
 
 /// The save files that we expect in the directory. The ids are random, so their
@@ -226,17 +268,18 @@ impl Saves {
         &self.store_id
     }
 
-    fn page_key(&self, save: &SaveId) -> PageKey {
-        self.keys
-            .page_key(&[b"zerotrust-drive v4 save", &purpose(save)])
+    pub(crate) fn keys(&self) -> &KeySource {
+        &self.keys
     }
 
     /// Lists the directory. Any name that zdrive did not make is an error,
     /// because it may be a save that a sync program renamed or is still
     /// downloading.
     pub(crate) fn list(&self) -> io::Result<Listing> {
-        let before = self.dir.modified()?;
-        let mut listing = Listing::default();
+        let mut listing = Listing {
+            modified: Some(self.dir.modified()?),
+            ..Listing::default()
+        };
         for dir in [Some(&self.dir), self.incoming.as_ref()]
             .into_iter()
             .flatten()
@@ -265,11 +308,25 @@ impl Saves {
         }
         listing.saves.sort_unstable();
         listing.saves.dedup();
+        Ok(listing)
+    }
+
+    /// Takes a checked `listing` as what this process knows about the
+    /// directory. Only whoever is about to save calls this. Somebody who just
+    /// reads the store of a mount must not: a save of another computer would
+    /// then look like one of our own.
+    pub(super) fn adopt(&self, listing: &Listing) {
         *self.seen.lock().unwrap() = Seen {
-            modified: Some(before),
+            modified: listing.modified,
             known: listing.saves.iter().collect(),
         };
-        Ok(listing)
+    }
+
+    /// Makes the next read go to the files again.
+    #[cfg(test)]
+    pub(crate) fn drop_caches(&self) {
+        *self.pages.lock().unwrap() = LruCache::new(CACHED_PAGES);
+        *self.trees.lock().unwrap() = LruCache::new(CACHED_TREE_NODES);
     }
 
     /// Whether somebody else may have changed the directory since we last
@@ -280,7 +337,7 @@ impl Saves {
     }
 
     /// Fails if another program added or removed a save.
-    fn check_unchanged(&self) -> Result<(), SaveFailure> {
+    pub(super) fn check_unchanged(&self) -> Result<(), SaveFailure> {
         if !self.may_have_changed()? {
             return Ok(());
         }
@@ -340,7 +397,7 @@ impl Saves {
         Ok(SaveWriter {
             saves: self,
             save,
-            key: self.page_key(&save),
+            key: save_key(&self.keys, &save),
             partial: Some(partial),
             file,
             buffer: Vec::new(),
@@ -367,22 +424,53 @@ impl Saves {
         Ok(OpenSave {
             save: *save,
             file,
-            key: self.page_key(save),
+            key: save_key(&self.keys, save),
             sealed,
             plain,
         })
     }
 
-    /// The number of plaintext bytes in a save file, from its size alone.
-    pub(crate) fn plain_len(&self, save: &SaveId) -> io::Result<u64> {
+    fn find(&self, save: &SaveId) -> io::Result<u64> {
         let name = save.file_name();
-        let sealed = match (self.dir.file_len(&name), &self.incoming) {
+        match (self.dir.file_len(&name), &self.incoming) {
             (Err(error), Some(incoming)) if error.kind() == io::ErrorKind::NotFound => {
                 incoming.file_len(&name)
             }
             (result, _) => result,
         }
-        .map_err(|error| unreadable(save, &error))?;
+    }
+
+    pub(crate) fn contains(&self, save: &SaveId) -> io::Result<bool> {
+        match self.find(save) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The size of a save file.
+    pub(crate) fn file_len(&self, save: &SaveId) -> io::Result<u64> {
+        self.find(save).map_err(|error| unreadable(save, &error))
+    }
+
+    /// Passes the bytes of a save file on after checking them.
+    pub(crate) fn copy(
+        &self,
+        save: &SaveId,
+        write: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let open = self.open(save)?;
+        let mut read = |start, batch: &mut [u8]| open.read_at(start, batch);
+        if copy_checked(&self.keys, save, open.sealed, &mut read, write)? {
+            Ok(())
+        } else {
+            Err(io_invalid(format!("save {save} is damaged")))
+        }
+    }
+
+    /// The number of plaintext bytes in a save file, from its size alone.
+    pub(crate) fn plain_len(&self, save: &SaveId) -> io::Result<u64> {
+        let sealed = self.file_len(save)?;
         sealed::plain_len(sealed)
             .ok_or_else(|| io_invalid(format!("save {save} has an impossible size")))
     }
@@ -761,7 +849,7 @@ impl Drop for SaveWriter<'_> {
 }
 
 /// Keeps the entries that were used last.
-pub(super) struct LruCache<K, V> {
+pub(crate) struct LruCache<K, V> {
     entries: HashMap<K, (V, u64)>,
     capacity: usize,
     clock: u64,
@@ -774,7 +862,7 @@ impl<K, V> fmt::Debug for LruCache<K, V> {
 }
 
 impl<K: Copy + Eq + Hash, V: Clone> LruCache<K, V> {
-    fn new(capacity: usize) -> Self {
+    pub(crate) fn new(capacity: usize) -> Self {
         Self {
             entries: HashMap::new(),
             capacity,
@@ -782,14 +870,14 @@ impl<K: Copy + Eq + Hash, V: Clone> LruCache<K, V> {
         }
     }
 
-    pub(super) fn get(&mut self, key: &K) -> Option<V> {
+    pub(crate) fn get(&mut self, key: &K) -> Option<V> {
         self.clock += 1;
         let (value, last_used) = self.entries.get_mut(key)?;
         *last_used = self.clock;
         Some(value.clone())
     }
 
-    pub(super) fn insert(&mut self, key: K, value: V) {
+    pub(crate) fn insert(&mut self, key: K, value: V) {
         self.clock += 1;
         if self.entries.len() >= self.capacity
             && !self.entries.contains_key(&key)

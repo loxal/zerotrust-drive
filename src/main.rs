@@ -1,27 +1,22 @@
 // SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
 
+mod background_check;
 mod change_passphrase;
 mod crypto;
 mod doctor;
 mod fault;
 mod fs;
 mod macfuse;
-#[cfg(all(test, target_os = "macos"))]
-mod macos_integration_tests;
+mod maintenance;
 mod plain;
 mod prompt;
 mod refusal;
 mod remote;
-#[allow(dead_code)]
 mod sealed;
 mod service;
 mod setup;
 mod shutdown;
-#[allow(dead_code)]
-mod storage;
 mod store;
-#[allow(dead_code)]
-mod store4;
 mod telemetry;
 mod upgrade;
 
@@ -72,54 +67,26 @@ struct Cli {
     #[arg(long, value_name = "FILE")]
     passphrase_file: Option<PathBuf>,
 
-    /// Authenticate and preview unreachable objects without changing the
-    /// store. The printed plan ID is required for quarantine.
-    #[arg(long, conflicts_with_all = ["gc_quarantine", "gc_restore", "compact"])]
-    gc: bool,
-
-    /// Move only the objects from an exact --gc preview into a resumable
-    /// quarantine. Requires cloud synchronization to be paused on every device.
-    #[arg(
-        long,
-        value_name = "PLAN_ID",
-        conflicts_with_all = ["gc", "gc_restore", "compact"]
-    )]
-    gc_quarantine: Option<String>,
-
-    /// Additively restore every exact object from a partial or completed GC
-    /// quarantine.
-    #[arg(
-        long,
-        value_name = "PLAN_ID",
-        conflicts_with_all = ["gc", "gc_quarantine", "compact"]
-    )]
-    gc_restore: Option<String>,
-
-    /// Offline compaction: publishes an authenticated origin-checkpoint
-    /// generation (unless --evidence-only) and folds completed evidence into
-    /// the authenticated evidence ledger without unlinking any file.
-    #[arg(long, conflicts_with_all = ["gc", "gc_quarantine", "gc_restore", "remote"])]
+    /// Set encrypted files aside that the drive does not need any more, while
+    /// it is not mounted. What is still needed from mostly unused files is
+    /// copied first. Nothing is deleted
+    #[arg(long, conflicts_with = "remote")]
     compact: bool,
 
-    /// With --compact: retain the last N prior generations in local GC
-    /// protection via the replica-local ledger tip (default: 0).
-    #[arg(long, value_name = "N", default_value_t = 0, requires = "compact")]
-    keep_generations: u64,
-
-    /// With --compact: fold and archive completed evidence into the ledger
-    /// without advancing _root.age or creating an origin checkpoint.
-    #[arg(long, requires = "compact", conflicts_with = "keep_generations")]
-    evidence_only: bool,
-
-    /// With --compact: allow compacting past generations not yet confirmed
-    /// pushed to a locally tracked remote.
+    /// With --compact: only report what it would do
     #[arg(long, requires = "compact")]
-    allow_behind_remote: bool,
+    dry_run: bool,
 
-    /// Confirm that synchronization is paused on every device for a mutating
-    /// GC or compaction operation. Preview never requires this acknowledgement.
-    #[arg(long)]
+    /// With --compact: confirm that no program syncs the encrypted directory
+    /// at the moment
+    #[arg(long, requires = "compact")]
     confirm_sync_paused: bool,
+
+    /// Open a drive that lost its newest changes, for example because an older
+    /// backup was restored. Needed once. Without it, zdrive refuses a drive
+    /// that is older than what this computer has already seen
+    #[arg(long)]
+    accept_older_state: bool,
 
     /// Allow creating a brand-new drive with an empty or built-in demo
     /// passphrase. Refused by default because either is effectively
@@ -134,10 +101,7 @@ struct Cli {
     #[arg(
         long,
         value_name = "NAME",
-        conflicts_with_all = [
-            "gc", "gc_quarantine", "gc_restore", "compact",
-            "confirm_sync_paused", "allow_default_passphrase",
-        ]
+        conflicts_with_all = ["compact", "allow_default_passphrase"]
     )]
     remote: Option<String>,
 
@@ -265,6 +229,9 @@ enum Command {
     /// Change the passphrase of an encrypted store that is not mounted. It
     /// asks for both passphrases; ZEROTRUST_NEW_PASSPHRASE can hold the new one
     ChangePassphrase(change_passphrase::ChangePassphraseArgs),
+    /// Read and check all data of an encrypted store, mounted or not, and list
+    /// the files that are damaged. Changes nothing
+    Verify(maintenance::VerifyArgs),
     /// Sync a local folder with a plain remote's Drive folder: once, or
     /// continuously with --watch. Plain remotes are readable by Google; no
     /// FUSE needed
@@ -741,6 +708,10 @@ fn main() {
             start_telemetry(&RunOptions::default(), "maintenance", "none");
             exit_process(change_passphrase::run(args))
         }
+        Some(Command::Verify(args)) => {
+            start_telemetry(&RunOptions::default(), "maintenance", "none");
+            exit_process(maintenance::run_verify(args))
+        }
         Some(Command::Sync(args)) => {
             arm_refusals(&args.run);
             start_telemetry(&args.run, "plain", "google-drive");
@@ -749,9 +720,7 @@ fn main() {
         None => {}
     }
     arm_refusals(&cli.run);
-    let gc_mutation_requested = cli.gc_quarantine.is_some() || cli.gc_restore.is_some();
-    let gc_requested = cli.gc || gc_mutation_requested;
-    let maintenance = gc_requested || cli.compact;
+    let maintenance = cli.compact;
     start_telemetry(
         &cli.run,
         if maintenance { "maintenance" } else { "mount" },
@@ -763,21 +732,21 @@ fn main() {
     );
     let _telemetry_stop = TelemetryStop;
     if cli.run.service && maintenance {
-        exit_with_error("--service runs a drive; compaction and GC need a terminal");
+        exit_with_error("--service runs a drive; --compact is a command of its own");
     }
     if cli.run.service {
         shutdown::unattended();
     }
-    if cli.confirm_sync_paused && !gc_mutation_requested && !cli.compact {
+    if cli.compact && !cli.dry_run && !cli.confirm_sync_paused {
         exit_with_error(
-            "--confirm-sync-paused is accepted only with a mutating GC or --compact operation",
+            "--compact needs --confirm-sync-paused: first pause every program that syncs the encrypted directory. --dry-run only reports",
         );
     }
+    let paths =
+        remote::config::Paths::from_env().unwrap_or_else(|e| exit_with_error(e.to_string()));
     let expanded_base = match &cli.encrypted_dir {
         Some(path) => expand_home_from_env(path).unwrap_or_else(|e| exit_with_error(e)),
-        None => remote::config::Paths::from_env()
-            .unwrap_or_else(|e| exit_with_error(e.to_string()))
-            .default_store(),
+        None => paths.default_store(),
     };
     cli.passphrase_file =
         passphrase_path(cli.passphrase_file.as_deref()).unwrap_or_else(|e| exit_with_error(e));
@@ -829,6 +798,13 @@ fn main() {
     // anything reads further or asks for a passphrase.
     upgrade::ensure_current_store(&base_path, &display_base_path.display().to_string())
         .unwrap_or_else(|e| refusal::exit(Failure::refused(refusal::Class::Store, e)));
+    // Nothing creates or downloads a store that cannot be mounted. For an
+    // existing one, its own problems are named first.
+    let store_exists = fs::backing_entry_exists(&base_path.join("_kdf.json"))
+        .unwrap_or_else(|e| exit_with_error(format!("cannot inspect _kdf.json: {e}")));
+    if !store_exists && !maintenance {
+        macfuse::require().unwrap_or_else(|failure| refusal::exit(failure));
+    }
 
     // Catch up with the remote before the store is inspected for mounting:
     // this fills an empty directory, finishes an interrupted first pull and
@@ -858,13 +834,13 @@ fn main() {
             &base_path,
             &drive_operation_lock,
             cli.passphrase_file.as_deref(),
+            cli.accept_older_state,
             terminal.as_mut(),
         )
         .unwrap_or_else(|failure| refusal::exit(failure))
     });
 
-    // An interrupted first pull leaves objects without a head. Mounting and
-    // GC would both take it for a new or broken store.
+    // An interrupted first pull looks like a new or a broken store.
     if remote::sync::bootstrap_pending(&base_path).unwrap_or_else(|e| exit_with_error(e)) {
         refusal::exit(Failure::refused(
             refusal::Class::Store,
@@ -878,9 +854,8 @@ fn main() {
 
     crypto::remove_staged_key_files(&base_path).unwrap_or_else(|e| exit_with_error(e));
 
-    // Cloud providers can preserve conflicting copies under sibling names
-    // such as `_root 2.age`. There is no safe automatic merge for an
-    // encrypted head, so detect them before recovery or any other write.
+    // Sync programs keep conflicting copies under names such as `_kdf 2.json`.
+    // Nothing can merge them, so detect them before the first write.
     fs::ensure_no_head_siblings(&base_path).unwrap_or_else(|e| exit_with_error(e));
     fs::ensure_controls_have_kdf(&base_path).unwrap_or_else(|e| exit_with_error(e));
 
@@ -889,9 +864,9 @@ fn main() {
     // publicly-known key (effectively plaintext). Existing drives are
     // left alone (the operator may legitimately be opening a demo drive,
     // and refusing would lock them out).
-    let root_exists = fs::backing_entry_exists(&base_path.join(store::ROOT_FILE))
-        .unwrap_or_else(|e| exit_with_error(format!("cannot inspect encrypted root: {e}")));
-    let creating_store = !root_exists && !maintenance;
+    let store_exists = fs::backing_entry_exists(&base_path.join("_kdf.json"))
+        .unwrap_or_else(|e| exit_with_error(format!("cannot inspect _kdf.json: {e}")));
+    let creating_store = !store_exists && !maintenance;
     let passphrase = match &prepared_remote {
         Some(prepared) => prepared.passphrase().to_string(),
         None => {
@@ -910,7 +885,7 @@ fn main() {
         }
     };
     let using_insecure_passphrase = insecure_new_store_passphrase(&passphrase);
-    if using_insecure_passphrase && !root_exists && !cli.allow_default_passphrase {
+    if using_insecure_passphrase && !store_exists && !cli.allow_default_passphrase {
         if refusal::armed() {
             refusal::exit(Failure::refused(
                 refusal::Class::Passphrase,
@@ -927,132 +902,22 @@ fn main() {
         exit_process(1);
     }
 
-    if gc_requested {
-        if gc_mutation_requested && !cli.confirm_sync_paused {
-            exit_with_error(
-                "mutating GC requires --confirm-sync-paused after pausing synchronization on every device",
-            );
-        }
-        drive_operation_lock
-            .revalidate()
-            .unwrap_or_else(|e| exit_with_error(e));
-        if cli.gc {
-            let preview =
-                store::gc_preview(&base_path, &passphrase).unwrap_or_else(|e| exit_with_error(e));
-            if preview.preserved_unidentified_objects == 0 {
-                eprintln!(
-                    "zerotrust-drive: GC preview {}: {} reachable objects; {} quarantine candidates ({} ciphertext bytes)",
-                    preview.plan_id,
-                    preview.reachable_objects,
-                    preview.candidate_objects,
-                    preview.candidate_bytes
-                );
-            } else {
-                eprintln!(
-                    "zerotrust-drive: GC preview {}: {} reachable objects; {} quarantine candidates ({} ciphertext bytes); {} preserved unidentified objects ({} bytes, never quarantined)",
-                    preview.plan_id,
-                    preview.reachable_objects,
-                    preview.candidate_objects,
-                    preview.candidate_bytes,
-                    preview.preserved_unidentified_objects,
-                    preview.preserved_unidentified_bytes
-                );
-            }
-            if preview.has_more_candidates {
-                eprintln!(
-                    "zerotrust-drive: showing first {} of {} orphan candidates ({} total ciphertext bytes); run quarantine and preview again for the remaining batches",
-                    preview.candidate_objects,
-                    preview.total_candidate_objects,
-                    preview.total_candidate_bytes
-                );
-            }
-            for name in preview.candidate_names.iter().take(100) {
-                eprintln!("zerotrust-drive: candidate {name}");
-            }
-            if preview.candidate_names.len() > 100 {
-                eprintln!(
-                    "zerotrust-drive: {} additional candidates omitted from display",
-                    preview.candidate_names.len() - 100
-                );
-            }
-            for name in preview.preserved_unidentified_names.iter().take(100) {
-                eprintln!("zerotrust-drive: preserved unidentified {name}");
-            }
-            if preview.preserved_unidentified_names.len() > 100 {
-                eprintln!(
-                    "zerotrust-drive: {} additional preserved unidentified objects omitted from display",
-                    preview.preserved_unidentified_names.len() - 100
-                );
-            }
-            eprintln!(
-                "zerotrust-drive: preview did not modify the encrypted backing store or persist a GC plan"
-            );
-            return;
-        }
-        if let Some(plan_id) = cli.gc_quarantine.as_deref() {
-            let report = store::gc_quarantine(&base_path, &passphrase, plan_id)
-                .unwrap_or_else(|e| exit_with_error(e));
-            eprintln!(
-                "zerotrust-drive: quarantined {} exact unreachable objects ({} ciphertext bytes) under authenticated plan {plan_id}; object bytes were moved without being unlinked",
-                report.candidate_objects, report.candidate_bytes
-            );
-            if report.preserved_unidentified_objects > 0 {
-                eprintln!(
-                    "zerotrust-drive: preserved {} unidentified objects ({} bytes) untouched in place",
-                    report.preserved_unidentified_objects, report.preserved_unidentified_bytes
-                );
-            }
-            return;
-        }
-        if let Some(plan_id) = cli.gc_restore.as_deref() {
-            let count = store::gc_restore(&base_path, &passphrase, plan_id)
-                .unwrap_or_else(|e| exit_with_error(e));
-            eprintln!(
-                "zerotrust-drive: restored {count} exact immutable objects from quarantine plan {plan_id}"
-            );
-            return;
-        }
-        unreachable!("gc_requested requires one GC action");
-    }
-
     if cli.compact {
-        if !cli.confirm_sync_paused {
-            exit_with_error(
-                "--compact requires --confirm-sync-paused after pausing synchronization on every device",
-            );
-        }
         drive_operation_lock
             .revalidate()
             .unwrap_or_else(|e| exit_with_error(e));
-        let report = store::compact(
+        let report = maintenance::compact(
             &base_path,
+            &display_base_path,
+            &paths.state,
             &passphrase,
-            store::CompactOptions {
-                keep_generations: cli.keep_generations,
-                evidence_only: cli.evidence_only,
-                allow_behind_remote: cli.allow_behind_remote,
-            },
+            cli.accept_older_state,
+            cli.dry_run,
         )
         .unwrap_or_else(|e| exit_with_error(e));
-        let checkpoint_summary = if report.checkpoint_created {
-            format!(
-                "published origin checkpoint at generation {}",
-                report.head_generation
-            )
-        } else {
-            format!(
-                "kept head at generation {} (active origin {})",
-                report.head_generation, report.active_origin_generation
-            )
-        };
-        let retention_summary = match report.retained_prior_window {
-            Some((floor, head)) => format!("; retaining prior generations {floor}..={head} for GC"),
-            None => String::new(),
-        };
-        eprintln!(
-            "zerotrust-drive: compaction complete: {checkpoint_summary}; folded {} transactions ({} files moved to ledger archive in {} segments){retention_summary}",
-            report.folded_transactions, report.archived_files, report.segments_created
-        );
+        for line in report {
+            eprintln!("zerotrust-drive: {line}");
+        }
         return;
     }
 
@@ -1069,11 +934,16 @@ fn main() {
     drive_operation_lock
         .revalidate()
         .unwrap_or_else(|e| exit_with_error(e));
-    let ztfs = fs::ZeroTrustFs::new(&passphrase, base_path);
+    let ztfs = fs::ZeroTrustFs::open(&passphrase, base_path, &paths.state, cli.accept_older_state);
     let inner = ztfs.inner.clone();
-    // Only now: an old store or a wrong passphrase is reported as such, and
-    // maintenance never gets here.
     macfuse::require().unwrap_or_else(|failure| refusal::exit(failure));
+    // With a remote, the next start goes on with an interrupted download.
+    if prepared_remote.is_none() {
+        inner
+            .store
+            .discard_download()
+            .unwrap_or_else(|e| exit_with_error(e));
+    }
     let mut replicator = prepared_remote.map(|prepared| {
         prepared
             .start(inner.clone())
@@ -1085,14 +955,16 @@ fn main() {
         eprintln!("zerotrust-drive: press Ctrl+C to unmount and flush");
     }
 
+    let data_check = background_check::start(inner.clone(), paths.state.clone(), display_base_path);
     serve(ztfs, &mountpoint, replicator.is_some())
         .unwrap_or_else(|e| exit_with_error(format!("failed to mount filesystem: {e}")));
+    drop(data_check);
     let Some(replicator) = replicator.as_mut() else {
         exit_unless_persisted(&inner);
         return;
     };
     // Upload even after a failed final flush: the remote then holds the
-    // last generation that did reach the local disk, and the exit status
+    // last save that did reach the local disk, and the exit status
     // still reports the failed flush.
     let flushed = inner.persistence_error().is_none();
     if flushed {
@@ -1153,8 +1025,9 @@ fn mount_options(remote: bool) -> Vec<MountOption> {
     options
 }
 
-/// Threads that answer FUSE requests. Whether more of them help is not
-/// measured yet.
+/// Threads that answer FUSE requests. Four of them read twice as fast for
+/// parallel readers, but a read waits just as long behind a save, because the
+/// save holds the locks, and concurrent writes needed up to 54 MiB more memory.
 const FUSE_THREADS: usize = 1;
 /// When a mount the system has not started yet is reported as slow.
 const START_WARNING: std::time::Duration = std::time::Duration::from_secs(30);
@@ -1668,29 +1541,16 @@ mod main_tests {
     #[test]
     fn maintenance_flags_parse_and_enforce_conflicts() {
         let parse = |args: &[&str]| Cli::try_parse_from(["zdrive"].iter().chain(args));
-        let cli = parse(&[
-            "--compact",
-            "--keep-generations",
-            "5",
-            "--allow-behind-remote",
-            "--confirm-sync-paused",
-        ])
-        .unwrap();
-        assert!(cli.compact && cli.allow_behind_remote && cli.confirm_sync_paused);
-        assert!(!cli.evidence_only);
-        assert_eq!(cli.keep_generations, 5);
-
-        let evidence_only = parse(&["--compact", "--evidence-only"]).unwrap();
-        assert!(evidence_only.compact && evidence_only.evidence_only);
-        assert_eq!(evidence_only.keep_generations, 0);
+        let cli = parse(&["--compact", "--confirm-sync-paused", "--accept-older-state"]).unwrap();
+        assert!(cli.compact && cli.confirm_sync_paused && cli.accept_older_state);
+        assert!(!cli.dry_run);
+        assert!(parse(&["--compact", "--dry-run"]).unwrap().dry_run);
+        assert!(parse(&["--accept-older-state"]).unwrap().accept_older_state);
 
         for invalid in [
-            &["--keep-generations", "3"][..],
-            &["--compact", "--evidence-only", "--keep-generations", "2"],
-            &["--compact", "--gc"],
+            &["--dry-run"][..],
+            &["--confirm-sync-paused"],
             &["--compact", "--remote", "home"],
-            &["--gc", "--gc-quarantine", "id"],
-            &["--gc-quarantine", "id", "--gc-restore", "id"],
         ] {
             assert!(parse(invalid).is_err(), "{invalid:?}");
         }
@@ -1711,12 +1571,19 @@ mod main_tests {
             &["--gc-v2-restore", secret],
             &["--gc-v2-purge", secret],
             &["--compact-v2"],
+            &["--gc"],
+            &["--gc-quarantine", secret],
+            &["--gc-restore", secret],
+            &["--compact", "--keep-generations", secret],
+            &["--compact", "--evidence-only"],
+            &["--compact", "--allow-behind-remote"],
         ] {
             let error = match Cli::try_parse_from(["zdrive"].iter().chain(args)) {
                 Ok(_) => panic!("{args:?} still parses"),
                 Err(error) => error.to_string(),
             };
-            assert!(error.contains(args[0]), "{error}");
+            let option = args.iter().rfind(|arg| arg.starts_with("--")).unwrap();
+            assert!(error.contains(option), "{error}");
             assert!(!error.contains(secret), "{error}");
         }
     }

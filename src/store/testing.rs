@@ -1,10 +1,18 @@
 // SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
 
-//! Helpers for the tests of the store and of the remotes. They write through
-//! the same functions as the mounted drive.
+//! Small stores for tests.
 
-use super::*;
-use crate::crypto::{KdfParams, KeyFile, save_key_file};
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use super::content::{ChunkUpdate, FileContent, read_range, write_chunks};
+use super::index::{FileIndex, InodeEntry, InodeKind};
+use super::note::Note;
+use super::saves::{SaveFailure, SaveId};
+use super::{CHUNK_SIZE, SAVES_DIR, STORE_DIR, State, Store};
+use crate::crypto::{KdfParams, KeyFile, StoreKey, save_key_file};
+use crate::remote::TestDir;
 
 pub(crate) const TEST_PASSPHRASE: &str = "store-test-passphrase";
 
@@ -31,51 +39,6 @@ pub(crate) fn write_key_file(base: &Path, key: &StoreKey) {
     save_key_file(base, &file).unwrap();
 }
 
-/// Creates what a store has before its first commit: key file and directories.
-pub(crate) fn prepare_store(base: &Path, key: &StoreKey) {
-    fs::create_dir_all(base).unwrap();
-    if !base.join("_kdf.json").exists() {
-        write_key_file(base, key);
-    }
-    ensure_layout(base).unwrap();
-}
-
-/// Runs `action` with the directories of the store pinned as they are now.
-pub(crate) fn with_objects<T>(
-    base: &Path,
-    key: &StoreKey,
-    action: impl FnOnce(Objects<'_>) -> std::io::Result<T>,
-) -> std::io::Result<T> {
-    let pin = NamespacePin::capture(base)?;
-    action(Objects {
-        base_path: base,
-        key,
-        pin: &pin,
-    })
-}
-
-pub(crate) fn load(base: &Path, key: &StoreKey) -> std::io::Result<(FileIndex, CommitState)> {
-    with_objects(base, key, super::load)
-}
-
-pub(crate) fn recover(base: &Path, key: &StoreKey) -> std::io::Result<bool> {
-    with_objects(base, key, |objects| {
-        super::recover(objects, &mut Validation::default())
-    })
-}
-
-pub(crate) fn commit_index(
-    base: &Path,
-    key: &StoreKey,
-    index: &FileIndex,
-    previous: Option<&CommitState>,
-) -> std::io::Result<CommitState> {
-    prepare_store(base, key);
-    with_objects(base, key, |objects| {
-        commit(objects, index, &BTreeMap::new(), previous).map_err(|failure| failure.error)
-    })
-}
-
 /// An index with an empty root directory. Its attributes never change.
 pub(crate) fn empty_index() -> FileIndex {
     FileIndex::empty(501, 20, 1_000_000_000)
@@ -83,7 +46,7 @@ pub(crate) fn empty_index() -> FileIndex {
 
 pub(crate) fn file_entry(name: &str, content: &FileContent, size: u64) -> InodeEntry {
     InodeEntry {
-        name: name.to_owned(),
+        name: name.into(),
         kind: InodeKind::File,
         content: content.clone(),
         size,
@@ -98,102 +61,225 @@ pub(crate) fn file_entry(name: &str, content: &FileContent, size: u64) -> InodeE
     }
 }
 
-/// Files directly below the root directory, from inode 2 on.
-pub(crate) fn index_with_files(files: &[(&str, &FileContent, u64)]) -> FileIndex {
-    let mut index = empty_index();
-    for (name, content, size) in files {
-        index.create(file_entry(name, content, *size));
+/// Bytes that differ from page to page and do not end in a zero.
+pub(crate) fn pattern(len: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed ^ 0x9e37_79b9_7f4a_7c15;
+    let mut bytes: Vec<u8> = (0..len)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 56) as u8
+        })
+        .collect();
+    if let Some(last) = bytes.last_mut() {
+        *last |= 1;
     }
-    index
+    bytes
 }
 
-/// One empty file, which is inode 2.
-pub(crate) fn index_with_file(name: &str) -> FileIndex {
-    index_with_files(&[(name, &FileContent::Zeros, 0)])
+/// A mounted store without the file system in front of it.
+pub(crate) struct TestStore {
+    dir: TestDir,
+    pub(crate) store: Store,
+    pub(crate) note: Note,
+    pub(crate) state: Option<State>,
+    pub(crate) index: FileIndex,
 }
 
-pub(crate) fn read_file_range(
-    base: &Path,
-    key: &StoreKey,
-    content: &FileContent,
-    size: u64,
-    offset: u64,
-    len: usize,
-) -> std::io::Result<Vec<u8>> {
-    with_objects(base, key, |objects| {
-        read_range(objects, content, size, offset, len, None)
-    })
-}
-
-/// Writes `bytes` at `offset` the way a flush does: every touched chunk is read,
-/// changed and written as a whole.
-pub(crate) fn write_file_range(
-    base: &Path,
-    key: &StoreKey,
-    content: &FileContent,
-    size: u64,
-    offset: u64,
-    bytes: &[u8],
-) -> std::io::Result<(FileContent, u64)> {
-    const CHUNK: u64 = CHUNK_SIZE as u64;
-    let end = offset + bytes.len() as u64;
-    let new_size = size.max(end);
-    if bytes.is_empty() {
-        return Ok((content.clone(), new_size));
-    }
-    prepare_store(base, key);
-    with_objects(base, key, |objects| {
-        let mut chunks = Vec::new();
-        for chunk in offset / CHUNK..=(end - 1) / CHUNK {
-            let first = chunk * CHUNK;
-            let mut stored = read_range(objects, content, size, first, CHUNK_SIZE, None)?;
-            let digest = canonical_chunk_digest(&stored);
-            let start = offset.max(first);
-            let stop = end.min(first + CHUNK);
-            let within = (start - first) as usize..(stop - first) as usize;
-            if stored.len() < within.end {
-                stored.resize(within.end, 0);
-            }
-            stored[within]
-                .copy_from_slice(&bytes[(start - offset) as usize..(stop - offset) as usize]);
-            chunks.push((chunk, stored, digest));
+impl TestStore {
+    pub(crate) fn new(label: &str) -> Self {
+        let dir = TestDir::new(label);
+        let base = dir.path().join("store");
+        std::fs::create_dir(&base).unwrap();
+        Store::create_directories(&base).unwrap();
+        let mut note = open_note(dir.path());
+        note.start();
+        let (store, state) = Store::open_checked(&base, &test_key(), &note, false).unwrap();
+        assert!(state.is_none());
+        Self {
+            dir,
+            store,
+            note,
+            state,
+            index: empty_index(),
         }
-        let content = write_chunks(
-            objects,
-            content,
-            size,
-            new_size,
-            None,
-            chunks
+    }
+
+    pub(crate) fn base(&self) -> PathBuf {
+        self.dir.path().join("store")
+    }
+
+    pub(crate) fn root(&self) -> PathBuf {
+        self.base().join(STORE_DIR)
+    }
+
+    pub(crate) fn save_path(&self, save: &SaveId) -> PathBuf {
+        self.root().join(SAVES_DIR).join(save.file_name())
+    }
+
+    pub(crate) fn save_files(&self) -> Vec<String> {
+        names(&self.root().join(SAVES_DIR))
+    }
+
+    /// Opens the store again, as a mount without a remote would.
+    pub(crate) fn mount(&mut self) -> io::Result<()> {
+        self.mount_with(false)
+    }
+
+    pub(crate) fn mount_with(&mut self, accept_older_state: bool) -> io::Result<()> {
+        self.note = open_note(self.dir.path());
+        let (store, state) =
+            Store::open_checked(&self.base(), &test_key(), &self.note, accept_older_state)?;
+        store.discard_download()?;
+        self.store = store;
+        self.index = state
+            .as_ref()
+            .map_or_else(empty_index, |state| state.index.clone());
+        self.state = state;
+        Ok(())
+    }
+
+    pub(crate) fn head(&self) -> SaveId {
+        self.state
+            .as_ref()
+            .expect("the store has a save")
+            .saved
+            .save
+    }
+
+    pub(crate) fn state(&self) -> &State {
+        self.state.as_ref().expect("the store has a save")
+    }
+
+    /// Saves the index together with changed file contents.
+    pub(crate) fn save_chunks(
+        &mut self,
+        inode: u64,
+        chunks: &[(u64, &[u8])],
+    ) -> Result<SaveId, SaveFailure> {
+        let mut saved = self.state.as_ref().map(|state| state.saved.clone());
+        let mut writer = self.store.begin(saved.as_ref())?;
+        let mut contents = BTreeMap::new();
+        if !chunks.is_empty() {
+            let entry = self.index.get(inode).unwrap();
+            let updates = chunks
                 .iter()
-                .map(|(chunk, stored, digest)| DirtyChunkUpdate {
-                    chunk_index: *chunk,
-                    bytes: stored,
-                    base_canonical_digest: Some(*digest),
-                }),
-            ObjectDurability::Immediate,
-        )?;
-        Ok((content, new_size))
-    })
+                .map(|&(chunk, bytes)| ChunkUpdate { chunk, bytes });
+            let content = write_chunks(
+                &mut writer,
+                &entry.content,
+                entry.size,
+                entry.size,
+                None,
+                updates,
+            )?;
+            contents.insert(inode, content);
+        }
+        self.store
+            .commit(writer, &mut saved, &self.index, &contents)?;
+        self.index.committed(contents);
+        let saved = saved.unwrap();
+        self.note.write(&saved.save);
+        let usage = super::graph::Usage::of(self.store.saves(), &saved, &self.index).unwrap();
+        let save = saved.save;
+        self.state = Some(State {
+            saved,
+            index: self.index.clone(),
+            usage,
+        });
+        Ok(save)
+    }
+
+    /// Saves the index alone.
+    pub(crate) fn save(&mut self) -> SaveId {
+        self.save_chunks(0, &[]).unwrap()
+    }
+
+    /// Creates a file with these bytes and saves it.
+    pub(crate) fn add_file(&mut self, name: &str, bytes: &[u8]) -> u64 {
+        let inode = self
+            .index
+            .create(file_entry(name, &FileContent::Zeros, bytes.len() as u64));
+        self.replace(inode, bytes);
+        inode
+    }
+
+    /// Replaces the bytes of a file and saves that.
+    pub(crate) fn replace(&mut self, inode: u64, bytes: &[u8]) -> SaveId {
+        self.index.get_mut(inode).unwrap().size = bytes.len() as u64;
+        let chunks: Vec<_> = (0..).zip(bytes.chunks(CHUNK_SIZE)).collect();
+        self.save_chunks(inode, &chunks).unwrap()
+    }
+
+    pub(crate) fn read(&self, inode: u64) -> io::Result<Vec<u8>> {
+        read_file(&self.store, &self.index, inode)
+    }
+
+    /// The name and the bytes of every file in the root directory.
+    pub(crate) fn files(&self) -> BTreeMap<String, Vec<u8>> {
+        files(&self.store, &self.index)
+    }
 }
 
-pub(crate) fn truncate_file(
-    base: &Path,
-    key: &StoreKey,
-    content: &FileContent,
-    old_size: u64,
-    new_size: u64,
-) -> std::io::Result<FileContent> {
-    prepare_store(base, key);
-    with_objects(base, key, |objects| {
-        write_chunks(
-            objects,
-            content,
-            old_size,
-            new_size,
-            None,
-            [],
-            ObjectDurability::Immediate,
-        )
-    })
+pub(crate) fn open_note(state: &Path) -> Note {
+    Note::open(state, &test_key().store_id, &state.join("store"))
+}
+
+/// Loads the state the way a mount does that goes on to save.
+pub(crate) fn load_to_save(store: &Store) -> State {
+    let state = store.load().unwrap().unwrap();
+    let saves = store.saves();
+    saves.adopt(&saves.list().unwrap());
+    state
+}
+
+pub(crate) fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort_unstable();
+    names
+}
+
+pub(crate) fn read_file(store: &Store, index: &FileIndex, inode: u64) -> io::Result<Vec<u8>> {
+    let entry = index.get(inode).unwrap();
+    let mut bytes = Vec::new();
+    while (bytes.len() as u64) < entry.size {
+        let offset = bytes.len() as u64;
+        bytes.extend(read_range(
+            store.saves(),
+            &entry.content,
+            entry.size,
+            offset,
+            CHUNK_SIZE,
+        )?);
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn files(store: &Store, index: &FileIndex) -> BTreeMap<String, Vec<u8>> {
+    index
+        .iter()
+        .filter(|(_, entry)| entry.kind == InodeKind::File)
+        .map(|(inode, entry)| {
+            (
+                entry.name.to_string(),
+                read_file(store, index, inode).unwrap(),
+            )
+        })
+        .collect()
+}
+
+pub(crate) fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for name in names(from) {
+        let (from, to) = (from.join(&name), to.join(&name));
+        if from.is_dir() {
+            copy_tree(&from, &to);
+        } else {
+            std::fs::copy(from, to).unwrap();
+        }
+    }
 }

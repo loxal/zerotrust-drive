@@ -25,6 +25,7 @@ use super::format::{MARKER_NAME, valid_gdrive_id};
 pub(crate) use super::provider::{
     ProviderCapabilities, RemoteFile, RemoteProvider, RetryPolicy, UploadCheckpoint,
 };
+use super::provider::{RangeReader, check_range};
 use super::tls::{self, TlsPolicy};
 use super::{RemoteError, hex, md5_file, md5_open, unhex};
 use crate::telemetry::{self, RequestClass};
@@ -36,10 +37,10 @@ pub(crate) const MY_DRIVE: &str = "root";
 /// The app property that marks folders zerotrust-drive created.
 pub(crate) const MARKER_KEY: &str = "zdrive";
 /// [`MARKER_KEY`] value of an encrypted store folder.
-pub(crate) const STORE_MARKER: &str = "store-v2";
-/// [`MARKER_KEY`] value of the encrypted store folders of versions before
-/// 0.28, which this version leaves alone.
-pub(crate) const OLD_STORE_MARKER: &str = "store-v1";
+pub(crate) const STORE_MARKER: &str = "store-v3";
+/// [`MARKER_KEY`] values of the encrypted store folders of older versions,
+/// newest first. This version leaves them alone.
+pub(crate) const OLD_STORE_MARKERS: [&str; 2] = ["store-v2", "store-v1"];
 /// [`MARKER_KEY`] value of a plain-mode sync folder.
 pub(crate) const PLAIN_MARKER: &str = "plain-v1";
 
@@ -53,7 +54,8 @@ pub(crate) enum FolderUse {
 /// `None` for a folder that zdrive did not create.
 pub(crate) fn folder_use(folder: &DriveFile) -> Option<FolderUse> {
     match folder.app_properties.get(MARKER_KEY)?.as_str() {
-        STORE_MARKER | OLD_STORE_MARKER => Some(FolderUse::Store),
+        STORE_MARKER => Some(FolderUse::Store),
+        old if OLD_STORE_MARKERS.contains(&old) => Some(FolderUse::Store),
         PLAIN_MARKER => Some(FolderUse::Plain),
         _ => None,
     }
@@ -1474,6 +1476,29 @@ impl GoogleDrive {
         }
     }
 
+    /// Runs `create` with the id reserved for it. An earlier attempt may have
+    /// created the file, and someone may have moved it to the bin or deleted
+    /// it since. An id is never free again, so `create` then gets a new one.
+    fn create_outside_the_bin(
+        &self,
+        name: &str,
+        create: &mut dyn FnMut(Option<String>) -> Result<DriveFile, RemoteError>,
+    ) -> Result<RemoteFile, RemoteError> {
+        match create(None) {
+            Ok(file) if !file.trashed => return Ok(file.into()),
+            Ok(_) | Err(RemoteError::NotFound(_)) => {}
+            Err(error) => return Err(error),
+        }
+        let file = create(Some(self.generate_ids(1)?.remove(0)))?;
+        if file.trashed {
+            return Err(RemoteError::Conflict(format!(
+                "Google Drive put {name} into the bin, because its folder is there; restore that \
+                 folder, then try again"
+            )));
+        }
+        Ok(file.into())
+    }
+
     /// Creates a small immutable file in one multipart request.
     pub(crate) fn create_small(
         &self,
@@ -1854,44 +1879,7 @@ impl GoogleDrive {
         if len == 0 {
             return Ok(Vec::new());
         }
-        let url = self.url(&format!("/drive/v3/files/{id}"));
-        let range = format!("bytes={offset}-{}", offset + len - 1);
-        self.run(
-            "download range",
-            false,
-            |agent, bearer| {
-                agent
-                    .get(&url)
-                    .header("Authorization", bearer)
-                    .header("Range", &range)
-                    .query("alt", "media")
-                    .query("supportsAllDrives", "true")
-                    .call()
-            },
-            |mut response| {
-                let status = response.status().as_u16();
-                if status != 206 && !(status == 200 && offset == 0) {
-                    return Step::Fail(RemoteError::Protocol(format!(
-                        "download range answered HTTP {status}"
-                    )));
-                }
-                // A 200 for offset 0 sends the whole file; keep only the range.
-                let mut bytes = Vec::with_capacity(len as usize);
-                match response
-                    .body_mut()
-                    .as_reader()
-                    .take(len)
-                    .read_to_end(&mut bytes)
-                {
-                    Ok(_) if bytes.len() as u64 == len => Step::Done(bytes),
-                    Ok(_) => Step::Retry(format!(
-                        "download range returned {} of {len} bytes",
-                        bytes.len()
-                    )),
-                    Err(error) => Step::Retry(format!("download range: {error}")),
-                }
-            },
-        )
+        RemoteProvider::download_range(self, id, offset, len)
     }
 
     /// Reads a whole small file, bounded by `max_len`.
@@ -1954,75 +1942,23 @@ impl GoogleDrive {
             output.set_len(0)?;
             have = 0;
         }
-        let url = self.url(&format!("/drive/v3/files/{id}"));
-        let mut failures = 0u32;
-        while have < size {
-            if self.deadline_exceeded() {
-                return Err(RemoteError::Network(format!(
-                    "download {name}: operation deadline exceeded"
-                )));
-            }
-            output.seek(SeekFrom::Start(have))?;
-            let range = format!("bytes={have}-{}", size - 1);
-            let start = have;
-            let result = self.run(
-                "download file",
-                false,
-                |agent, bearer| {
-                    agent
-                        .get(&url)
-                        .header("Authorization", bearer)
-                        .header("Range", &range)
-                        .query("alt", "media")
-                        .query("supportsAllDrives", "true")
-                        .call()
-                },
-                |response| {
-                    let status = response.status().as_u16();
-                    if status == 206 || (status == 200 && start == 0) {
-                        Step::Done(response)
-                    } else {
-                        Step::Fail(RemoteError::Protocol(format!(
-                            "download answered HTTP {status}"
-                        )))
+        output.seek(SeekFrom::Start(have))?;
+        let mut reader = RangeReader::new(self, id, have, size - have);
+        match copy(&mut reader, &mut output) {
+            Ok(()) => {}
+            Err(CopyFailure::Read(error)) => {
+                return Err(match RemoteError::from(error) {
+                    RemoteError::Network(problem) => {
+                        RemoteError::Network(format!("{name}: {problem}"))
                     }
-                },
-            )?;
-            let mut reader = result.into_body().into_reader().take(size - have);
-            let copied = copy_counting(&mut reader, &mut output);
-            have += copied.0;
-            if let Some(CopyFailure::Write(error)) = copied.1 {
-                // A full disk or another local failure: retrying the
-                // transfer cannot help, and it is not a network problem.
+                    other => other,
+                });
+            }
+            // A full disk or another local failure: retrying the
+            // transfer cannot help, and it is not a network problem.
+            Err(CopyFailure::Write(error)) => {
                 return Err(RemoteError::Local(format!(
                     "write the download of {name}: {error}"
-                )));
-            }
-            if let Some(CopyFailure::Read(error)) = copied.1 {
-                if self.deadline_exceeded() {
-                    return Err(RemoteError::Network(format!(
-                        "download {name}: operation deadline exceeded ({error})"
-                    )));
-                }
-                if copied.0 == 0 {
-                    failures += 1;
-                    if failures >= self.policy.attempts {
-                        return Err(RemoteError::Network(format!("download {name}: {error}")));
-                    }
-                    let delay = self.policy.delay(failures);
-                    if !self.sleep_before_retry(RequestClass::Download, "body", delay) {
-                        return Err(RemoteError::Network(format!(
-                            "download {name}: operation deadline exceeded ({error})"
-                        )));
-                    }
-                } else {
-                    failures = 0;
-                }
-                continue;
-            }
-            if copied.0 == 0 && have < size {
-                return Err(RemoteError::Protocol(format!(
-                    "download of {name} ended early"
                 )));
             }
         }
@@ -2551,7 +2487,9 @@ impl RemoteProvider for GoogleDrive {
     }
 
     fn create_folder(&self, parent: &str, name: &str, id: &str) -> Result<RemoteFile, RemoteError> {
-        GoogleDrive::create_folder(self, parent, name, id).map(RemoteFile::from)
+        self.create_outside_the_bin(name, &mut |fresh| {
+            GoogleDrive::create_folder(self, parent, name, fresh.as_deref().unwrap_or(id))
+        })
     }
 
     fn upload_small(
@@ -2562,7 +2500,10 @@ impl RemoteProvider for GoogleDrive {
         bytes: &[u8],
         props: &BTreeMap<String, String>,
     ) -> Result<RemoteFile, RemoteError> {
-        GoogleDrive::create_small(self, parent, name, id, bytes, props).map(RemoteFile::from)
+        self.create_outside_the_bin(name, &mut |fresh| {
+            let id = fresh.as_deref().unwrap_or(id);
+            GoogleDrive::create_small(self, parent, name, id, bytes, props)
+        })
     }
 
     fn upload_file(
@@ -2573,20 +2514,56 @@ impl RemoteProvider for GoogleDrive {
         checkpoint: &mut UploadCheckpoint,
         persist: &mut dyn FnMut(&UploadCheckpoint) -> std::io::Result<()>,
     ) -> Result<RemoteFile, RemoteError> {
-        GoogleDrive::upload_file(self, parent, name, source, checkpoint, persist)
-            .map(RemoteFile::from)
+        self.create_outside_the_bin(name, &mut |fresh| {
+            if let Some(file_id) = fresh {
+                *checkpoint = UploadCheckpoint {
+                    file_id,
+                    session_uri: None,
+                };
+                persist(checkpoint)?;
+            }
+            let resumed = checkpoint.session_uri.is_some();
+            let file = GoogleDrive::upload_file(self, parent, name, source, checkpoint, persist)?;
+            // A session that had finished earlier may answer with what it
+            // created then, not with where the file is now.
+            if resumed {
+                self.get(&file.id)
+            } else {
+                Ok(file)
+            }
+        })
     }
 
-    fn download_range(&self, id: &str, offset: u64, len: u64) -> Result<Vec<u8>, RemoteError> {
-        GoogleDrive::read_range(self, id, offset, len)
+    fn open_range(
+        &self,
+        id: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Box<dyn Read + Send>, RemoteError> {
+        require_id(id)?;
+        let url = self.url(&format!("/drive/v3/files/{id}"));
+        let range = format!("bytes={offset}-{}", offset + len - 1);
+        self.run(
+            "download file",
+            false,
+            |agent, bearer| {
+                agent
+                    .get(&url)
+                    .header("Authorization", bearer)
+                    .header("Range", &range)
+                    .query("alt", "media")
+                    .query("supportsAllDrives", "true")
+                    .call()
+            },
+            |response| match check_range(&response, offset, len) {
+                Ok(()) => Step::Done(Box::new(response.into_body().into_reader()) as _),
+                Err(error) => Step::Fail(error),
+            },
+        )
     }
 
     fn download_bytes(&self, file: &RemoteFile, max_len: u64) -> Result<Vec<u8>, RemoteError> {
         self.read_small_meta(&file.id, &file.name, file.size, file.md5, max_len)
-    }
-
-    fn download_to(&self, file: &RemoteFile, dest: &Path) -> Result<(), RemoteError> {
-        self.download_to_meta(&file.id, &file.name, file.size, file.md5, dest)
     }
 
     fn set_properties(
@@ -2649,20 +2626,16 @@ enum CopyFailure {
     Write(std::io::Error),
 }
 
-fn copy_counting(reader: &mut dyn Read, writer: &mut File) -> (u64, Option<CopyFailure>) {
+fn copy(reader: &mut dyn Read, writer: &mut File) -> Result<(), CopyFailure> {
     let mut buffer = vec![0u8; 1 << 20];
-    let mut total = 0u64;
     loop {
         match reader.read(&mut buffer) {
-            Ok(0) => return (total, None),
-            Ok(read) => {
-                if let Err(error) = writer.write_all(&buffer[..read]) {
-                    return (total, Some(CopyFailure::Write(error)));
-                }
-                total += read as u64;
-            }
+            Ok(0) => return Ok(()),
+            Ok(read) => writer
+                .write_all(&buffer[..read])
+                .map_err(CopyFailure::Write)?,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(error) => return (total, Some(CopyFailure::Read(error))),
+            Err(error) => return Err(CopyFailure::Read(error)),
         }
     }
 }
@@ -3465,7 +3438,6 @@ mod tests {
             ("start resumable upload", RequestClass::Upload),
             ("query resumable upload", RequestClass::Upload),
             ("upload chunk", RequestClass::Upload),
-            ("download range", RequestClass::Download),
             ("download file", RequestClass::Download),
             ("update file properties", RequestClass::Update),
             ("update file content", RequestClass::Upload),

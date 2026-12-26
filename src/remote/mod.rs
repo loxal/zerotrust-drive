@@ -2,11 +2,10 @@
 
 //! Native cloud replication of stores through a provider REST API.
 //!
-//! The remote holds exact copies of the local store's immutable `.z2`
-//! ciphertext objects, grouped into append-only packs, plus append-only
-//! copies of each published `_root.age`. Nothing is overwritten or deleted,
-//! so a remote is always at an old or a new authenticated generation, never
-//! between them, and the provider never receives plaintext or key material.
+//! The remote holds exact copies of the local store's save files, grouped into
+//! packs, and one small root record per published save. Nothing is
+//! overwritten, so a remote is always at an old or a new save, never between
+//! them, and the provider never receives plaintext or an unlocked key.
 
 pub(crate) mod cli;
 pub(crate) mod config;
@@ -24,6 +23,7 @@ pub(crate) mod lease;
 pub(crate) mod mount;
 pub(crate) mod oauth;
 pub(crate) mod provider;
+pub(crate) mod reader;
 pub(crate) mod remove;
 pub(crate) mod state;
 pub(crate) mod sync;
@@ -45,6 +45,8 @@ pub(crate) enum RemoteError {
     Quota(String),
     /// A required remote file or folder does not exist.
     NotFound(String),
+    /// The remote folder is there, but nothing has been pushed to it yet.
+    NoStore(String),
     /// A pre-generated identifier already exists or names are ambiguous.
     Conflict(String),
     /// Remote bytes do not match their authenticated identity.
@@ -74,6 +76,7 @@ impl fmt::Display for RemoteError {
             Self::Auth(message) => write!(formatter, "remote authorization failed: {message}"),
             Self::Quota(message) => write!(formatter, "remote storage quota exceeded: {message}"),
             Self::NotFound(message) => write!(formatter, "remote object not found: {message}"),
+            Self::NoStore(message) => formatter.write_str(message),
             Self::Conflict(message) => write!(formatter, "remote conflict: {message}"),
             Self::Integrity(message) => write!(formatter, "remote integrity failure: {message}"),
             Self::Diverged(message) => write!(formatter, "replicas diverged: {message}"),
@@ -221,13 +224,6 @@ pub(crate) fn md5_file(path: &std::path::Path) -> std::io::Result<([u8; 16], u64
 
 /// Hash the opened file, not a second lookup of its name.
 fn md5_open(file: &mut std::fs::File) -> std::io::Result<([u8; 16], u64)> {
-    md5_open_checked(file, || Ok(()))
-}
-
-fn md5_open_checked<E: From<std::io::Error>>(
-    file: &mut std::fs::File,
-    check: impl Fn() -> Result<(), E>,
-) -> Result<([u8; 16], u64), E> {
     use md5::Digest;
     use std::io::{Read, Seek};
     file.rewind()?;
@@ -235,7 +231,6 @@ fn md5_open_checked<E: From<std::io::Error>>(
     let mut buffer = vec![0u8; 1 << 20];
     let mut total = 0u64;
     loop {
-        check()?;
         let read = file.read(&mut buffer)?;
         if read == 0 {
             break;

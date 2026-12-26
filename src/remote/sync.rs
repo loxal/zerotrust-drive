@@ -4,17 +4,16 @@
 //!
 //! The remote layout is described in `format`.
 //!
-//! No push replaces or deletes a pack or a root record. A root record is created only after
-//! every pack holding its closure is verified complete, so a reader sees the
-//! previous head or the new one, never a root without its objects. A pull
-//! installs each object only after checking it against the digest its
-//! authenticated parent commits to, and advances the local root through the
-//! crash-safe manifest protocol one generation at a time.
+//! No push replaces or deletes a pack or a root record. A root record is
+//! created only after every pack with the saves it needs is verified complete,
+//! so a reader sees the previous save or the new one, never a root without its
+//! saves. A pull decrypts every save it receives before keeping it, and adds
+//! all of them to the store at once.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Write};
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, mpsc};
@@ -23,27 +22,26 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use md5::Digest;
 
 use crate::crypto::StoreKey;
-use crate::store::replica::{
-    self, ChainBase, ChainOutcome, ClosureWalker, GenerationInfo, MAX_ROOT_RECORD,
-};
-use crate::store::{
-    self, ChildFiles, CommitState, MAX_OBJECT_CIPHERTEXT, NamespacePin, ObjectRef, Objects,
-};
+use crate::sealed::KeySource;
+use crate::store::history::HistoryReader;
+use crate::store::install::Incoming;
+use crate::store::saves::copy_checked;
+use crate::store::{SaveId, Saved, State, Store, Usage};
 
 use super::format::{
-    EPOCHS_DIR, LEASES_DIR, MARKER_NAME, MAX_PACK_OBJECTS, MAX_SMALL_FILE, Marker, PACK_PREFIX_LEN,
-    PACKS_DIR, PackEntry, ROOTS_DIR, TARGET_PACK_BYTES, encode_pack_header, pack_header_len,
-    pack_name, parse_pack_header, parse_pack_name, parse_pack_prefix, parse_root_record_name,
-    root_record_name, valid_gdrive_id,
+    EPOCHS_DIR, LEASES_DIR, MARKER_NAME, MAX_PACK_SAVES, MAX_SMALL_FILE, Marker, PACK_PREFIX_LEN,
+    PACKS_DIR, PackEntry, PackHeader, ROOT_RECORD_LEN, ROOTS_DIR, TARGET_PACK_BYTES, decode_root,
+    encode_pack_header, encode_root, pack_header_len, pack_name, parse_pack_header,
+    parse_pack_name, parse_pack_prefix, parse_root_record_name, root_record_name,
 };
 use super::gc::{self, EpochSessionCache, RemoteEpochs};
 use super::keys::{self, KeyStatus};
-use super::provider::{RemoteFile, RemoteProvider, UploadCheckpoint};
+use super::provider::{RangeReader, RemoteFile, RemoteProvider, UploadCheckpoint};
+use super::reader::RemoteSaves;
 use super::state::{
-    CompensatedDamaged, KnownLayout, PackCache, PendingLayout, PendingPushFence, PendingRoot,
-    RemoteState, StateRecord, SyncedHead,
+    KnownLayout, PendingLayout, PendingPushFence, PendingRoot, RemoteState, StateRecord, SyncedHead,
 };
-use super::{RemoteError, ensure_private_dir, hex, md5_bytes, md5_file, unhex, write_private_file};
+use super::{RemoteError, hex, md5_bytes, md5_file, unhex};
 use crate::telemetry::{self, Field, Level};
 
 /// Present while a bootstrap pull is filling an empty directory. Mounting
@@ -53,15 +51,12 @@ pub(crate) const PULL_PENDING_FILE: &str = "_zdrive-pull.pending";
 /// 6 and no further gain with 8; chunk PUTs are not write-paced.
 const UPLOAD_PARALLELISM: usize = 6;
 pub(crate) const DOWNLOAD_PARALLELISM: usize = 4;
-/// Open pack handles kept cached during pull and bootstrap; stays well below
-/// default per-process file-descriptor limits such as macOS's 256 soft limit.
-const PACK_HANDLES: usize = 32;
-/// Free space kept on the `incoming/` volume when downloading packs, matching
-/// plain sync's 1 GiB download reserve.
+/// Free space that a download leaves on the volume of the store, like the plain
+/// mirror does.
 pub(crate) const INCOMING_FREE_RESERVE: u64 = 1 << 30;
 /// Sealed packs waiting for an upload worker; bounds outgoing disk use.
 const PIPELINE_DEPTH: usize = 2;
-/// First read of a pack header; covers about 1,100 entries.
+/// First read of a pack header; covers about 2,000 entries.
 pub(crate) const HEADER_PROBE: u64 = 64 << 10;
 const MAX_ID_BATCH: usize = 1000;
 
@@ -79,35 +74,30 @@ impl Remote<'_> {
     }
 }
 
-/// An unlocked local store, after crash recovery ran under the drive lock.
+/// An unlocked local store. The caller holds the drive lock.
 pub(crate) struct LocalStore<'a> {
-    pub(crate) base: &'a Path,
     pub(crate) key: &'a StoreKey,
     /// Exact `_kdf.json` bytes.
     pub(crate) kdf_bytes: &'a [u8],
-    pub(crate) pin: &'a NamespacePin,
+    pub(crate) store: &'a Store,
     /// Canonical encrypted directory, recorded in the sync state.
     pub(crate) display: &'a str,
 }
 
-struct LocalHead {
-    state: CommitState,
-    root_bytes: Vec<u8>,
+impl LocalStore<'_> {
+    /// Reads the current state from the disk.
+    pub(crate) fn state(&self) -> Result<State, RemoteError> {
+        self.store.load()?.ok_or_else(no_save_yet)
+    }
+
+    fn newest(&self) -> Result<SaveId, RemoteError> {
+        let saves = self.store.saves().list()?.saves;
+        saves.last().copied().ok_or_else(no_save_yet)
+    }
 }
 
-impl LocalStore<'_> {
-    pub(crate) fn objects(&self) -> Objects<'_> {
-        Objects {
-            base_path: self.base,
-            key: self.key,
-            pin: self.pin,
-        }
-    }
-
-    fn head(&self) -> Result<LocalHead, RemoteError> {
-        let (state, root_bytes) = replica::local_head(self.objects())?;
-        Ok(LocalHead { state, root_bytes })
-    }
+fn no_save_yet() -> RemoteError {
+    RemoteError::Local("the drive holds no save yet; mount it once first".to_string())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -321,7 +311,6 @@ fn remember_layout(state: &mut RemoteState, layout: Option<&Layout>) -> Result<(
     let known = layout.map(Layout::known);
     if state.record.layout != known {
         state.record.layout = known;
-        state.clear_pack_cache()?;
         state.save()?;
     }
     Ok(())
@@ -497,18 +486,15 @@ pub(crate) fn generate_ids(
 /// The newest authenticated root record.
 #[derive(Debug)]
 struct RemoteHead {
-    number: u64,
-    generation: ObjectRef,
+    save: SaveId,
     record: RemoteFile,
-    /// Exact record bytes, unless the generation was already known.
-    bytes: Option<Vec<u8>>,
-    /// Other generations published under the same number: a fork.
+    /// Other saves published under the same number: a fork.
     rivals: usize,
 }
 
 /// A root record this replica created or confirmed. Drive may list a
 /// recent create late, but answers a read by id at once. A record whose
-/// generation this replica authenticated before needs no download: its
+/// save this replica authenticated before needs no download: its
 /// listed md5 must still equal the md5 in its name.
 #[derive(Clone, Debug)]
 pub(crate) struct KnownRecord {
@@ -519,8 +505,7 @@ pub(crate) struct KnownRecord {
 /// What an earlier read of a root record established.
 #[derive(Clone, Copy, Debug)]
 struct Authenticated {
-    number: u64,
-    generation: ObjectRef,
+    save: SaveId,
     md5: [u8; 16],
 }
 
@@ -529,8 +514,7 @@ impl KnownRecord {
         Self {
             id: head.record.id.clone(),
             authenticated: head.record.md5().map(|md5| Authenticated {
-                number: head.number,
-                generation: head.generation,
+                save: head.save,
                 md5,
             }),
         }
@@ -547,13 +531,9 @@ pub(crate) fn known_records(
         let md5 = synced.record_md5.as_deref().and_then(unhex::<16>);
         known.push(KnownRecord {
             id: synced.record.clone(),
-            authenticated: parse_generation(&synced.generation).zip(md5).map(
-                |(generation, md5)| Authenticated {
-                    number: synced.number,
-                    generation,
-                    md5,
-                },
-            ),
+            authenticated: SaveId::parse(&synced.save)
+                .zip(md5)
+                .map(|(save, md5)| Authenticated { save, md5 }),
         });
     }
     if let Some(pending) = &state.pending_root {
@@ -588,15 +568,6 @@ pub(crate) fn add_unlisted_roots(
         }
     }
     Ok(())
-}
-
-/// Inverse of [`object_hex`].
-fn parse_generation(text: &str) -> Option<ObjectRef> {
-    if text.len() != 96 || !text.is_ascii() {
-        return None;
-    }
-    let (id, digest) = text.split_at(32);
-    Some(ObjectRef::from_parts(unhex(id)?, unhex(digest)?))
 }
 
 /// Why a root record in `roots/` was excluded from head selection.
@@ -648,6 +619,59 @@ impl DamagedRoot {
     }
 }
 
+impl RootDamage {
+    /// What the download of a root record that failed with `error` means.
+    fn of_download(error: RemoteError) -> Result<Self, RemoteError> {
+        match error {
+            RemoteError::Integrity(detail) => Ok(Self::Metadata(Some(detail))),
+            error => Err(error),
+        }
+    }
+}
+
+/// Downloads the root record `file`, whose name holds `number` and `md5`, and
+/// checks that this drive's key wrote it.
+fn read_root(
+    remote: &Remote<'_>,
+    keys: &KeySource,
+    file: &RemoteFile,
+    number: u64,
+    md5: [u8; 16],
+) -> Result<Result<SaveId, RootDamage>, RemoteError> {
+    let bytes = match remote.provider.download_bytes(file, ROOT_RECORD_LEN) {
+        Ok(bytes) => bytes,
+        Err(error) => return RootDamage::of_download(error).map(Err),
+    };
+    if md5_bytes(&bytes) != md5 {
+        return Ok(Err(RootDamage::Metadata(Some(
+            "downloaded bytes do not match root record name md5".to_string(),
+        ))));
+    }
+    Ok(match decode_root(keys, &bytes) {
+        None => Err(RootDamage::Unauthenticatable(
+            "it was not written with this drive's key".to_string(),
+        )),
+        Some(save) if save.number != number => Err(RootDamage::Unauthenticatable(format!(
+            "it names save {save} instead of the number in its file name"
+        ))),
+        Some(save) => Ok(save),
+    })
+}
+
+/// [`read_root`] for a caller that treats every damage as an error.
+pub(super) fn audit_root(
+    remote: &Remote<'_>,
+    keys: &KeySource,
+    file: &RemoteFile,
+    number: u64,
+    md5: [u8; 16],
+) -> Result<SaveId, RemoteError> {
+    read_root(remote, keys, file, number, md5)?.map_err(|reason| {
+        let name = file.name.clone();
+        RemoteError::Integrity(DamagedRoot { name, reason }.problem())
+    })
+}
+
 /// Result of inspecting the remote `roots/` folder.
 #[derive(Debug)]
 struct RemoteRoots {
@@ -678,6 +702,7 @@ fn remote_head(
     add_unlisted_roots(remote, layout, &mut files, known)?;
     files.sort_by(|left, right| (&left.name, &left.id).cmp(&(&right.name, &right.id)));
     let list_md5 = remote.provider.capabilities().list_md5;
+    let keys = KeySource::new(key);
     let mut damaged = Vec::new();
     let mut groups: BTreeMap<u64, Vec<(RemoteFile, [u8; 16])>> = BTreeMap::new();
     for file in files {
@@ -687,9 +712,8 @@ fn remote_head(
         let Some((number, md5)) = parse_root_record_name(&file.name) else {
             continue;
         };
-        let size = file.size().unwrap_or(0);
         let md5_ok = file.md5() == Some(md5) || (!list_md5 && file.md5().is_none());
-        if !md5_ok || size == 0 || size > MAX_ROOT_RECORD {
+        if !md5_ok || file.size() != Some(ROOT_RECORD_LEN) {
             let record = DamagedRoot {
                 name: file.name,
                 reason: RootDamage::Metadata(None),
@@ -704,65 +728,47 @@ fn remote_head(
     let mut head: Option<RemoteHead> = None;
     let mut unauthenticated = Vec::new();
     for (number, group) in groups.into_iter().rev() {
-        let mut generations = HashSet::new();
-        for (file, expected_md5) in group {
+        let mut saves = HashSet::new();
+        for (file, md5) in group {
             let authenticated = known
                 .iter()
                 .find(|record| record.id == file.id)
                 .and_then(|record| record.authenticated)
-                .filter(|known| known.number == number && file.md5() == Some(known.md5));
-            let (generation, bytes) = match authenticated {
-                Some(known) => (known.generation, None),
-                None => {
-                    let bytes = match remote.provider.download_bytes(&file, MAX_ROOT_RECORD) {
-                        Ok(bytes) => bytes,
-                        Err(RemoteError::Integrity(detail)) => {
-                            let record = DamagedRoot {
-                                name: file.name,
-                                reason: RootDamage::Metadata(Some(detail)),
-                            };
-                            remote.note(&record.warning());
-                            damaged.push(record);
-                            continue;
-                        }
-                        Err(error) => return Err(error),
+                .filter(|known| known.save.number == number && file.md5() == Some(known.md5));
+            let checked = match authenticated {
+                Some(known) => Ok(known.save),
+                None => read_root(remote, &keys, &file, number, md5)?,
+            };
+            let save = match checked {
+                Ok(save) => save,
+                Err(reason @ RootDamage::Metadata(_)) => {
+                    let record = DamagedRoot {
+                        name: file.name,
+                        reason,
                     };
-                    if md5_bytes(&bytes) != expected_md5 {
-                        let record = DamagedRoot {
-                            name: file.name,
-                            reason: RootDamage::Metadata(Some(
-                                "downloaded bytes do not match root record name md5".to_string(),
-                            )),
-                        };
-                        remote.note(&record.warning());
-                        damaged.push(record);
-                        continue;
-                    }
-                    match store::decode_root(key, bytes.clone()) {
-                        Ok(generation) => (generation, Some(bytes)),
-                        Err(error) => {
-                            unauthenticated.push(DamagedRoot {
-                                name: file.name,
-                                reason: RootDamage::Unauthenticatable(error.to_string()),
-                            });
-                            continue;
-                        }
-                    }
+                    remote.note(&record.warning());
+                    damaged.push(record);
+                    continue;
+                }
+                Err(reason) => {
+                    unauthenticated.push(DamagedRoot {
+                        name: file.name,
+                        reason,
+                    });
+                    continue;
                 }
             };
-            generations.insert(generation);
+            saves.insert(save);
             if head.is_none() {
                 head = Some(RemoteHead {
-                    number,
-                    generation,
+                    save,
                     record: file,
-                    bytes,
                     rivals: 0,
                 });
             }
         }
         if let Some(found) = &mut head {
-            found.rivals = generations.len() - 1;
+            found.rivals = saves.len() - 1;
             break;
         }
     }
@@ -787,25 +793,26 @@ fn refuse_forks(head: &RemoteHead) -> Result<(), RemoteError> {
         return Ok(());
     }
     Err(RemoteError::Diverged(format!(
-        "the remote holds {} different generations numbered {}; every record is preserved, \
+        "the remote holds {} different saves numbered {}; every record is preserved, \
          but push and pull refuse until one replica's history is chosen",
         head.rivals + 1,
-        head.number
+        head.save.number
     )))
 }
 
 #[derive(Debug)]
 pub(crate) struct RemotePack {
     pub(crate) file: RemoteFile,
+    pub(crate) epoch: u64,
     pub(crate) entries: Vec<PackEntry>,
 }
 
-/// Every object held by an intact remote pack.
+/// Every save held by an intact remote pack.
 #[derive(Debug, Default)]
 pub(crate) struct RemoteIndex {
     pub(crate) packs: Vec<RemotePack>,
-    /// Pack and entry positions of each object; duplicates are alternates.
-    pub(crate) locations: HashMap<ObjectRef, Vec<(usize, usize)>>,
+    /// Pack and entry positions of each save; duplicates are alternates.
+    pub(crate) locations: HashMap<SaveId, Vec<(usize, usize)>>,
     /// Packs whose metadata contradicts their name or whose header is bad.
     pub(crate) damaged: Vec<String>,
     /// Full remote file metadata for damaged packs (for GC `--include-damaged-packs`).
@@ -815,14 +822,23 @@ pub(crate) struct RemoteIndex {
 }
 
 impl RemoteIndex {
-    pub(crate) fn contains(&self, reference: &ObjectRef) -> bool {
-        self.locations.contains_key(reference)
+    pub(crate) fn contains(&self, save: &SaveId) -> bool {
+        self.locations.contains_key(save)
+    }
+
+    /// Whether a pack with this save was made in `epoch` or later.
+    fn contains_since(&self, epoch: u64, save: &SaveId) -> bool {
+        self.locations.get(save).is_some_and(|places| {
+            places
+                .iter()
+                .any(|(pack, _)| self.packs[*pack].epoch >= epoch)
+        })
     }
 }
 
 /// Reads the header of every pack in the `packs/` listing `listing`, from
 /// the content-keyed cache unless `fresh`. Damaged packs are skipped, so a
-/// push uploads their objects again.
+/// push uploads their saves again.
 fn remote_index(
     remote: &Remote<'_>,
     listing: Vec<RemoteFile>,
@@ -870,7 +886,7 @@ where
     }
     files.sort_by(|(left, _), (right, _)| (&left.name, &left.id).cmp(&(&right.name, &right.id)));
     let headers = parallel_map(&files, DOWNLOAD_PARALLELISM, &|(file, size)| {
-        pack_entries_with_cache(
+        pack_header_with_cache(
             remote.provider,
             &get_header,
             &put_header,
@@ -881,8 +897,8 @@ where
     });
     first_fatal(&headers)?;
     for ((file, size), result) in files.into_iter().zip(headers) {
-        let entries = match result {
-            Some(Ok(entries)) => entries,
+        let PackHeader { epoch, entries } = match result {
+            Some(Ok(header)) => header,
             Some(Err(error)) => {
                 remote.note(&format!("warning: {error}"));
                 index.damaged.push(file.name.clone());
@@ -895,34 +911,38 @@ where
         for (slot, entry) in entries.iter().enumerate() {
             index
                 .locations
-                .entry(entry.reference)
+                .entry(entry.save)
                 .or_default()
                 .push((pack, slot));
         }
         index.names.insert(file.name.clone());
         index.bytes += size;
-        index.packs.push(RemotePack { file, entries });
+        index.packs.push(RemotePack {
+            file,
+            epoch,
+            entries,
+        });
     }
     Ok(index)
 }
 
-fn pack_entries_with_cache<Get, Put>(
+pub(super) fn pack_header_with_cache<Get, Put>(
     provider: &dyn RemoteProvider,
     get_header: &Get,
     put_header: &Put,
     file: &RemoteFile,
     size: u64,
     fresh: bool,
-) -> Result<Vec<PackEntry>, RemoteError>
+) -> Result<PackHeader, RemoteError>
 where
     Get: Fn(&str) -> Result<Option<Vec<u8>>, RemoteError> + Sync,
     Put: Fn(&str, &[u8]) -> Result<(), RemoteError> + Sync,
 {
     if !fresh
         && let Some(cached) = get_header(&file.name)?
-        && let Ok(entries) = parse_pack_header(&cached, size)
+        && let Ok(parsed) = parse_pack_header(&cached, size)
     {
-        return Ok(entries);
+        return Ok(parsed);
     }
     let damaged = |error: String| RemoteError::Integrity(format!("pack {}: {error}", file.name));
     let mut header = provider.download_range(&file.id, 0, size.min(HEADER_PROBE))?;
@@ -935,12 +955,13 @@ where
         header.extend(provider.download_range(&file.id, probed, header_len - probed)?);
     }
     header.truncate(header_len as usize);
-    let entries = parse_pack_header(&header, size).map_err(damaged)?;
+    let parsed = parse_pack_header(&header, size).map_err(damaged)?;
     put_header(&file.name, &header)?;
-    Ok(entries)
+    Ok(parsed)
 }
 
-/// Runs `work` for each item on up to `threads` threads. Integrity failures
+/// Runs `work` for each item on up to `threads` threads, this one included.
+/// Integrity failures
 /// are per item; any other failure stops items not yet started (`None`).
 pub(crate) fn parallel_map<T: Sync, R: Send>(
     items: &[T],
@@ -951,23 +972,24 @@ pub(crate) fn parallel_map<T: Sync, R: Send>(
     let stop = AtomicBool::new(false);
     let results: Vec<Mutex<Option<Result<R, RemoteError>>>> =
         items.iter().map(|_| Mutex::new(None)).collect();
-    std::thread::scope(|scope| {
-        for _ in 0..threads.min(items.len()) {
-            scope.spawn(|| {
-                while !stop.load(Ordering::SeqCst) {
-                    let position = next.fetch_add(1, Ordering::SeqCst);
-                    let Some(item) = items.get(position) else {
-                        break;
-                    };
-                    let result = work(item);
-                    if matches!(&result, Err(error) if !matches!(error, RemoteError::Integrity(_)))
-                    {
-                        stop.store(true, Ordering::SeqCst);
-                    }
-                    *lock(&results[position]) = Some(result);
-                }
-            });
+    let run = || {
+        while !stop.load(Ordering::SeqCst) {
+            let position = next.fetch_add(1, Ordering::SeqCst);
+            let Some(item) = items.get(position) else {
+                break;
+            };
+            let result = work(item);
+            if matches!(&result, Err(error) if !matches!(error, RemoteError::Integrity(_))) {
+                stop.store(true, Ordering::SeqCst);
+            }
+            *lock(&results[position]) = Some(result);
         }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..threads.min(items.len()) {
+            scope.spawn(run);
+        }
+        run();
     });
     results
         .into_iter()
@@ -997,6 +1019,7 @@ fn clone_error(error: &RemoteError) -> RemoteError {
         RemoteError::Auth(message) => RemoteError::Auth(message.clone()),
         RemoteError::Quota(message) => RemoteError::Quota(message.clone()),
         RemoteError::NotFound(message) => RemoteError::NotFound(message.clone()),
+        RemoteError::NoStore(message) => RemoteError::NoStore(message.clone()),
         RemoteError::Conflict(message) => RemoteError::Conflict(message.clone()),
         RemoteError::Integrity(message) => RemoteError::Integrity(message.clone()),
         RemoteError::Diverged(message) => RemoteError::Diverged(message.clone()),
@@ -1009,12 +1032,8 @@ fn clone_error(error: &RemoteError) -> RemoteError {
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poison| poison.into_inner())
-}
-
-fn object_hex(reference: &ObjectRef) -> String {
-    format!("{}{}", hex(reference.id()), hex(reference.digest()))
 }
 
 /// Records the head the remote holds. A push fence stays: only a push can
@@ -1022,29 +1041,21 @@ fn object_hex(reference: &ObjectRef) -> String {
 fn record_synced(
     state: &mut RemoteState,
     display: &str,
-    number: u64,
-    generation: &ObjectRef,
+    save: &SaveId,
     record: &RemoteFile,
 ) -> Result<(), RemoteError> {
-    set_synced(state, display, number, generation, record);
+    set_synced(state, display, save, record);
     state.record.pending_root = None;
     state.save()
 }
 
-fn set_synced(
-    state: &mut RemoteState,
-    display: &str,
-    number: u64,
-    generation: &ObjectRef,
-    record: &RemoteFile,
-) {
+fn set_synced(state: &mut RemoteState, display: &str, save: &SaveId, record: &RemoteFile) {
     let unix_seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
         .unwrap_or(0);
     state.record.synced = Some(SyncedHead {
-        number,
-        generation: object_hex(generation),
+        save: save.file_name(),
         record: record.id.clone(),
         record_md5: record.md5().map(|md5| hex(&md5)),
         encrypted_dir: display.to_string(),
@@ -1052,8 +1063,8 @@ fn set_synced(
     });
 }
 
-/// The local head's number when the remote last held exactly it, so there
-/// is nothing to upload; answers without the network. An open push fence
+/// The number of the newest local save when the remote last held exactly it,
+/// so there is nothing to upload; answers without the network. An open push fence
 /// means a root is unconfirmed, and only a push can tell.
 pub(crate) fn synced_head(
     local: &LocalStore<'_>,
@@ -1062,26 +1073,22 @@ pub(crate) fn synced_head(
     if state.load_push_fence()?.is_some() {
         return Ok(None);
     }
-    let head = local.head()?.state;
-    Ok(state
-        .record
-        .synced
-        .as_ref()
-        .filter(|synced| {
-            synced.number == head.number() && synced.generation == object_hex(&head.generation)
-        })
-        .map(|synced| synced.number))
+    let newest = local.newest()?;
+    let synced = state.record.synced.as_ref();
+    Ok(synced
+        .filter(|synced| synced.save == newest.file_name())
+        .map(|_| newest.number))
 }
 
 /// Outcome of one push.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct PushReport {
-    /// Local generation now published.
+    /// The local save that is now published.
     pub(crate) number: u64,
-    /// Remote generation before the push.
+    /// The published save before the push.
     pub(crate) previous: Option<u64>,
-    pub(crate) generations: usize,
-    pub(crate) objects: usize,
+    /// How many save files the remote lacked.
+    pub(crate) saves: usize,
     pub(crate) packs: usize,
     pub(crate) bytes: u64,
     pub(crate) up_to_date: bool,
@@ -1114,8 +1121,7 @@ struct Transfer {
     duration: &'static str,
     failed: &'static str,
     bytes: &'static str,
-    objects: &'static str,
-    packs: &'static str,
+    saves: &'static str,
 }
 
 const PUSH: Transfer = Transfer {
@@ -1123,8 +1129,7 @@ const PUSH: Transfer = Transfer {
     duration: "remote.push",
     failed: "remote.push.failed",
     bytes: "remote.push.bytes",
-    objects: "remote.push.objects",
-    packs: "remote.push.packs",
+    saves: "remote.push.saves",
 };
 
 const PULL: Transfer = Transfer {
@@ -1132,8 +1137,7 @@ const PULL: Transfer = Transfer {
     duration: "remote.pull",
     failed: "remote.pull.failed",
     bytes: "remote.pull.bytes",
-    objects: "remote.pull.objects",
-    packs: "remote.pull.packs",
+    saves: "remote.pull.saves",
 };
 
 const BOOTSTRAP: Transfer = Transfer {
@@ -1141,28 +1145,20 @@ const BOOTSTRAP: Transfer = Transfer {
     duration: "remote.bootstrap",
     failed: "remote.bootstrap.failed",
     bytes: "remote.bootstrap.bytes",
-    objects: "remote.bootstrap.objects",
-    packs: "remote.bootstrap.packs",
+    saves: "remote.bootstrap.saves",
 };
 
-fn pulled(result: &Result<PullReport, RemoteError>) -> Result<(u64, usize, usize), &RemoteError> {
-    result
-        .as_ref()
-        .map(|report| (report.bytes, report.objects, report.packs))
+fn pulled(result: &Result<PullReport, RemoteError>) -> Result<(u64, u64), &RemoteError> {
+    result.as_ref().map(|report| (report.bytes, report.saves))
 }
 
 /// Records one transfer: its duration, and what it moved or why it failed.
-fn record_transfer(
-    transfer: &Transfer,
-    started: Instant,
-    moved: Result<(u64, usize, usize), &RemoteError>,
-) {
+fn record_transfer(transfer: &Transfer, started: Instant, moved: Result<(u64, u64), &RemoteError>) {
     telemetry::duration(transfer.duration, started.elapsed());
     match moved {
-        Ok((bytes, objects, packs)) => {
+        Ok((bytes, saves)) => {
             telemetry::counter(transfer.bytes, bytes);
-            telemetry::counter(transfer.objects, objects as u64);
-            telemetry::counter(transfer.packs, packs as u64);
+            telemetry::counter(transfer.saves, saves);
         }
         Err(error) => {
             telemetry::counter(transfer.failed, 1);
@@ -1183,6 +1179,7 @@ fn error_kind(error: &RemoteError) -> &'static str {
         RemoteError::Auth(_) => "auth",
         RemoteError::Quota(_) => "quota",
         RemoteError::NotFound(_) => "not_found",
+        RemoteError::NoStore(_) => "no_store",
         RemoteError::Conflict(_) => "conflict",
         RemoteError::Integrity(_) => "integrity",
         RemoteError::Diverged(_) => "diverged",
@@ -1195,9 +1192,9 @@ fn error_kind(error: &RemoteError) -> &'static str {
     }
 }
 
-/// Publishes the local head: uploads every object of its closure the remote
-/// lacks, then creates its root record. The remote head must be an ancestor
-/// of the local head.
+/// Publishes the newest local save: uploads every save file it needs and the
+/// remote lacks, then creates its root record. The local save must be made from
+/// the one that the remote holds.
 pub(crate) fn push(
     remote: &Remote<'_>,
     local: &LocalStore<'_>,
@@ -1207,34 +1204,12 @@ pub(crate) fn push(
     let result = push_unrecorded(remote, local, state);
     let moved = result
         .as_ref()
-        .map(|report| (report.bytes, report.objects, report.packs));
+        .map(|report| (report.bytes, report.saves as u64));
     record_transfer(&PUSH, started, moved);
+    if let Ok(report) = &result {
+        telemetry::counter("remote.push.packs", report.packs as u64);
+    }
     result
-}
-
-/// Whether every currently damaged remote pack was already compensated by a
-/// confirmed `ChainBase::Origin` push at or before `before_number`.
-fn damaged_already_compensated(
-    compensated: Option<&CompensatedDamaged>,
-    damaged: &[String],
-    before_number: u64,
-    before_generation: &ObjectRef,
-) -> bool {
-    if damaged.is_empty() {
-        return true;
-    }
-    let Some(compensated) = compensated else {
-        return false;
-    };
-    if before_number < compensated.generation_number {
-        return false;
-    }
-    if before_number == compensated.generation_number
-        && compensated.generation != object_hex(before_generation)
-    {
-        return false;
-    }
-    damaged.iter().all(|name| compensated.packs.contains(name))
 }
 
 /// Parallel refresh of `roots/`, `remote.folder_id`, and all known `epochs`
@@ -1297,7 +1272,9 @@ fn push_unrecorded(
     local: &LocalStore<'_>,
     state: &mut RemoteState,
 ) -> Result<PushReport, RemoteError> {
-    let head = local.head()?;
+    let head = local.state()?;
+    let save = head.saved.save;
+    let mut history = head.saved.history(local.store.saves());
     let (
         Snapshot {
             layout,
@@ -1312,221 +1289,72 @@ fn push_unrecorded(
     require_intact_epochs(&epochs)?;
     let planned_epoch = epochs.current;
 
-    let oldest_root = roots
-        .iter()
-        .filter_map(|file| parse_root_record_name(&file.name))
-        .map(|(number, _)| number)
-        .min();
-    let before = remote_head(
-        remote,
-        &layout,
-        roots,
-        local.key,
-        &known_records(remote, &layout, &state.record)?,
-        None,
-    )?
-    .head;
-    let mut walker = ClosureWalker::new(local.objects());
-    // A remote GC ran after an earlier push of this replica planned its
-    // packs, and may have deleted some of them. The unconfirmed root can be
-    // `before` or an ancestor of it.
+    let known = known_records(remote, &layout, &state.record)?;
+    let before = remote_head(remote, &layout, roots.clone(), local.key, &known, None)?.head;
     let earlier_fence = state.load_push_fence()?;
-    let overtaken_fence = earlier_fence
+    // A remote GC that ran before the earlier push confirmed its root may have
+    // deleted packs which that push relied on.
+    let overtaken = earlier_fence
         .as_ref()
         .filter(|fence| fence.planned_epoch < planned_epoch);
-    let mut stale_fence_repair_record: Option<RemoteFile> = None;
-    let base = match &before {
-        None => ChainBase::Origin,
-        Some(found) => {
-            refuse_forks(found)?;
-            if found.generation == head.state.generation {
-                // Crash-recovery check: if a prior push crashed between
-                // `publish_root` and `confirm_root` while GC advanced the
-                // epoch, do NOT treat this head as up-to-date — force an
-                // Origin closure check to re-upload any pack GC deleted. The
-                // unconfirmed root can also be below this one: whoever pushed
-                // on top of it took its objects for uploaded.
-                if overtaken_fence.is_some() {
-                    remote.note(
-                        "repairing an unconfirmed root published across a remote GC epoch bump",
-                    );
-                    stale_fence_repair_record = Some(found.record.clone());
-                    ChainBase::Origin
-                } else {
-                    for queued in state.outgoing_packs()? {
-                        state.finish_outgoing(&queued.name)?;
-                    }
-                    record_synced(
-                        state,
-                        local.display,
-                        found.number,
-                        &found.generation,
-                        &found.record,
-                    )?;
-                    state.clear_push_fence()?;
-                    return Ok(PushReport {
-                        number: found.number,
-                        previous: Some(found.number),
-                        up_to_date: true,
-                        key,
-                        ..PushReport::default()
-                    });
+    // The record of the root that an earlier push published but did not
+    // confirm. Only its saves are repaired.
+    let mut unconfirmed: Option<RemoteFile> = None;
+    if let Some(found) = &before {
+        refuse_forks(found)?;
+        refuse_unresolved_fork(remote, &roots, local, state, &head.saved, &known)?;
+        if found.save == save {
+            if overtaken.is_none() {
+                for queued in state.outgoing_packs()? {
+                    state.finish_outgoing(&queued.name)?;
                 }
-            } else {
-                if found.number >= head.state.number() {
-                    return Err(remote_not_behind(found, &head.state));
-                }
-                let remote_exists_locally =
-                    replica::object_exists(local.base, local.pin, &found.generation)?;
-                if remote_exists_locally {
-                    let info = walker.generation_info(found.generation)?;
-                    if info.number != found.number {
-                        return Err(RemoteError::Integrity(format!(
-                            "root record {} holds generation {}",
-                            found.record.name, info.number
-                        )));
-                    }
-                }
-                ChainBase::Ancestor {
-                    number: found.number,
-                    reference: found.generation,
-                }
+                record_synced(state, local.display, &save, &found.record)?;
+                state.clear_push_fence()?;
+                return Ok(PushReport {
+                    number: save.number,
+                    previous: Some(save.number),
+                    up_to_date: true,
+                    key,
+                    ..PushReport::default()
+                });
             }
+            remote.note("repairing an unconfirmed root published across a remote GC epoch bump");
+            unconfirmed = Some(found.record.clone());
+        } else if found.save.number >= save.number {
+            return Err(remote_not_behind(&found.save, &save));
+        } else if !history.includes(&found.save)? {
+            return Err(diverged(&found.save, &save));
         }
-    };
+    }
+    let before_number = before.as_ref().map_or(0, |found| found.save.number);
 
     let index = remote_index(remote, packs_listing(remote, &layout, packs)?, state, false)?;
-    let mut pack_cache = state.load_pack_cache()?;
-    let queued = queued_packs(remote, state)?;
-    let pending: HashSet<ObjectRef> = queued
+    let queued = queued_packs(remote, state, planned_epoch)?;
+    let pending: HashSet<SaveId> = queued
         .iter()
-        .flat_map(|pack| pack.entries.iter().map(|entry| entry.reference))
+        .flat_map(|pack| pack.entries.iter().map(|entry| entry.save))
         .collect();
-    struct Needed<'a> {
-        index: &'a RemoteIndex,
-        pending: &'a HashSet<ObjectRef>,
-        seen: HashSet<ObjectRef>,
-        list: Vec<ObjectRef>,
+    // A remote GC may still be deleting packs made before its epoch. It keeps
+    // what the save that was published then needs, but not what an interrupted
+    // push uploaded since.
+    let kept = overtaken.map_or(before_number, |fence| fence.previous.min(before_number));
+    let mut needed = head.usage.saves();
+    needed.retain(|save| {
+        let since = if save.number <= kept {
+            0
+        } else {
+            planned_epoch
+        };
+        !index.contains_since(since, save) && !pending.contains(save)
+    });
+    if !index.damaged.is_empty() && needed.iter().any(|save| save.number <= before_number) {
+        remote.note("re-uploading the saves of damaged remote packs");
     }
-    impl Needed<'_> {
-        fn visit(&mut self) -> impl FnMut(ObjectRef, u64) -> std::io::Result<()> + '_ {
-            |reference, _| {
-                if !self.index.contains(&reference)
-                    && !self.pending.contains(&reference)
-                    && self.seen.insert(reference)
-                {
-                    self.list.push(reference);
-                }
-                Ok(())
-            }
-        }
-    }
-    let mut needed = Needed {
-        index: &index,
-        pending: &pending,
-        seen: HashSet::new(),
-        list: Vec::new(),
-    };
-    let generations = match walker.chain(head.state.generation, base, &mut needed.visit()) {
-        Ok(ChainOutcome::Extends(generations)) => generations,
-        Ok(ChainOutcome::Diverged) => {
-            return Err(diverged(
-                before.as_ref().map_or(0, |found| found.number),
-                head.state.number(),
-            ));
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let remote_num = before.as_ref().map_or(0, |found| found.number);
-            return Err(RemoteError::Local(format!(
-                "local history between remote generation {remote_num} and local origin checkpoint was compacted; restore the GC quarantine or push from a replica holding that range"
-            )));
-        }
-        Err(error) => return Err(error.into()),
-    };
-    let before_number = before.as_ref().map_or(0, |found| found.number);
-    let mut took_origin_repair = false;
-    let mut reuploaded = 0usize;
-    let walk: Vec<GenerationInfo> = match base {
-        ChainBase::Ancestor { number, reference }
-            if overtaken_fence.is_none()
-                && damaged_already_compensated(
-                    pack_cache.compensated_damaged.as_ref(),
-                    &index.damaged,
-                    number,
-                    &reference,
-                ) =>
-        {
-            if replica::object_exists(local.base, local.pin, &reference)? {
-                walker.mark_complete(reference)?;
-            }
-            generations.clone()
-        }
-        ChainBase::Ancestor { number, .. } => {
-            if overtaken_fence.is_some() {
-                remote.note(
-                    "a remote GC overtook an earlier unconfirmed push; checking every object",
-                );
-            }
-            took_origin_repair = true;
-            let needed_before_origin_chain = needed.list.len();
-            let all = match walker.chain(
-                head.state.generation,
-                ChainBase::Origin,
-                &mut needed.visit(),
-            )? {
-                ChainOutcome::Extends(all) => all,
-                ChainOutcome::Diverged => {
-                    return Err(RemoteError::Local(
-                        "the local lineage does not reach its origin".to_string(),
-                    ));
-                }
-            };
-            reuploaded += needed.list.len() - needed_before_origin_chain;
-            // `all` stops at a checkpoint, which can be newer than `before`.
-            if all.first().is_some_and(|first| first.number > number) {
-                generations.clone()
-            } else {
-                all
-            }
-        }
-        ChainBase::Origin => generations.clone(),
-    };
-    #[cfg(test)]
-    record_push_walk(took_origin_repair, &walk);
-    for info in &walk {
-        let needed_before = needed.list.len();
-        walker.generation(info, &mut needed.visit())?;
-        if took_origin_repair && info.number <= before_number {
-            reuploaded += needed.list.len() - needed_before;
-        }
-    }
-    if (took_origin_repair || stale_fence_repair_record.is_some())
-        && let Some(lowest) = walk.first()
-    {
-        let needed_before = needed.list.len();
-        let oldest_root = oldest_root.map_or(before_number, |number| number.min(before_number));
-        repair_older_history(
-            remote,
-            local,
-            &mut walker,
-            lowest,
-            oldest_root,
-            &index,
-            &mut needed.visit(),
-        )?;
-        if took_origin_repair {
-            reuploaded += needed.list.len() - needed_before;
-        }
-    }
-    if reuploaded > 0 && !index.damaged.is_empty() {
-        remote.note("re-uploading the objects of damaged remote packs");
-    }
-    drop(walker);
-    let needed = needed.list;
 
     let plans = plan_packs(local, &needed)?;
-    let record_name = root_record_name(head.state.number(), &md5_bytes(&head.root_bytes));
-    let record_id_needed = stale_fence_repair_record.is_none()
+    let root = encode_root(&KeySource::new(local.key), &save);
+    let record_name = root_record_name(save.number, &md5_bytes(&root));
+    let record_id_needed = unconfirmed.is_none()
         && state
             .record
             .pending_root
@@ -1562,23 +1390,24 @@ fn push_unrecorded(
             size: pack.size,
         });
     }
-    if !needed.is_empty() || !resumed.is_empty() {
+    let saves = needed.len() + pending.len();
+    if saves > 0 {
         remote.note(&format!(
-            "uploading {} object(s) in {} pack(s)",
-            needed.len() + pending.len(),
+            "uploading {saves} save(s) in {} pack(s)",
             plans.len() + resumed.len()
         ));
     }
-    let (packs, bytes) = upload_packs(remote, &layout, state, &index, local, resumed, &plans, ids)?;
-
-    let mut chain: HashMap<u64, ObjectRef> = generations
-        .iter()
-        .filter(|info| info.number > before_number && info.number <= head.state.number())
-        .map(|info| (info.number, info.reference))
-        .collect();
-    if let Some(found) = &before {
-        chain.insert(found.number, found.generation);
-    }
+    let (packs, bytes) = upload_packs(
+        remote,
+        &layout,
+        state,
+        &index,
+        local,
+        resumed,
+        &plans,
+        planned_epoch,
+        ids,
+    )?;
 
     let mut known = known_records(remote, &layout, &state.record)?;
     known.extend(before.as_ref().map(KnownRecord::of));
@@ -1602,10 +1431,8 @@ fn push_unrecorded(
     if let Some(found) = &current {
         refuse_forks(found)?;
     }
-    let current_generation = current.as_ref().map(|found| found.generation);
-    if current_generation != before.as_ref().map(|found| found.generation)
-        && current_generation != Some(head.state.generation)
-    {
+    let current = current.map(|found| found.save);
+    if current != before.as_ref().map(|found| found.save) && current != Some(save) {
         return Err(RemoteError::Conflict(
             "another replica published a root during this push; pull, then push again".to_string(),
         ));
@@ -1615,8 +1442,8 @@ fn push_unrecorded(
         &pre_roots,
         local.key,
         before_number,
-        head.state.number(),
-        &chain,
+        &save,
+        &mut history,
         &known,
     )?;
     // Publishing replaces `pending_root`, which may be the only local record
@@ -1626,21 +1453,27 @@ fn push_unrecorded(
             .record
             .synced
             .as_ref()
-            .is_none_or(|synced| synced.number < found.number)
+            .and_then(|synced| SaveId::parse(&synced.save))
+            .is_none_or(|synced| synced.number < found.save.number)
     {
-        set_synced(
-            state,
-            local.display,
-            found.number,
-            &found.generation,
-            &found.record,
-        );
+        set_synced(state, local.display, &found.save, &found.record);
         state.save()?;
     }
-    let (record, on_epoch_change) = match stale_fence_repair_record {
+    let (record, on_epoch_change) = match unconfirmed {
         Some(existing) => (existing, OnEpochChange::KeepRoot),
         None => (
-            publish_root(remote, &layout, state, &head, record_id, planned_epoch)?,
+            publish_root(
+                remote,
+                &layout,
+                state,
+                record_name,
+                &root,
+                record_id,
+                planned_epoch,
+                earlier_fence
+                    .as_ref()
+                    .map_or(before_number, |fence| fence.previous.min(before_number)),
+            )?,
             OnEpochChange::Retract {
                 keep_fence: earlier_fence.is_some(),
             },
@@ -1654,8 +1487,8 @@ fn push_unrecorded(
         state,
         local.key,
         before_number,
-        &head.state,
-        &chain,
+        &save,
+        &mut history,
         &known,
         &record,
         planned_epoch,
@@ -1663,39 +1496,12 @@ fn push_unrecorded(
         &pre_epochs.folders,
         &mut epoch_cache,
     )?;
-    record_synced(
-        state,
-        local.display,
-        head.state.number(),
-        &head.state.generation,
-        &record,
-    )?;
+    record_synced(state, local.display, &save, &record)?;
     state.clear_push_fence()?;
-    let walked_from_origin = matches!(base, ChainBase::Origin) || took_origin_repair;
-    let updated_compensated = if walked_from_origin {
-        if index.damaged.is_empty() {
-            None
-        } else {
-            Some(CompensatedDamaged {
-                generation_number: head.state.number(),
-                generation: object_hex(&head.state.generation),
-                packs: index.damaged.iter().cloned().collect(),
-            })
-        }
-    } else if index.damaged.is_empty() {
-        None
-    } else {
-        pack_cache.compensated_damaged.clone()
-    };
-    if pack_cache.compensated_damaged != updated_compensated {
-        pack_cache.compensated_damaged = updated_compensated;
-        state.save_pack_cache(&pack_cache)?;
-    }
     Ok(PushReport {
-        number: head.state.number(),
-        previous: before.map(|found| found.number),
-        generations: generations.len(),
-        objects: needed.len() + pending.len(),
+        number: save.number,
+        previous: before.map(|found| found.save.number),
+        saves,
         packs,
         bytes,
         up_to_date: false,
@@ -1709,26 +1515,31 @@ fn next_id(ids: &mut impl Iterator<Item = String>) -> Result<String, RemoteError
     })
 }
 
-fn remote_not_behind(found: &RemoteHead, local: &CommitState) -> RemoteError {
-    if found.number == local.number() {
-        return diverged(found.number, local.number());
+fn remote_not_behind(remote: &SaveId, local: &SaveId) -> RemoteError {
+    if remote.number == local.number {
+        return diverged(remote, local);
     }
     RemoteError::Conflict(format!(
-        "the remote holds generation {}, newer than local generation {}; run `zdrive remote pull` first",
-        found.number,
-        local.number()
+        "the remote holds save {}, newer than local save {}; run `zdrive remote pull` first",
+        remote.number, local.number
     ))
 }
 
-fn diverged(remote: u64, local: u64) -> RemoteError {
+fn diverged(remote: &SaveId, local: &SaveId) -> RemoteError {
     RemoteError::Diverged(format!(
-        "remote generation {remote} and local generation {local} are on different histories; \
-         both are preserved and neither is overwritten"
+        "remote save {} and local save {} are on different histories; \
+         both are preserved and neither is overwritten",
+        remote.number, local.number
     ))
 }
 
-/// Packs left in `outgoing/` whose content still matches their name.
-fn queued_packs(remote: &Remote<'_>, state: &RemoteState) -> Result<Vec<Queued>, RemoteError> {
+/// Packs left in `outgoing/` whose content still matches their name. Those made
+/// before `epoch` are dropped: a cleanup may be deleting what was uploaded.
+fn queued_packs(
+    remote: &Remote<'_>,
+    state: &RemoteState,
+    epoch: u64,
+) -> Result<Vec<Queued>, RemoteError> {
     let mut queued = Vec::new();
     for pack in state.outgoing_packs()? {
         let Some((md5, size)) = parse_pack_name(&pack.name) else {
@@ -1736,7 +1547,8 @@ fn queued_packs(remote: &Remote<'_>, state: &RemoteState) -> Result<Vec<Queued>,
         };
         let intact = md5_file(&pack.path)? == (md5, size);
         match intact.then(|| read_local_header(&pack.path, size)) {
-            Some(Ok((header, entries))) => queued.push(Queued {
+            Some(Ok((_, parsed))) if parsed.epoch < epoch => state.finish_outgoing(&pack.name)?,
+            Some(Ok((header, PackHeader { entries, .. }))) => queued.push(Queued {
                 name: pack.name,
                 path: pack.path,
                 header,
@@ -1756,7 +1568,7 @@ fn queued_packs(remote: &Remote<'_>, state: &RemoteState) -> Result<Vec<Queued>,
     Ok(queued)
 }
 
-fn read_local_header(path: &Path, size: u64) -> Result<(Vec<u8>, Vec<PackEntry>), RemoteError> {
+fn read_local_header(path: &Path, size: u64) -> Result<(Vec<u8>, PackHeader), RemoteError> {
     let mut file = File::open(path)?;
     let mut header = vec![0u8; PACK_PREFIX_LEN as usize];
     file.read_exact(&mut header)?;
@@ -1768,39 +1580,41 @@ fn read_local_header(path: &Path, size: u64) -> Result<(Vec<u8>, Vec<PackEntry>)
     }
     header.resize(header_len as usize, 0);
     file.read_exact(&mut header[PACK_PREFIX_LEN as usize..])?;
-    let entries = parse_pack_header(&header, size).map_err(RemoteError::Local)?;
-    Ok((header, entries))
+    let parsed = parse_pack_header(&header, size).map_err(RemoteError::Local)?;
+    Ok((header, parsed))
 }
 
-/// Groups objects into packs of about `TARGET_PACK_BYTES`, in walk order.
 fn plan_packs(
     local: &LocalStore<'_>,
-    needed: &[ObjectRef],
-) -> Result<Vec<Vec<(ObjectRef, u64)>>, RemoteError> {
-    let mut plans = Vec::new();
+    needed: &[SaveId],
+) -> Result<Vec<Vec<(SaveId, u64)>>, RemoteError> {
+    let mut sized = Vec::with_capacity(needed.len());
+    for save in needed {
+        sized.push((*save, local.store.saves().file_len(save)?));
+    }
+    Ok(split_into_packs(&sized))
+}
+
+/// Groups save files into packs of about `TARGET_PACK_BYTES`, in the given
+/// order. A larger save file gets a pack of its own.
+pub(super) fn split_into_packs(saves: &[(SaveId, u64)]) -> Vec<Vec<(SaveId, u64)>> {
+    let mut packs = Vec::new();
     let mut current = Vec::new();
     let mut bytes = 0u64;
-    for reference in needed {
-        let len = replica::object_len(local.base, local.pin, reference)?;
-        if len == 0 || len > MAX_OBJECT_CIPHERTEXT {
-            return Err(RemoteError::Local(format!(
-                "local object {} has an invalid length {len}",
-                hex(reference.id())
-            )));
-        }
+    for (save, len) in saves {
         if !current.is_empty()
-            && (bytes + len > TARGET_PACK_BYTES || current.len() >= MAX_PACK_OBJECTS as usize)
+            && (bytes + len > TARGET_PACK_BYTES || current.len() >= MAX_PACK_SAVES as usize)
         {
-            plans.push(std::mem::take(&mut current));
+            packs.push(std::mem::take(&mut current));
             bytes = 0;
         }
-        current.push((*reference, len));
+        current.push((*save, *len));
         bytes += len;
     }
     if !current.is_empty() {
-        plans.push(current);
+        packs.push(current);
     }
-    Ok(plans)
+    packs
 }
 
 /// Seals packs on this thread while workers upload earlier ones. On the
@@ -1814,7 +1628,8 @@ fn upload_packs(
     index: &RemoteIndex,
     local: &LocalStore<'_>,
     resumed: Vec<Job>,
-    plans: &[Vec<(ObjectRef, u64)>],
+    plans: &[Vec<(SaveId, u64)>],
+    epoch: u64,
     mut ids: impl Iterator<Item = String>,
 ) -> Result<(usize, u64), RemoteError> {
     let failed = AtomicBool::new(false);
@@ -1859,7 +1674,8 @@ fn upload_packs(
             if failed.load(Ordering::SeqCst) {
                 return;
             }
-            let job = next_id(&mut ids).and_then(|id| seal_pack(local, state, plan, sequence, id));
+            let job = next_id(&mut ids)
+                .and_then(|id| queue_pack(local, state, epoch, plan, sequence, id));
             match job {
                 Ok(job) => {
                     if sender.send(job).is_err() {
@@ -1925,18 +1741,56 @@ fn upload_pack(
     Ok(uploaded)
 }
 
-/// Writes one pack into `outgoing/`, durably, named by its content.
-fn seal_pack(
+/// Seals one pack of local saves and records its upload.
+fn queue_pack(
     local: &LocalStore<'_>,
     state: &RemoteState,
-    plan: &[(ObjectRef, u64)],
+    epoch: u64,
+    plan: &[(SaveId, u64)],
     sequence: usize,
     file_id: String,
 ) -> Result<Job, RemoteError> {
-    let header = encode_pack_header(plan).map_err(RemoteError::Local)?;
-    let dir = state.outgoing_dir();
+    let copy: &mut CopySave<'_> =
+        &mut |save, _, write| Ok(local.store.saves().copy(save, write)?);
+    let pack = seal_pack(&state.outgoing_dir(), epoch, plan, sequence, copy)?;
+    let checkpoint = UploadCheckpoint {
+        file_id,
+        session_uri: None,
+    };
+    state.save_checkpoint(&pack.name, &checkpoint)?;
+    Ok(Job {
+        name: pack.name,
+        path: pack.path,
+        header: pack.header,
+        checkpoint,
+        size: pack.size,
+    })
+}
+
+/// A complete pack on the local disk.
+pub(super) struct SealedPack {
+    pub(super) name: String,
+    pub(super) path: PathBuf,
+    header: Vec<u8>,
+    pub(super) size: u64,
+    pub(super) md5: [u8; 16],
+}
+
+/// Passes on the bytes of a save file of the given length.
+pub(super) type CopySave<'c> = dyn FnMut(&SaveId, u64, &mut dyn FnMut(&[u8]) -> std::io::Result<()>) -> Result<(), RemoteError>
+    + 'c;
+
+/// Writes one pack into `dir`, durably, named by its content.
+pub(super) fn seal_pack(
+    dir: &Path,
+    epoch: u64,
+    plan: &[(SaveId, u64)],
+    sequence: usize,
+    copy: &mut CopySave<'_>,
+) -> Result<SealedPack, RemoteError> {
+    let header = encode_pack_header(epoch, plan).map_err(RemoteError::Local)?;
     let temporary = dir.join(format!(".pack.{}.{sequence}.tmp", std::process::id()));
-    let result = (|| -> Result<Job, RemoteError> {
+    let result = (|| -> Result<SealedPack, RemoteError> {
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1947,17 +1801,19 @@ fn seal_pack(
         writer.write_all(&header)?;
         hasher.update(&header);
         let mut size = header.len() as u64;
-        for (reference, len) in plan {
-            let bytes =
-                replica::read_ciphertext(local.base, local.pin, reference, MAX_OBJECT_CIPHERTEXT)?;
-            if bytes.len() as u64 != *len {
+        for (save, len) in plan {
+            let mut copied = 0;
+            copy(save, *len, &mut |bytes| {
+                writer.write_all(bytes)?;
+                hasher.update(bytes);
+                copied += bytes.len() as u64;
+                Ok(())
+            })?;
+            if copied != *len {
                 return Err(RemoteError::Local(format!(
-                    "local object {} changed size while packing",
-                    hex(reference.id())
+                    "save {save} changed size while packing"
                 )));
             }
-            writer.write_all(&bytes)?;
-            hasher.update(&bytes);
             size += len;
         }
         writer
@@ -1968,18 +1824,13 @@ fn seal_pack(
         let name = pack_name(&md5, size);
         let path = dir.join(&name);
         std::fs::rename(&temporary, &path)?;
-        File::open(&dir)?.sync_all()?;
-        let checkpoint = UploadCheckpoint {
-            file_id,
-            session_uri: None,
-        };
-        state.save_checkpoint(&name, &checkpoint)?;
-        Ok(Job {
+        File::open(dir)?.sync_all()?;
+        Ok(SealedPack {
             name,
             path,
             header,
-            checkpoint,
             size,
+            md5,
         })
     })();
     if result.is_err() {
@@ -1993,15 +1844,17 @@ fn seal_pack(
 /// a generated id to use when no matching record is pending. Leaves both
 /// `pending_root` and `push-fence.json` persisted until the push is confirmed
 /// and recorded.
+#[allow(clippy::too_many_arguments)]
 fn publish_root(
     remote: &Remote<'_>,
     layout: &Layout,
     state: &mut RemoteState,
-    head: &LocalHead,
+    name: String,
+    root: &[u8],
     fresh: Option<String>,
     planned_epoch: u64,
+    previous: u64,
 ) -> Result<RemoteFile, RemoteError> {
-    let name = root_record_name(head.state.number(), &md5_bytes(&head.root_bytes));
     let file_id = match &state.record.pending_root {
         Some(pending) if pending.name == name => pending.file_id.clone(),
         _ => {
@@ -2021,92 +1874,21 @@ fn publish_root(
         name.clone(),
         file_id.clone(),
         planned_epoch,
+        previous,
     ))?;
-    let record = remote.provider.upload_small(
-        &layout.roots,
-        &name,
-        &file_id,
-        &head.root_bytes,
-        &BTreeMap::new(),
-    )?;
+    let record =
+        remote
+            .provider
+            .upload_small(&layout.roots, &name, &file_id, root, &BTreeMap::new())?;
     if record.id != file_id {
         state.save_push_fence(&PendingPushFence::new(
             name,
             record.id.clone(),
             planned_epoch,
+            previous,
         ))?;
     }
     Ok(record)
-}
-
-/// Extends a repair to the history below `lowest`, through every checkpoint
-/// that is newer than `oldest_root`: a remote GC keeps that history while an
-/// older root exists, and replicas at such a root pull through it. Local GC
-/// may have removed parts of it here, so the first incomplete generation ends
-/// the walk.
-fn repair_older_history(
-    remote: &Remote<'_>,
-    local: &LocalStore<'_>,
-    walker: &mut ClosureWalker<'_>,
-    lowest: &GenerationInfo,
-    oldest_root: u64,
-    index: &RemoteIndex,
-    visit: &mut dyn FnMut(ObjectRef, u64) -> std::io::Result<()>,
-) -> Result<(), RemoteError> {
-    let parent = |info: &GenerationInfo| match (info.previous, &info.checkpoint) {
-        (Some(previous), _) => Some((previous, info.number - 1, info.origin)),
-        (None, Some(checkpoint)) if oldest_root < info.number => Some((
-            checkpoint.prior_head,
-            checkpoint.prior_head_number,
-            checkpoint.prior_origin,
-        )),
-        _ => None,
-    };
-    let mut next = parent(lowest);
-    while let Some((reference, number, origin)) = next {
-        let mut missing = Vec::new();
-        let mut collect = |reference: ObjectRef, _: u64| {
-            if index.contains(&reference) {
-                return Ok(());
-            }
-            if !replica::object_exists(local.base, local.pin, &reference)? {
-                return Err(std::io::ErrorKind::NotFound.into());
-            }
-            missing.push(reference);
-            Ok(())
-        };
-        let walked = collect(reference, 0)
-            .and_then(|()| walker.generation_info(reference))
-            .and_then(|info| {
-                if (info.number, info.lineage_id, info.origin)
-                    != (number, lowest.lineage_id, origin)
-                {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "replicated generation lineage has an inconsistent parent",
-                    ));
-                }
-                walker.generation(&info, &mut collect)?;
-                Ok(info)
-            });
-        match walked {
-            Ok(info) => {
-                for reference in missing {
-                    visit(reference, 0)?;
-                }
-                next = parent(&info);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                remote.note(&format!(
-                    "generation {number} is no longer complete on this computer; its remote \
-                     objects and those of older generations were not checked"
-                ));
-                break;
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(())
 }
 
 /// What `confirm_root` does with the root when a remote GC ran meanwhile.
@@ -2121,25 +1903,49 @@ enum OnEpochChange {
 
 fn concurrent_publication(number: u64) -> RemoteError {
     RemoteError::Diverged(format!(
-        "another replica published generation {number} concurrently; both histories are preserved, \
+        "another replica published save {number} concurrently; both histories are preserved, \
          but push and pull refuse until one is chosen"
     ))
 }
 
-/// Checks every intact root record in `files` numbered in `[before, head_number)`
-/// (or `(0, head_number)` when `before == 0`) against this push's lineage
-/// `chain`. A record naming a different generation at that number means another
-/// replica published concurrently on a diverging history.
+/// Refuses a fork that an earlier push found below the root it had already
+/// published. That root is the newest one, so nothing else shows the fork.
+fn refuse_unresolved_fork(
+    remote: &Remote<'_>,
+    roots: &[RemoteFile],
+    local: &LocalStore<'_>,
+    state: &RemoteState,
+    head: &Saved,
+    known: &[KnownRecord],
+) -> Result<(), RemoteError> {
+    let Some(fence) = state.load_push_fence()? else {
+        return Ok(());
+    };
+    check_intermediate_roots(
+        remote,
+        roots,
+        local.key,
+        fence.previous,
+        &head.save,
+        &mut head.history(local.store.saves()),
+        known,
+    )
+}
+
+/// Checks that every intact root record in `files` numbered from `before` up to
+/// `head`, which this push publishes, names a save that `head` was made from.
+/// Any other one means that another replica published concurrently.
 fn check_intermediate_roots(
     remote: &Remote<'_>,
     files: &[RemoteFile],
     key: &StoreKey,
     before: u64,
-    head_number: u64,
-    chain: &HashMap<u64, ObjectRef>,
+    head: &SaveId,
+    history: &mut HistoryReader<'_>,
     known: &[KnownRecord],
 ) -> Result<(), RemoteError> {
     let list_md5 = remote.provider.capabilities().list_md5;
+    let keys = KeySource::new(key);
     let mut candidates: Vec<(u64, &RemoteFile, [u8; 16])> = Vec::new();
     for file in files {
         if file.is_folder() {
@@ -2148,12 +1954,11 @@ fn check_intermediate_roots(
         let Some((number, md5)) = parse_root_record_name(&file.name) else {
             continue;
         };
-        if number == 0 || number < before || number >= head_number {
+        if number == 0 || number < before || number >= head.number {
             continue;
         }
-        let size = file.size().unwrap_or(0);
         let md5_ok = file.md5() == Some(md5) || (!list_md5 && file.md5().is_none());
-        if !md5_ok || size == 0 || size > MAX_ROOT_RECORD {
+        if !md5_ok || file.size() != Some(ROOT_RECORD_LEN) {
             continue;
         }
         candidates.push((number, file, md5));
@@ -2161,58 +1966,37 @@ fn check_intermediate_roots(
     candidates.sort_by(|left, right| {
         (left.0, &left.1.name, &left.1.id).cmp(&(right.0, &right.1.name, &right.1.id))
     });
-    for (number, file, expected_md5) in candidates {
+    for (number, file, md5) in candidates {
         let authenticated = known.iter().find_map(|record| {
             if record.id != file.id {
                 return None;
             }
             record
                 .authenticated
-                .filter(|known| known.number == number && file.md5() == Some(known.md5))
+                .filter(|known| known.save.number == number && file.md5() == Some(known.md5))
         });
-        let generation = match authenticated {
-            Some(known) => known.generation,
-            None => {
-                let bytes = match remote.provider.download_bytes(file, MAX_ROOT_RECORD) {
-                    Ok(bytes) => bytes,
-                    Err(RemoteError::Integrity(detail)) => {
-                        remote.note(&format!(
-                            "warning: ignoring damaged root record {}: {detail}",
-                            file.name
-                        ));
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                };
-                if md5_bytes(&bytes) != expected_md5 {
-                    remote.note(&format!(
-                        "warning: ignoring damaged root record {}: downloaded bytes do not match root record name md5",
-                        file.name
-                    ));
-                    continue;
-                }
-                match store::decode_root(key, bytes) {
-                    Ok(generation) => generation,
-                    Err(error) => {
-                        remote.note(&format!(
-                            "warning: ignoring unauthenticatable root record {}: {error}",
-                            file.name
-                        ));
-                        continue;
-                    }
-                }
-            }
+        let checked = match authenticated {
+            Some(known) => Ok(known.save),
+            None => read_root(remote, &keys, file, number, md5)?,
         };
-        if chain.get(&number) != Some(&generation) {
-            return Err(concurrent_publication(number));
+        match checked {
+            Ok(save) if history.includes(&save)? => {}
+            Ok(_) => return Err(concurrent_publication(number)),
+            Err(reason) => remote.note(
+                &DamagedRoot {
+                    name: file.name.clone(),
+                    reason,
+                }
+                .warning(),
+            ),
         }
     }
     Ok(())
 }
 
 /// Re-reads the remote head and epoch fence after publishing: a rival record
-/// at the same or a higher number, or in `[before, head.number)` on a different
-/// lineage, is a fork; an absent one is listing lag, confirmed by id. If a
+/// at the same or a higher number, or a lower one from `before` on that `head`
+/// was not made from, is a fork; an absent one is listing lag, confirmed by id. If a
 /// remote GC advanced the epoch concurrently across `publish_root`, retracts
 /// the root record if this push created it and returns a retryable conflict.
 #[allow(clippy::too_many_arguments)]
@@ -2222,8 +2006,8 @@ fn confirm_root(
     state: &mut RemoteState,
     key: &StoreKey,
     before: u64,
-    head: &CommitState,
-    chain: &HashMap<u64, ObjectRef>,
+    head: &SaveId,
+    history: &mut HistoryReader<'_>,
     known: &[KnownRecord],
     record: &RemoteFile,
     planned_epoch: u64,
@@ -2235,11 +2019,7 @@ fn confirm_root(
         list_roots_and_epochs(remote, layout, known_epoch_folders, key, epoch_cache)?;
     let ours = KnownRecord {
         id: record.id.clone(),
-        authenticated: record.md5().map(|md5| Authenticated {
-            number: head.number(),
-            generation: head.generation,
-            md5,
-        }),
+        authenticated: record.md5().map(|md5| Authenticated { save: *head, md5 }),
     };
     match remote_head(
         remote,
@@ -2251,12 +2031,9 @@ fn confirm_root(
     )?
     .head
     {
-        Some(found)
-            if found.number == head.number()
-                && found.generation == head.generation
-                && found.rivals == 0 => {}
-        Some(found) if found.number >= head.number() => {
-            return Err(concurrent_publication(found.number));
+        Some(found) if found.save == *head && found.rivals == 0 => {}
+        Some(found) if found.save.number >= head.number => {
+            return Err(concurrent_publication(found.save.number));
         }
         _ => {
             let fetched = remote.provider.get(&record.id)?;
@@ -2273,15 +2050,14 @@ fn confirm_root(
             ));
         }
     }
-    check_intermediate_roots(remote, &listing, key, before, head.number(), chain, known)?;
+    check_intermediate_roots(remote, &listing, key, before, head, history, known)?;
     require_intact_epochs(&post_epochs)?;
     if post_epochs.current != planned_epoch {
         let keep_fence = match on_epoch_change {
             OnEpochChange::KeepRoot => {
                 return Err(RemoteError::Conflict(format!(
-                    "remote GC advanced the epoch from {planned_epoch} to {} while repairing generation {}; retry push to repair",
-                    post_epochs.current,
-                    head.number()
+                    "remote GC advanced the epoch from {planned_epoch} to {} while repairing save {}; retry push to repair",
+                    post_epochs.current, head.number
                 )));
             }
             OnEpochChange::Retract { keep_fence } => keep_fence,
@@ -2294,17 +2070,14 @@ fn confirm_root(
                     state.clear_push_fence()?;
                 }
                 return Err(RemoteError::Conflict(format!(
-                    "remote GC advanced the epoch from {planned_epoch} to {} while publishing generation {}; retracted the new root record - retry push",
-                    post_epochs.current,
-                    head.number()
+                    "remote GC advanced the epoch from {planned_epoch} to {} while publishing save {}; retracted the new root record - retry push",
+                    post_epochs.current, head.number
                 )));
             }
             Err(error) => {
                 return Err(RemoteError::Integrity(format!(
-                    "remote GC advanced the epoch from {planned_epoch} to {} while publishing generation {} and retracting root record {} failed ({error}); retry push to repair",
-                    post_epochs.current,
-                    head.number(),
-                    record.name
+                    "remote GC advanced the epoch from {planned_epoch} to {} while publishing save {} and retracting root record {} failed ({error}); retry push to repair",
+                    post_epochs.current, head.number, record.name
                 )));
             }
         }
@@ -2328,17 +2101,16 @@ pub(crate) enum PullOutcome {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct PullReport {
     pub(crate) outcome: PullOutcome,
-    /// Local generation after the pull.
+    /// The newest local save after the pull.
     pub(crate) number: u64,
     pub(crate) previous: Option<u64>,
-    pub(crate) generations: usize,
-    pub(crate) objects: usize,
-    pub(crate) packs: usize,
+    pub(crate) saves: u64,
     pub(crate) bytes: u64,
     pub(crate) key: KeyStatus,
 }
 
-/// Fast-forwards the local store to the remote head.
+/// Brings the local store up to the newest save of the remote. The remote save
+/// must be made from the local one.
 pub(crate) fn pull(
     remote: &Remote<'_>,
     local: &LocalStore<'_>,
@@ -2364,199 +2136,75 @@ fn pull_unrecorded(
         ..
     } = snapshot(remote, state, false)?.ok_or_else(no_remote_store)?;
     layout.ensure_store(local.key, "the remote folder holds another store")?;
-    let head = local.head()?.state;
+    let head = local.state()?.saved;
     let mut report = PullReport {
-        number: head.number(),
-        previous: Some(head.number()),
+        number: head.save.number,
+        previous: Some(head.save.number),
         key: keys::sync_key(remote, local, state, &folder_listing, false)?,
         ..PullReport::default()
     };
-    let Some(found) = remote_head(
-        remote,
-        &layout,
-        roots,
-        local.key,
-        &known_records(remote, &layout, &state.record)?,
-        None,
-    )?
-    .head
-    else {
+    let known = known_records(remote, &layout, &state.record)?;
+    let found = remote_head(remote, &layout, roots.clone(), local.key, &known, None)?.head;
+    let Some(found) = found else {
         report.outcome = PullOutcome::RemoteEmpty;
         return Ok(report);
     };
     refuse_forks(&found)?;
-    if found.generation == head.generation {
-        record_synced(
-            state,
-            local.display,
-            found.number,
-            &found.generation,
-            &found.record,
-        )?;
+    refuse_unresolved_fork(remote, &roots, local, state, &head, &known)?;
+    if found.save == head.save {
+        record_synced(state, local.display, &found.save, &found.record)?;
         return Ok(report);
     }
-    let mut walker = ClosureWalker::new(local.objects());
-    if found.number <= head.number() {
-        match walker.chain(
-            head.generation,
-            ChainBase::Ancestor {
-                number: found.number,
-                reference: found.generation,
-            },
-            &mut |_, _| Ok(()),
-        ) {
-            Ok(ChainOutcome::Extends(_)) => {
-                report.outcome = PullOutcome::LocalAhead;
-                return Ok(report);
-            }
-            Ok(ChainOutcome::Diverged) => return Err(diverged(found.number, head.number())),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(RemoteError::Local(format!(
-                    "local history between remote generation {} and local origin checkpoint was compacted; restore the GC quarantine or sync from a replica holding that range",
-                    found.number
-                )));
-            }
-            Err(error) => return Err(error.into()),
+    let saves = local.store.saves();
+    if found.save.number <= head.save.number {
+        if !head.history(saves).includes(&found.save)? {
+            return Err(diverged(&found.save, &head.save));
         }
+        report.outcome = PullOutcome::LocalAhead;
+        return Ok(report);
     }
-
     let index = remote_index(remote, remote.provider.list(&layout.packs)?, state, false)?;
-    let pack_cache = state.load_pack_cache()?;
-    let mut fetcher = Fetcher::new(
-        remote,
-        &index,
-        state.incoming_dir(),
-        state.damaged_dir(),
-        local.base,
-        local.pin,
-    );
-    let wanted = fetcher.plan_wanted(true, &pack_cache)?;
-    fetcher.prefetch(&wanted)?;
-    let mut ensure =
-        |reference: ObjectRef, _bound: u64| fetcher.ensure(reference).map_err(std::io::Error::from);
-    let generations = match walker.chain(
-        found.generation,
-        ChainBase::Ancestor {
-            number: head.number(),
-            reference: head.generation,
-        },
-        &mut ensure,
-    ) {
-        Ok(ChainOutcome::Extends(generations)) => generations,
-        Ok(ChainOutcome::Diverged) => return Err(diverged(found.number, head.number())),
-        Err(error) => {
-            let remote_err = RemoteError::from(error);
-            if matches!(remote_err, RemoteError::NotFound(_)) {
-                let mut cache = EpochSessionCache::new();
-                if let Ok(epochs) =
-                    gc::read_remote_epochs(remote, &folder_listing, local.key, &mut cache)
-                    && let Some((floor, _)) = epochs.max_retained_floor
-                    && head.number() < floor
-                {
-                    return Err(RemoteError::NotFound(format!(
-                        "remote history before generation {floor} was reclaimed by remote garbage collection (local replica is at generation {}); re-bootstrap a fresh replica into an empty directory with `zdrive remote pull`",
-                        head.number()
-                    )));
-                }
-            }
-            return Err(remote_err);
-        }
-    };
-    check_chain_head(&generations, &found)?;
-    walker.mark_complete(head.generation)?;
-    for info in &generations {
-        walker.generation(info, &mut ensure)?;
+    let reader = RemoteSaves::new(remote, &index, saves);
+    let record = reader.record(&found.save)?;
+    if !record.history(&reader, found.save).includes(&head.save)? {
+        return Err(diverged(&found.save, &head.save));
     }
-    drop(walker);
-    fetcher.release_handles();
-    // One authentication of every changed file of the final generation
-    // replaces a per-generation pass over files later generations replace.
-    replica::validate_generation_delta(local.objects(), Some(head.generation), found.generation)?;
-    // Unconditional: an interrupted earlier pull may have installed objects
-    // this one found intact but that no barrier made durable yet.
-    replica::sync_installed(local.base, local.pin)?;
-    let mut current = head;
-    for info in &generations {
-        current = store::fast_forward(
-            local.objects(),
-            &current,
-            info.reference,
-            ChildFiles::ValidatedChain,
-        )
-        .map_err(|failure| {
-            let advice = if failure.recovery_required {
-                "; open the store again to run crash recovery"
-            } else {
-                ""
-            };
-            RemoteError::Local(format!(
-                "fast-forward to generation {}: {}{advice}",
-                info.number, failure.error
-            ))
-        })?;
-    }
-    report.objects = fetcher.installed;
-    report.packs = fetcher.downloaded;
-    report.bytes = fetcher.downloaded_bytes;
-    #[cfg(test)]
-    record_incoming_before_clear(&state.incoming_dir());
-    state.clear_incoming()?;
-    record_synced(
-        state,
-        local.display,
-        current.number(),
-        &current.generation,
-        &found.record,
-    )?;
-    let next_cache = fetcher.updated_pack_cache(&pack_cache);
-    if next_cache != pack_cache {
-        state.save_pack_cache(&next_cache)?;
-    }
+    (report.saves, report.bytes) = download(remote, local.store, &index, &found.save)?;
+    record_synced(state, local.display, &found.save, &found.record)?;
     report.outcome = PullOutcome::Advanced;
-    report.number = current.number();
-    report.generations = generations.len();
+    report.number = found.save.number;
     Ok(report)
 }
 
-fn no_remote_store() -> RemoteError {
-    RemoteError::NotFound("the remote folder holds no zdrive store; push one first".to_string())
+pub(super) fn no_remote_store() -> RemoteError {
+    RemoteError::NoStore("the remote folder holds no zdrive store; push one first".to_string())
 }
 
-/// The walked chain must end at the record's generation and number.
-fn check_chain_head(generations: &[GenerationInfo], found: &RemoteHead) -> Result<(), RemoteError> {
-    match generations.last() {
-        Some(last) if last.reference == found.generation && last.number == found.number => Ok(()),
-        _ => Err(RemoteError::Integrity(format!(
-            "root record {} does not name the generation it holds",
-            found.record.name
-        ))),
-    }
+/// Adds the remote save `head` and all that it needs to the store. Returns the
+/// number and size of the downloaded saves. After an interruption, the next
+/// attempt goes on with what is there.
+fn download(
+    remote: &Remote<'_>,
+    store: &Store,
+    index: &RemoteIndex,
+    head: &SaveId,
+) -> Result<(u64, u64), RemoteError> {
+    let incoming = Incoming::start(store)?;
+    let local = incoming.saves()?;
+    let reader = RemoteSaves::downloading(remote, index, &local, &incoming);
+    let usage = usage_of(&reader, store, head)?;
+    reader.fetch(&incoming, &mut usage.saves().into_iter())?;
+    incoming.keep_only(&usage)?;
+    let downloaded = reader.downloaded();
+    incoming.publish(head)?;
+    Ok(downloaded)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PackStatus {
-    /// Downloaded and verified by `download_to`.
-    Ready,
-    /// Failed download verification; noted once and skipped thereafter.
-    Damaged,
-}
-
-#[cfg(test)]
-#[derive(Clone, Debug, Default)]
-struct IncomingProbe {
-    evictions: usize,
-    incoming_after_eviction: Vec<u64>,
-    peak_combined_bytes: u64,
-    installed_bytes: u64,
-    files_before_clear: usize,
-    bytes_before_clear: u64,
-}
-
-#[cfg(test)]
-#[derive(Clone, Debug, Default)]
-struct PushWalkProbe {
-    took_origin_repair: bool,
-    walked_generations: Vec<u64>,
+/// What the save `head`, which may be only in the remote, needs.
+fn usage_of(reader: &RemoteSaves<'_>, store: &Store, head: &SaveId) -> std::io::Result<Usage> {
+    let record = reader.record_bytes(head)?;
+    let (saved, files) = Saved::load(reader, store.saves().store_id(), *head, &record)?;
+    Usage::of(reader, &saved, &files)
 }
 
 #[cfg(test)]
@@ -2564,13 +2212,7 @@ type PushTestHook = Box<dyn FnOnce() + Send>;
 
 #[cfg(test)]
 std::thread_local! {
-    static TEST_PACK_HANDLE_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-    static TEST_PEAK_PACK_HANDLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static TEST_PACK_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TEST_FREE_BYTES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-    static TEST_INCOMING_PROBE: std::cell::RefCell<Option<IncomingProbe>> = const { std::cell::RefCell::new(None) };
-    static TEST_PUSH_WALK_PROBE: std::cell::RefCell<Option<PushWalkProbe>> = const { std::cell::RefCell::new(None) };
-    static TEST_PLAN_OBJECT_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TEST_BEFORE_PRE_PUBLISH_HOOK: std::cell::RefCell<Option<PushTestHook>> = const { std::cell::RefCell::new(None) };
     static TEST_AFTER_PUBLISH_BEFORE_CONFIRM_HOOK: std::cell::RefCell<Option<PushTestHook>> = const { std::cell::RefCell::new(None) };
 }
@@ -2602,65 +2244,6 @@ fn fire_after_publish_before_confirm_hook() {
 }
 
 #[cfg(test)]
-struct PushWalkProbeGuard {
-    previous: Option<PushWalkProbe>,
-}
-
-#[cfg(test)]
-impl PushWalkProbeGuard {
-    fn new() -> Self {
-        let previous =
-            TEST_PUSH_WALK_PROBE.with(|cell| cell.replace(Some(PushWalkProbe::default())));
-        Self { previous }
-    }
-
-    fn snapshot(&self) -> PushWalkProbe {
-        TEST_PUSH_WALK_PROBE.with(|cell| cell.borrow().clone().unwrap_or_default())
-    }
-}
-
-#[cfg(test)]
-impl Drop for PushWalkProbeGuard {
-    fn drop(&mut self) {
-        TEST_PUSH_WALK_PROBE.with(|cell| cell.replace(self.previous.take()));
-    }
-}
-
-#[cfg(test)]
-fn record_push_walk(took_origin_repair: bool, walk: &[GenerationInfo]) {
-    TEST_PUSH_WALK_PROBE.with(|cell| {
-        if let Some(probe) = cell.borrow_mut().as_mut() {
-            probe.took_origin_repair = took_origin_repair;
-            probe.walked_generations = walk.iter().map(|info| info.number).collect();
-        }
-    });
-}
-
-#[cfg(test)]
-struct PlanObjectChecksGuard {
-    previous: usize,
-}
-
-#[cfg(test)]
-impl PlanObjectChecksGuard {
-    fn new() -> Self {
-        let previous = TEST_PLAN_OBJECT_CHECKS.with(|cell| cell.replace(0));
-        Self { previous }
-    }
-
-    fn count(&self) -> usize {
-        TEST_PLAN_OBJECT_CHECKS.with(std::cell::Cell::get)
-    }
-}
-
-#[cfg(test)]
-impl Drop for PlanObjectChecksGuard {
-    fn drop(&mut self) {
-        TEST_PLAN_OBJECT_CHECKS.with(|cell| cell.set(self.previous));
-    }
-}
-
-#[cfg(test)]
 struct FreeBytesGuard {
     previous: Option<u64>,
 }
@@ -2680,588 +2263,12 @@ impl Drop for FreeBytesGuard {
     }
 }
 
-#[cfg(test)]
-struct IncomingProbeGuard {
-    previous: Option<IncomingProbe>,
-}
-
-#[cfg(test)]
-impl IncomingProbeGuard {
-    fn new() -> Self {
-        let previous =
-            TEST_INCOMING_PROBE.with(|cell| cell.replace(Some(IncomingProbe::default())));
-        Self { previous }
-    }
-
-    fn snapshot(&self) -> IncomingProbe {
-        TEST_INCOMING_PROBE.with(|cell| cell.borrow().clone().unwrap_or_default())
-    }
-}
-
-#[cfg(test)]
-impl Drop for IncomingProbeGuard {
-    fn drop(&mut self) {
-        TEST_INCOMING_PROBE.with(|cell| cell.replace(self.previous.take()));
-    }
-}
-
-#[cfg(test)]
-fn dir_usage(dir: &Path) -> (u64, usize) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return (0, 0);
-    };
-    let mut bytes = 0u64;
-    let mut files = 0usize;
-    for entry in entries.flatten() {
-        if let Ok(meta) = entry.metadata()
-            && meta.is_file()
-        {
-            bytes = bytes.saturating_add(meta.len());
-            files += 1;
-        }
-    }
-    (bytes, files)
-}
-
-#[cfg(test)]
-fn record_incoming_before_clear(dir: &Path) {
-    TEST_INCOMING_PROBE.with(|cell| {
-        if let Some(probe) = cell.borrow_mut().as_mut() {
-            let (bytes, files) = dir_usage(dir);
-            probe.bytes_before_clear = bytes;
-            probe.files_before_clear = files;
-        }
-    });
-}
-
 pub(crate) fn incoming_free_bytes(path: &Path) -> std::io::Result<u64> {
     #[cfg(test)]
     if let Some(bytes) = TEST_FREE_BYTES.with(std::cell::Cell::get) {
         return Ok(bytes);
     }
     crate::plain::free_space(path)
-}
-
-#[cfg(test)]
-struct PackHandleLimitGuard {
-    previous_limit: Option<usize>,
-    previous_peak: usize,
-    previous_opens: usize,
-}
-
-#[cfg(test)]
-impl PackHandleLimitGuard {
-    fn new(limit: usize) -> Self {
-        let previous_limit = TEST_PACK_HANDLE_LIMIT.with(|cell| cell.replace(Some(limit)));
-        let previous_peak = TEST_PEAK_PACK_HANDLES.with(|cell| cell.replace(0));
-        let previous_opens = TEST_PACK_OPENS.with(|cell| cell.replace(0));
-        Self {
-            previous_limit,
-            previous_peak,
-            previous_opens,
-        }
-    }
-
-    fn peak(&self) -> usize {
-        TEST_PEAK_PACK_HANDLES.with(std::cell::Cell::get)
-    }
-
-    fn opens(&self) -> usize {
-        TEST_PACK_OPENS.with(std::cell::Cell::get)
-    }
-}
-
-#[cfg(test)]
-impl Drop for PackHandleLimitGuard {
-    fn drop(&mut self) {
-        TEST_PACK_HANDLE_LIMIT.with(|cell| cell.set(self.previous_limit));
-        TEST_PEAK_PACK_HANDLES.with(|cell| cell.set(self.previous_peak));
-        TEST_PACK_OPENS.with(|cell| cell.set(self.previous_opens));
-    }
-}
-
-fn default_pack_handles() -> usize {
-    #[cfg(test)]
-    if let Some(limit) = TEST_PACK_HANDLE_LIMIT.with(std::cell::Cell::get) {
-        return limit;
-    }
-    PACK_HANDLES
-}
-
-/// Makes remote objects locally present, from downloaded packs.
-struct Fetcher<'a> {
-    remote: &'a Remote<'a>,
-    index: &'a RemoteIndex,
-    incoming: PathBuf,
-    damaged: PathBuf,
-    base: &'a Path,
-    pin: &'a NamespacePin,
-    /// Download status of each pack; files are opened on demand in `handles`.
-    packs: HashMap<usize, PackStatus>,
-    /// Bounded LRU cache of open pack handles (front = least recently used).
-    handles: VecDeque<(usize, File)>,
-    max_handles: usize,
-    /// Objects not yet locally present when the walk began.
-    missing: HashSet<ObjectRef>,
-    /// Remaining missing objects per pack; when a pack reaches zero, its handle
-    /// is closed and its `incoming/` file is deleted.
-    remaining: Vec<usize>,
-    /// Missing objects per pack immediately after `plan_wanted`.
-    initial_remaining: Vec<usize>,
-    /// Packs skipped during `plan_wanted` because the side cache marked them
-    /// already present or orphan.
-    skipped: Vec<bool>,
-    /// Packs that were prefetched and verified intact.
-    prefetched: Vec<bool>,
-    /// Packs whose download failed integrity verification.
-    damaged_on_download: Vec<bool>,
-    /// Packs downloaded lazily in `ensure()` rather than prefetched.
-    lazily_downloaded: HashSet<usize>,
-    /// Number of objects installed from each pack during this pull/bootstrap.
-    installed_from_pack: Vec<usize>,
-    #[cfg(test)]
-    peak_handles: usize,
-    #[cfg(test)]
-    installed_bytes: u64,
-    installed: usize,
-    downloaded: usize,
-    downloaded_bytes: u64,
-}
-
-impl<'a> Fetcher<'a> {
-    fn new(
-        remote: &'a Remote<'a>,
-        index: &'a RemoteIndex,
-        incoming: PathBuf,
-        damaged: PathBuf,
-        base: &'a Path,
-        pin: &'a NamespacePin,
-    ) -> Self {
-        Self::with_handle_limit(
-            remote,
-            index,
-            incoming,
-            damaged,
-            base,
-            pin,
-            default_pack_handles(),
-        )
-    }
-
-    fn with_handle_limit(
-        remote: &'a Remote<'a>,
-        index: &'a RemoteIndex,
-        incoming: PathBuf,
-        damaged: PathBuf,
-        base: &'a Path,
-        pin: &'a NamespacePin,
-        max_handles: usize,
-    ) -> Self {
-        let max_handles = max_handles.max(1);
-        Self {
-            remote,
-            index,
-            incoming,
-            damaged,
-            base,
-            pin,
-            packs: HashMap::new(),
-            handles: VecDeque::with_capacity(max_handles),
-            max_handles,
-            missing: HashSet::new(),
-            remaining: vec![0; index.packs.len()],
-            initial_remaining: vec![0; index.packs.len()],
-            skipped: vec![false; index.packs.len()],
-            prefetched: vec![false; index.packs.len()],
-            damaged_on_download: vec![false; index.packs.len()],
-            lazily_downloaded: HashSet::new(),
-            installed_from_pack: vec![0; index.packs.len()],
-            #[cfg(test)]
-            peak_handles: 0,
-            #[cfg(test)]
-            installed_bytes: 0,
-            installed: 0,
-            downloaded: 0,
-            downloaded_bytes: 0,
-        }
-    }
-
-    /// Counts each non-skipped pack's not-yet-present entries and returns the
-    /// indices of packs that hold at least one missing object.
-    fn plan_wanted(
-        &mut self,
-        check_existing: bool,
-        skip_packs: &PackCache,
-    ) -> Result<Vec<usize>, RemoteError> {
-        self.missing.clear();
-        self.remaining.fill(0);
-        self.initial_remaining.fill(0);
-        self.skipped.fill(false);
-        let mut checked_present = HashSet::new();
-        for (pack, remote_pack) in self.index.packs.iter().enumerate() {
-            let name = &remote_pack.file.name;
-            if check_existing
-                && (skip_packs.present_packs.contains(name)
-                    || skip_packs.orphan_packs.contains(name))
-            {
-                self.skipped[pack] = true;
-                continue;
-            }
-            for entry in &remote_pack.entries {
-                let reference = entry.reference;
-                let is_missing = if self.missing.contains(&reference) {
-                    true
-                } else if !check_existing {
-                    self.missing.insert(reference);
-                    true
-                } else if checked_present.contains(&reference) {
-                    false
-                } else {
-                    #[cfg(test)]
-                    TEST_PLAN_OBJECT_CHECKS.with(|count| count.set(count.get() + 1));
-                    if replica::object_exists(self.base, self.pin, &reference)? {
-                        checked_present.insert(reference);
-                        false
-                    } else {
-                        self.missing.insert(reference);
-                        true
-                    }
-                };
-                if is_missing {
-                    self.remaining[pack] += 1;
-                }
-            }
-        }
-        self.initial_remaining.copy_from_slice(&self.remaining);
-        Ok((0..self.index.packs.len())
-            .filter(|&pack| self.remaining[pack] > 0)
-            .collect())
-    }
-
-    fn path(&self, pack: usize) -> PathBuf {
-        incoming_pack_path(&self.incoming, &self.index.packs[pack].file.id)
-    }
-
-    /// Bytes still to transfer into `incoming/` for `packs`, subtracting any
-    /// partial or complete files already present on disk from an earlier run.
-    fn needed_download_bytes(&self, packs: &[usize]) -> u64 {
-        let mut needed = 0u64;
-        for &pack in packs {
-            let size = self.index.packs[pack].file.size().unwrap_or(0);
-            let on_disk = match std::fs::metadata(self.path(pack)) {
-                Ok(meta) if meta.is_file() && meta.len() <= size => meta.len(),
-                _ => 0,
-            };
-            needed = needed.saturating_add(size - on_disk);
-        }
-        needed
-    }
-
-    /// Refuses early before downloading when `incoming/` lacks space for the
-    /// remaining bytes of `packs` plus [`INCOMING_FREE_RESERVE`].
-    fn check_free_space(&self, packs: &[usize]) -> Result<(), RemoteError> {
-        let needed = self.needed_download_bytes(packs);
-        if needed == 0 {
-            return Ok(());
-        }
-        let Ok(free) = incoming_free_bytes(&self.incoming) else {
-            return Ok(());
-        };
-        let required = needed.saturating_add(INCOMING_FREE_RESERVE);
-        if free < required {
-            return Err(RemoteError::Local(format!(
-                "not enough free space in {} to download {} pack(s): need {required} bytes ({needed} bytes remaining plus {INCOMING_FREE_RESERVE} bytes reserve), only {free} bytes available; free space and retry",
-                self.incoming.display(),
-                packs.len(),
-            )));
-        }
-        Ok(())
-    }
-
-    fn download(&self, pack: usize) -> Result<(), RemoteError> {
-        self.remote
-            .provider
-            .download_to(&self.index.packs[pack].file, &self.path(pack))
-    }
-
-    /// Closes any cached handle for `pack` and deletes its `incoming/` file.
-    /// Removes a ready pack from `self.packs` so an unexpected later repair
-    /// (e.g. a torn local object) can re-download it cleanly on demand.
-    fn evict_pack(&mut self, pack: usize) -> Result<(), RemoteError> {
-        if self.packs.get(&pack) != Some(&PackStatus::Ready) {
-            return Ok(());
-        }
-        if let Some(pos) = self.handles.iter().position(|(id, _)| *id == pack) {
-            self.handles.remove(pos);
-        }
-        self.packs.remove(&pack);
-        let path = self.path(pack);
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        #[cfg(test)]
-        TEST_INCOMING_PROBE.with(|cell| {
-            if let Some(probe) = cell.borrow_mut().as_mut() {
-                probe.evictions += 1;
-                probe
-                    .incoming_after_eviction
-                    .push(dir_usage(&self.incoming).0);
-            }
-        });
-        Ok(())
-    }
-
-    /// Records that `reference` is now installed locally, decrementing every
-    /// pack that held it and evicting any pack with no remaining needed entries.
-    fn note_installed(
-        &mut self,
-        reference: &ObjectRef,
-        used_pack: usize,
-    ) -> Result<(), RemoteError> {
-        if self.missing.remove(reference)
-            && let Some(locations) = self.index.locations.get(reference)
-        {
-            for &(pack, _) in locations {
-                self.remaining[pack] = self.remaining[pack].saturating_sub(1);
-                if self.remaining[pack] == 0 && !self.lazily_downloaded.contains(&pack) {
-                    self.evict_pack(pack)?;
-                }
-            }
-        } else if self.remaining[used_pack] == 0 && !self.lazily_downloaded.contains(&used_pack) {
-            self.evict_pack(used_pack)?;
-        }
-        Ok(())
-    }
-
-    fn release_handles(&mut self) {
-        self.handles.clear();
-    }
-
-    #[cfg(test)]
-    fn record_peak_combined(&self) {
-        TEST_INCOMING_PROBE.with(|cell| {
-            if let Some(probe) = cell.borrow_mut().as_mut() {
-                let combined = dir_usage(&self.incoming)
-                    .0
-                    .saturating_add(self.installed_bytes);
-                probe.installed_bytes = self.installed_bytes;
-                probe.peak_combined_bytes = probe.peak_combined_bytes.max(combined);
-            }
-        });
-    }
-
-    fn opened(
-        &mut self,
-        pack: usize,
-        result: Result<(), RemoteError>,
-        from_prefetch: bool,
-    ) -> Result<(), RemoteError> {
-        let status = match result {
-            Ok(()) => {
-                self.downloaded += 1;
-                self.downloaded_bytes += self.index.packs[pack].file.size().unwrap_or(0);
-                if from_prefetch {
-                    self.prefetched[pack] = true;
-                }
-                PackStatus::Ready
-            }
-            Err(RemoteError::Integrity(message)) => {
-                self.remote.note(&format!("warning: {message}"));
-                self.damaged_on_download[pack] = true;
-                PackStatus::Damaged
-            }
-            Err(error) => return Err(error),
-        };
-        self.packs.insert(pack, status);
-        Ok(())
-    }
-
-    /// Returns a handle to a downloaded pack, opening it on demand and
-    /// evicting the least recently used handle before opening when full.
-    fn handle(&mut self, pack: usize) -> Result<&File, RemoteError> {
-        if let Some(pos) = self.handles.iter().position(|(id, _)| *id == pack) {
-            if pos + 1 != self.handles.len() {
-                let entry = self.handles.remove(pos).expect("position in bounds");
-                self.handles.push_back(entry);
-            }
-            return Ok(&self.handles.back().expect("cache non-empty").1);
-        }
-        while self.handles.len() >= self.max_handles {
-            self.handles.pop_front();
-        }
-        let file = File::open(self.path(pack))?;
-        self.handles.push_back((pack, file));
-        #[cfg(test)]
-        {
-            self.peak_handles = self.peak_handles.max(self.handles.len());
-            TEST_PEAK_PACK_HANDLES.with(|peak| peak.set(peak.get().max(self.peak_handles)));
-            TEST_PACK_OPENS.with(|opens| opens.set(opens.get() + 1));
-        }
-        Ok(&self.handles.back().expect("just pushed").1)
-    }
-
-    /// Downloads packs in parallel; a pack failing verification is skipped
-    /// and its objects are taken from other packs.
-    fn prefetch(&mut self, packs: &[usize]) -> Result<(), RemoteError> {
-        if packs.is_empty() {
-            return Ok(());
-        }
-        self.check_free_space(packs)?;
-        self.remote
-            .note(&format!("downloading {} pack(s)", packs.len()));
-        let results = parallel_map(packs, DOWNLOAD_PARALLELISM, &|&pack| self.download(pack));
-        first_fatal(&results)?;
-        for (&pack, result) in packs.iter().zip(results) {
-            if let Some(result) = result {
-                self.opened(pack, result, true)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn ensure(&mut self, reference: ObjectRef) -> Result<(), RemoteError> {
-        if replica::object_exists(self.base, self.pin, &reference)?
-            && !self.remove_damaged(&reference)?
-        {
-            return Ok(());
-        }
-        let locations = self.index.locations.get(&reference).ok_or_else(|| {
-            RemoteError::NotFound(format!(
-                "the remote closure is incomplete: object {} is in no intact pack",
-                hex(reference.id())
-            ))
-        })?;
-        // Prefer packs already downloaded in incoming/ so a duplicated object
-        // never triggers a lazy download of a skipped pack unnecessarily.
-        let mut already_ready_packs = Vec::new();
-        for &(pack, slot) in locations {
-            if self.packs.get(&pack) != Some(&PackStatus::Ready) {
-                continue;
-            }
-            if !already_ready_packs.contains(&pack) {
-                already_ready_packs.push(pack);
-            }
-            if self.try_install_from_pack(reference, pack, slot)? {
-                return Ok(());
-            }
-        }
-        for &(pack, slot) in locations {
-            if already_ready_packs.contains(&pack) {
-                continue;
-            }
-            if !self.packs.contains_key(&pack) {
-                self.check_free_space(&[pack])?;
-                let result = self.download(pack);
-                self.opened(pack, result, false)?;
-                self.lazily_downloaded.insert(pack);
-            }
-            if self.packs.get(&pack) != Some(&PackStatus::Ready) {
-                continue;
-            }
-            if self.try_install_from_pack(reference, pack, slot)? {
-                return Ok(());
-            }
-        }
-        Err(RemoteError::Integrity(format!(
-            "no intact remote copy of object {} exists",
-            hex(reference.id())
-        )))
-    }
-
-    fn try_install_from_pack(
-        &mut self,
-        reference: ObjectRef,
-        pack: usize,
-        slot: usize,
-    ) -> Result<bool, RemoteError> {
-        let entry = &self.index.packs[pack].entries[slot];
-        let mut bytes = vec![0u8; entry.len as usize];
-        self.handle(pack)?.read_exact_at(&mut bytes, entry.offset)?;
-        if replica::ciphertext_digest(&bytes) != *reference.digest() {
-            self.remote.note(&format!(
-                "warning: pack {} holds a damaged copy of object {}",
-                self.index.packs[pack].file.name,
-                hex(reference.id())
-            ));
-            return Ok(false);
-        }
-        if replica::install_ciphertext(self.base, self.pin, &reference, &bytes)? {
-            self.installed += 1;
-            self.installed_from_pack[pack] += 1;
-            #[cfg(test)]
-            {
-                self.installed_bytes += bytes.len() as u64;
-                self.record_peak_combined();
-            }
-        }
-        self.note_installed(&reference, pack)?;
-        Ok(true)
-    }
-
-    /// Computes the updated `PackCache` after a successful pull or bootstrap,
-    /// pruning any pack name that is no longer listed intact in `self.index`.
-    fn updated_pack_cache(&self, previous: &PackCache) -> PackCache {
-        let mut next = PackCache::default();
-        next.compensated_damaged = previous.compensated_damaged.clone();
-        for (pack, remote_pack) in self.index.packs.iter().enumerate() {
-            let name = &remote_pack.file.name;
-            if self.damaged_on_download[pack] || self.lazily_downloaded.contains(&pack) {
-                continue;
-            }
-            if self.skipped[pack] {
-                if previous.present_packs.contains(name) {
-                    next.orphan_packs.remove(name);
-                    next.present_packs.insert(name.clone());
-                } else if previous.orphan_packs.contains(name) && !next.present_packs.contains(name)
-                {
-                    next.orphan_packs.insert(name.clone());
-                }
-                continue;
-            }
-            if self.remaining[pack] == 0 {
-                next.orphan_packs.remove(name);
-                next.present_packs.insert(name.clone());
-            } else if self.prefetched[pack]
-                && self.installed_from_pack[pack] == 0
-                && self.remaining[pack] == self.initial_remaining[pack]
-                && !next.present_packs.contains(name)
-            {
-                next.orphan_packs.insert(name.clone());
-            }
-        }
-        next
-    }
-
-    /// Removes a local copy of `reference` whose bytes miss its authenticated
-    /// digest, as a crash between an install and its barrier can leave it,
-    /// after keeping those bytes as evidence. Whether it was removed.
-    fn remove_damaged(&self, reference: &ObjectRef) -> Result<bool, RemoteError> {
-        let name = hex(reference.id());
-        let mut kept = None;
-        let removed =
-            replica::remove_damaged_object(self.base, self.pin, reference, &mut |bytes| {
-                ensure_private_dir(&self.damaged)?;
-                let stamp = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos();
-                let path = self.damaged.join(format!("{name}.{stamp}.z2"));
-                write_private_file(&path, bytes)?;
-                kept = Some((path, bytes.len()));
-                Ok(())
-            })?;
-        if removed && let Some((path, len)) = kept {
-            telemetry::counter("remote.damaged_objects_replaced", 1);
-            self.remote.note(&format!(
-                "warning: local object {name} was damaged; kept its {len} bytes at {} and \
-                 installing the authenticated copy",
-                path.display()
-            ));
-        }
-        Ok(removed)
-    }
 }
 
 /// Whether `base` holds a bootstrap pull to finish.
@@ -3296,19 +2303,9 @@ pub(crate) fn remote_key(remote: &Remote<'_>) -> Result<RemoteKey, RemoteError> 
     })
 }
 
-/// The exact bytes of the head's root record.
-fn head_bytes(remote: &Remote<'_>, head: &RemoteHead) -> Result<Vec<u8>, RemoteError> {
-    match &head.bytes {
-        Some(bytes) => Ok(bytes.clone()),
-        None => remote
-            .provider
-            .download_bytes(&head.record, MAX_ROOT_RECORD),
-    }
-}
-
-/// Fills the empty directory `base` with a complete replica of the remote
-/// head. A pending marker makes an interrupted bootstrap resumable and keeps
-/// the half-filled directory from being mounted.
+/// Fills the empty directory `base` with a complete copy of the remote store.
+/// A marker file keeps the half-filled directory from being mounted, and lets
+/// the next attempt finish it.
 pub(crate) fn bootstrap(
     remote: &Remote<'_>,
     base: &Path,
@@ -3332,43 +2329,38 @@ fn bootstrap_unrecorded(
     state: &mut RemoteState,
 ) -> Result<PullReport, RemoteError> {
     let layout = &remote_key.layout;
-    let kdf_bytes = remote_key.bytes.as_slice();
     remember_layout(state, Some(layout))?;
     state.record.key = Some(remote_key.record.reference());
     state.record.pending_key = None;
     state.save()?;
     let pending = base.join(PULL_PENDING_FILE);
     let resuming = entry_exists(&pending)?;
-    if resuming && let Some(root) = replica::read_root_bytes(base)? {
-        // The root was published just before an interruption.
-        replica::prepare_bootstrap(base, kdf_bytes)?;
-        let pin = NamespacePin::capture(base)?;
-        let objects = Objects {
-            base_path: base,
-            key,
-            pin: &pin,
-        };
-        let head = replica::finish_bootstrap(objects, &root)?;
+    let open = || -> Result<Store, RemoteError> {
+        crate::crypto::install_key_file(base, &remote_key.bytes).map_err(RemoteError::Local)?;
+        Store::create_directories(base)?;
+        let store = Store::open(base, key)?;
+        store.finish_download()?;
+        Ok(store)
+    };
+    if resuming && let Some(head) = open()?.saves().list()?.saves.last() {
+        // The download was complete before the interruption.
         finish_pending(base, &pending)?;
-        state.clear_incoming()?;
-        state.clear_pack_cache()?;
         return Ok(PullReport {
             outcome: PullOutcome::Bootstrapped,
-            number: head.number(),
+            number: head.number,
             ..PullReport::default()
         });
     }
-    let roots = remote.provider.list(&layout.roots)?;
     let found = remote_head(
         remote,
         layout,
-        roots,
+        remote.provider.list(&layout.roots)?,
         key,
         &[],
         Some(|message| RemoteError::Auth(format!("{message}; check the passphrase"))),
     )?
     .head
-    .ok_or_else(|| RemoteError::NotFound("the remote holds no generation yet".to_string()))?;
+    .ok_or_else(|| RemoteError::NoStore("the remote holds no save yet".to_string()))?;
     refuse_forks(&found)?;
     if !resuming {
         if std::fs::read_dir(base)?.next().is_some() {
@@ -3376,7 +2368,6 @@ fn bootstrap_unrecorded(
                 "{display} is not empty; a first pull needs an empty directory"
             )));
         }
-        state.clear_pack_cache()?;
         let mut marker = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -3388,74 +2379,19 @@ fn bootstrap_unrecorded(
         marker.sync_all()?;
         File::open(base)?.sync_all()?;
     }
-    replica::prepare_bootstrap(base, kdf_bytes)?;
-    let pin = NamespacePin::capture(base)?;
+    let store = open()?;
     let index = remote_index(remote, remote.provider.list(&layout.packs)?, state, false)?;
-    let mut fetcher = Fetcher::new(
-        remote,
-        &index,
-        state.incoming_dir(),
-        state.damaged_dir(),
-        base,
-        &pin,
-    );
-    let empty_cache = PackCache::default();
-    let wanted = fetcher.plan_wanted(resuming, &empty_cache)?;
-    fetcher.prefetch(&wanted)?;
-    let objects = Objects {
-        base_path: base,
-        key,
-        pin: &pin,
-    };
-    let mut walker = ClosureWalker::new(objects);
-    let mut ensure =
-        |reference: ObjectRef, _bound: u64| fetcher.ensure(reference).map_err(std::io::Error::from);
-    let generations = match walker.chain(found.generation, ChainBase::Origin, &mut ensure)? {
-        ChainOutcome::Extends(generations) => generations,
-        ChainOutcome::Diverged => {
-            return Err(RemoteError::Integrity(
-                "the remote lineage does not reach its origin".to_string(),
-            ));
-        }
-    };
-    check_chain_head(&generations, &found)?;
-    for info in &generations {
-        walker.generation(info, &mut ensure)?;
-    }
-    drop(walker);
-    fetcher.release_handles();
-    replica::sync_installed(base, &pin)?;
-    let root = head_bytes(remote, &found)?;
-    let head = replica::finish_bootstrap(objects, &root)?;
-    if head.generation != found.generation {
-        return Err(RemoteError::Integrity(
-            "the published bootstrap root names another generation".to_string(),
-        ));
-    }
-    let report = PullReport {
-        outcome: PullOutcome::Bootstrapped,
-        number: head.number(),
-        previous: None,
-        generations: generations.len(),
-        objects: fetcher.installed,
-        packs: fetcher.downloaded,
-        bytes: fetcher.downloaded_bytes,
-        key: KeyStatus::Agreed,
-    };
+    let (saves, bytes) = download(remote, &store, &index, &found.save)?;
     finish_pending(base, &pending)?;
-    #[cfg(test)]
-    record_incoming_before_clear(&state.incoming_dir());
-    state.clear_incoming()?;
-    record_synced(
-        state,
-        display,
-        head.number(),
-        &head.generation,
-        &found.record,
-    )?;
-    let next_cache = fetcher.updated_pack_cache(&empty_cache);
-    state.save_pack_cache(&next_cache)?;
-    Ok(report)
+    record_synced(state, display, &found.save, &found.record)?;
+    Ok(PullReport {
+        outcome: PullOutcome::Bootstrapped,
+        number: found.save.number,
+        previous: None,
+        saves,
+        bytes,
+        key: KeyStatus::Agreed,
+    })
 }
 
 fn finish_pending(base: &Path, pending: &Path) -> Result<(), RemoteError> {
@@ -3500,9 +2436,9 @@ pub(crate) fn status(
     local: &LocalStore<'_>,
     state: &mut RemoteState,
 ) -> Result<StatusReport, RemoteError> {
-    let head = local.head()?.state;
+    let head = local.state()?;
     let mut report = StatusReport {
-        local: head.number(),
+        local: head.saved.save.number,
         remote: None,
         relation: Relation::NoRemoteStore,
         packs: 0,
@@ -3531,54 +2467,41 @@ pub(crate) fn status(
     report.packs = index.packs.len();
     report.pack_bytes = index.bytes;
     report.damaged = index.damaged.len();
-    let roots = remote_head(
-        remote,
-        &layout,
-        roots,
-        local.key,
-        &known_records(remote, &layout, &state.record)?,
-        None,
-    )?;
-    report.damaged_roots = roots.damaged.len();
-    let Some(found) = roots.head else {
+    let known = known_records(remote, &layout, &state.record)?;
+    let newest = remote_head(remote, &layout, roots.clone(), local.key, &known, None)?;
+    report.damaged_roots = newest.damaged.len();
+    let Some(found) = newest.head else {
         report.relation = Relation::RemoteEmpty;
         return Ok(report);
     };
-    report.remote = Some(found.number);
-    report.relation = relate(local, &head, &found)?;
+    report.remote = Some(found.save.number);
+    report.relation = relate(remote, &roots, local, state, &head.saved, &found, &known)?;
     Ok(report)
 }
 
 fn relate(
+    remote: &Remote<'_>,
+    roots: &[RemoteFile],
     local: &LocalStore<'_>,
-    head: &CommitState,
+    state: &RemoteState,
+    head: &Saved,
     found: &RemoteHead,
+    known: &[KnownRecord],
 ) -> Result<Relation, RemoteError> {
+    match refuse_unresolved_fork(remote, roots, local, state, head, known) {
+        Err(RemoteError::Diverged(_)) => return Ok(Relation::Forked),
+        other => other?,
+    }
     Ok(if found.rivals > 0 {
         Relation::Forked
-    } else if found.generation == head.generation {
+    } else if found.save == head.save {
         Relation::Equal
-    } else if found.number > head.number() {
+    } else if found.save.number > head.save.number {
         Relation::RemoteAhead
+    } else if head.history(local.store.saves()).includes(&found.save)? {
+        Relation::LocalAhead
     } else {
-        match ClosureWalker::new(local.objects()).chain(
-            head.generation,
-            ChainBase::Ancestor {
-                number: found.number,
-                reference: found.generation,
-            },
-            &mut |_, _| Ok(()),
-        ) {
-            Ok(ChainOutcome::Extends(_)) => Relation::LocalAhead,
-            Ok(ChainOutcome::Diverged) => Relation::Diverged,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(RemoteError::Local(format!(
-                    "local history between remote generation {} and local origin checkpoint was compacted; restore the GC quarantine or sync from a replica holding that range",
-                    found.number
-                )));
-            }
-            Err(error) => return Err(error.into()),
-        }
+        Relation::Diverged
     })
 }
 
@@ -3598,11 +2521,11 @@ pub(crate) fn watch(
     local: &LocalStore<'_>,
     state: &mut RemoteState,
 ) -> Result<Watch, RemoteError> {
-    let head = local.head()?.state;
+    let head = local.state()?;
     let mut watch = Watch {
         relation: Relation::NoRemoteStore,
         remote: None,
-        local: head.number(),
+        local: head.saved.save.number,
         key: KeyStatus::Agreed,
     };
     let Some(Snapshot {
@@ -3619,39 +2542,31 @@ pub(crate) fn watch(
         return Ok(watch);
     }
     watch.key = keys::sync_key(remote, local, state, &folder_listing, false)?;
-    let Some(found) = remote_head(
-        remote,
-        &layout,
-        roots,
-        local.key,
-        &known_records(remote, &layout, &state.record)?,
-        None,
-    )?
-    .head
-    else {
+    let known = known_records(remote, &layout, &state.record)?;
+    let found = remote_head(remote, &layout, roots.clone(), local.key, &known, None)?.head;
+    let Some(found) = found else {
         watch.relation = Relation::RemoteEmpty;
         return Ok(watch);
     };
-    watch.remote = Some(found.number);
-    watch.relation = relate(local, &head, &found)?;
+    watch.remote = Some(found.save.number);
+    watch.relation = relate(remote, &roots, local, state, &head.saved, &found, &known)?;
     Ok(watch)
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct VerifyReport {
     pub(crate) number: Option<u64>,
-    pub(crate) generations: usize,
-    pub(crate) objects: usize,
+    /// How many saves the newest one needs, itself included.
+    pub(crate) saves: usize,
     pub(crate) packs: usize,
     pub(crate) bytes: u64,
     /// Every finding; an empty list means the remote verified completely.
     pub(crate) problems: Vec<String>,
 }
 
-/// Audits the remote: layout, root records, fresh pack headers and, through
-/// the local replica, that every object of the remote head's closure is in
-/// an intact pack. `full` downloads every pack and checks each object's
-/// digest.
+/// Audits the remote: layout, root records, fresh pack headers, and that every
+/// save that the newest one needs is in an intact pack. `full` also downloads
+/// and decrypts all packs, without keeping them.
 pub(crate) fn verify(
     remote: &Remote<'_>,
     local: &LocalStore<'_>,
@@ -3732,70 +2647,41 @@ pub(crate) fn verify(
         report.problems.push(format!("pack {name} is damaged"));
     }
     if let Some(found) = &found {
-        report.number = Some(found.number);
+        let number = found.save.number;
+        report.number = Some(number);
         if found.rivals > 0 {
             report.problems.push(format!(
-                "{} different generations are published as number {}",
+                "{} different saves are published as number {number}",
                 found.rivals + 1,
-                found.number
             ));
         }
-        if replica::object_exists(local.base, local.pin, &found.generation)? {
-            let mut walker = ClosureWalker::new(local.objects());
-            let mut missing = 0usize;
-            let mut seen = HashSet::new();
-            let mut check = |reference: ObjectRef, _bound: u64| -> std::io::Result<()> {
-                if seen.insert(reference) && !index.contains(&reference) {
-                    missing += 1;
+        let reader = RemoteSaves::new(remote, &index, local.store.saves());
+        match usage_of(&reader, local.store, &found.save).map_err(RemoteError::from) {
+            Ok(usage) => {
+                let saves = usage.saves();
+                let missing = saves.iter().filter(|save| !index.contains(save)).count();
+                report.saves = saves.len();
+                if missing > 0 {
+                    report.problems.push(format!(
+                        "no intact pack holds {missing} of the {} saves that save {number} needs",
+                        saves.len()
+                    ));
                 }
-                Ok(())
-            };
-            let ChainOutcome::Extends(generations) =
-                walker.chain(found.generation, ChainBase::Origin, &mut check)?
-            else {
-                return Err(RemoteError::Integrity(
-                    "the remote lineage does not reach its origin".to_string(),
-                ));
-            };
-            check_chain_head(&generations, found)?;
-            for info in &generations {
-                walker.generation(info, &mut check)?;
             }
-            report.generations = generations.len();
-            report.objects = seen.len();
-            if missing > 0 {
-                report.problems.push(format!(
-                    "{missing} objects of generation {} are in no intact pack",
-                    found.number
-                ));
-            }
-        } else {
-            report.problems.push(format!(
-                "the local replica lacks remote generation {}; pull to verify its closure",
-                found.number
-            ));
+            Err(
+                error @ (RemoteError::Integrity(_)
+                | RemoteError::NotFound(_)
+                | RemoteError::Local(_)),
+            ) => report
+                .problems
+                .push(format!("save {number} cannot be read completely: {error}")),
+            Err(error) => return Err(error),
         }
     }
     if full {
-        let incoming = state.incoming_dir();
-        // The state lock excludes other audits. Reap only our interrupted
-        // scratch files, never the resumable .zpk files next to them.
-        for entry in std::fs::read_dir(&incoming)? {
-            let entry = entry?;
-            if entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.strip_prefix(VERIFY_PREFIX))
-                .and_then(unhex::<16>)
-                .is_some()
-                && entry.file_type()?.is_file()
-            {
-                std::fs::remove_file(entry.path())?;
-            }
-        }
-        let packs: Vec<&RemotePack> = index.packs.iter().collect();
-        let results = parallel_map(&packs, DOWNLOAD_PARALLELISM, &|pack| {
-            verify_pack(remote.provider, pack, &incoming)
+        let keys = KeySource::new(local.key);
+        let results = parallel_map(&index.packs, DOWNLOAD_PARALLELISM, &|pack| {
+            verify_pack(remote.provider, &keys, pack)
         });
         first_fatal(&results)?;
         for result in results.into_iter().flatten() {
@@ -3808,60 +2694,62 @@ pub(crate) fn verify(
     Ok(report)
 }
 
-/// Flat local scratch filename under `incoming/` for one remote pack id.
-/// Preserves `<id>.zpk` for flat Drive ids and hashes path-style provider ids
-/// (such as `disk:/...`) so slashes never become local subdirectories.
-pub(crate) fn incoming_pack_path(incoming: &Path, file_id: &str) -> PathBuf {
-    if valid_gdrive_id(file_id) {
-        incoming.join(format!("{file_id}.zpk"))
-    } else {
-        use sha2::{Digest, Sha256};
-        let digest = Sha256::digest(file_id.as_bytes());
-        incoming.join(format!("{}.zpk", hex(&digest[..16])))
+/// Counts and hashes what is read.
+struct Hashed<R> {
+    stream: R,
+    digest: md5::Md5,
+    read: u64,
+}
+
+impl<R: Read> Read for Hashed<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.stream.read(buffer)?;
+        self.digest.update(&buffer[..read]);
+        self.read += read as u64;
+        Ok(read)
     }
 }
 
-const VERIFY_PREFIX: &str = ".verify-";
+impl<R: Read> Hashed<R> {
+    fn skip_to(&mut self, end: u64) -> std::io::Result<()> {
+        let skipped = end.saturating_sub(self.read);
+        std::io::copy(&mut self.by_ref().take(skipped), &mut std::io::sink()).map(drop)
+    }
+}
 
-/// Downloads one pack, checks every entry's digest, and deletes the copy.
+/// Reads and decrypts a whole pack. Returns what is wrong with it.
 fn verify_pack(
     provider: &dyn RemoteProvider,
+    keys: &KeySource,
     pack: &RemotePack,
-    incoming: &Path,
 ) -> Result<Vec<String>, RemoteError> {
-    // Both providers resume from an existing file. Never audit a prior
-    // download or consume the prefix saved by an interrupted pull.
-    let mut nonce = [0; 16];
-    crate::crypto::fill_random(&mut nonce);
-    let path = incoming.join(format!("{VERIFY_PREFIX}{}", hex(&nonce)));
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)?;
-    let result = (|| -> Result<Vec<String>, RemoteError> {
-        provider.download_to(&pack.file, &path)?;
-        let file = File::open(&path)?;
-        let mut problems = Vec::new();
-        for entry in &pack.entries {
-            let mut bytes = vec![0u8; entry.len as usize];
-            file.read_exact_at(&mut bytes, entry.offset)?;
-            if replica::ciphertext_digest(&bytes) != *entry.reference.digest() {
-                problems.push(format!(
-                    "pack {} holds a damaged copy of object {}",
-                    pack.file.name,
-                    hex(entry.reference.id())
-                ));
-            }
+    let name = &pack.file.name;
+    let mut problems = Vec::new();
+    let Some((md5, size)) = parse_pack_name(name) else {
+        return Ok(problems);
+    };
+    let mut stream = Hashed {
+        stream: RangeReader::new(provider, &pack.file.id, 0, size),
+        digest: md5::Md5::new(),
+        read: 0,
+    };
+    for entry in &pack.entries {
+        stream.skip_to(entry.offset)?;
+        let mut read = |_, buffer: &mut [u8]| stream.read_exact(buffer);
+        if !copy_checked(keys, &entry.save, entry.len, &mut read, &mut |_| Ok(()))? {
+            problems.push(format!(
+                "pack {name} holds a damaged copy of save {}",
+                entry.save
+            ));
         }
-        Ok(problems)
-    })();
-    match std::fs::remove_file(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
     }
-    result
+    stream.skip_to(size)?;
+    if problems.is_empty() && stream.digest.finalize()[..] != md5 {
+        problems.push(format!(
+            "the content of pack {name} does not match its name"
+        ));
+    }
+    Ok(problems)
 }
 
 #[cfg(test)]

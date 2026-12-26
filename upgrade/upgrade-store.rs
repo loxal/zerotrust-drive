@@ -2,18 +2,21 @@
 ---cargo
 [package]
 name = "upgrade-store"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 publish = false
 
 [dependencies]
+aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "zeroize"] }
 argon2 = { version = "=0.6.0", default-features = false, features = ["alloc"] }
 blake2 = "=0.11.0"
 chacha20poly1305 = "=0.11.0"
 getrandom = "=0.4.4"
+hkdf = "=0.13.0"
 libc = "=0.2.192"
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
+sha2 = "=0.11.3"
 
 [profile.dev]
 opt-level = 3
@@ -24,29 +27,31 @@ opt-level = 3
 ---
 // SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
 
-//! Upgrades an encrypted zerotrust-drive store of format 0, 1 or 2 to
-//! format 3, which zerotrust-drive 0.28.0 and later use.
+//! Upgrades an encrypted zerotrust-drive store of format 0, 1, 2 or 3 to
+//! format 4, which zerotrust-drive 0.30.0 and later use.
 //!
 //!   cargo +nightly-2026-10-08 -Zscript upgrade-store.rs -- [--dry-run] STORE
 //!   cargo +nightly-2026-10-08 -Zscript test --manifest-path upgrade-store.rs
 //!
 //! The old store is only read. The new one is built beside it, read back and
 //! compared with the old one, and then takes its place in one atomic step.
-//! The old store stays next to it as `STORE.v2-backup` (or `.v0-`, `.v1-`)
-//! until you delete it. The script can be stopped at any time and run again.
+//! The old store stays next to it as `STORE.v3-backup` (or `.v0-`, `.v1-`,
+//! `.v2-`) until you delete it. The script can be stopped at any time and run again.
 //!
 //! The passphrase comes from `ZEROTRUST_PASSPHRASE` or a prompt. Only the
-//! current files are upgraded; older generations stay in the backup.
+//! current files are upgraded; older states stay in the backup. All data is
+//! encrypted again with a new key, so the disk needs room for a second copy.
 //!
-//! `docs/store-format-v3.md` describes the format written here.
+//! `docs/store-format-v4.md` describes the format written here.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{CString, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -81,7 +86,7 @@ fn main() -> ExitCode {
 }
 
 const USAGE: &str = "\
-Upgrades an encrypted zerotrust-drive store of format 0, 1 or 2 to format 3.
+Upgrades an encrypted zerotrust-drive store of format 0, 1, 2 or 3 to format 4.
 
 Usage: upgrade-store.rs [OPTIONS] STORE
 
@@ -100,6 +105,8 @@ struct Options {
     store: PathBuf,
     dry_run: bool,
     accept: Accept,
+    /// Only tests change this.
+    save_bytes: u64,
 }
 
 /// What the user has looked at and wants upgraded as it is.
@@ -136,6 +143,7 @@ impl Options {
             store: store.ok_or("give the path of the store")?,
             dry_run,
             accept,
+            save_bytes: SAVE_BYTES,
         }))
     }
 }
@@ -200,24 +208,25 @@ fn upgrade(options: &Options, passphrase: impl FnOnce() -> Result<String>) -> Re
         old.entries.len() - files
     );
     for name in &old.unknown {
-        println!("Not part of the store, stays in the backup: {name}");
+        println!(
+            "Not part of the store, stays in the backup: {}",
+            printable(name)
+        );
     }
 
-    let shares_blocks = shares_blocks(parent)?;
     if options.dry_run {
-        let mut target = Target::measure();
+        let mut target = Target::new(None, options.save_bytes, &old.entries[&ROOT_INODE])?;
         convert(&old, &mut target, &passphrase)?;
         old.check_unchanged()?;
-        let needed = target.needed(shares_blocks && format == Format::V2);
         println!(
             "The store can be upgraded. That needs {} of free space; {} are free.",
-            human(needed),
+            human(target.space),
             human(free_space(parent)?)
         );
         return Ok(());
     }
 
-    let needed = old.space_estimate(shares_blocks && format == Format::V2);
+    let needed = old.space_estimate();
     let free = free_space(parent)?;
     if free < needed {
         return Err(format!(
@@ -237,32 +246,35 @@ fn upgrade(options: &Options, passphrase: impl FnOnce() -> Result<String>) -> Re
     check_exchange(&work)?;
 
     println!("Building the new store ...");
-    let mut target = Target::create(&work)?;
-    let expected = convert(&old, &mut target, &passphrase)?;
-    target.sync()?;
-    fs::set_permissions(&work, metadata.permissions()).map_err(|error| at(&work, error))?;
-    step("new store written");
+    let build = || -> Result<()> {
+        let mut target = Target::new(Some(&work), options.save_bytes, &old.entries[&ROOT_INODE])?;
+        let expected = convert(&old, &mut target, &passphrase)?;
+        target.sync()?;
+        fs::set_permissions(&work, metadata.permissions()).map_err(|error| at(&work, error))?;
+        step("new store written");
 
-    println!("Checking the new store ...");
-    let new = NewStore::open(&work, &passphrase)?;
-    compare(&expected, &new)?;
-    sync_directory(&work)?;
-    old.check_unchanged()?;
+        println!("Checking the new store ...");
+        let new = NewStore::open(&work, &passphrase)?;
+        compare(&expected, &new)?;
+        sync_directory(&work)?;
+        old.check_unchanged()?;
 
-    step("before exchange");
-    rename_with(&work, &store, Rename::Exchange).map_err(|error| {
-        format!(
-            "cannot put the new store in place of {}: {error}",
-            store.display()
-        )
-    })?;
+        step("before exchange");
+        rename_with(&work, &store, Rename::Exchange).map_err(|error| {
+            format!(
+                "cannot put the new store in place of {}: {error}",
+                store.display()
+            )
+        })
+    };
+    build().map_err(|error| format!("{error}\n{} was not changed.", store.display()))?;
     step("exchanged");
     keep_backup(&store, &work, &backup)?;
     report(&store, &backup);
     Ok(())
 }
 
-/// The store is already format 3. If an earlier run was stopped right after
+/// The store is already format 4. If an earlier run was stopped right after
 /// the exchange, the old store still has the temporary name.
 fn finish_interrupted(options: &Options, store: &Path, work: &Path) -> Result<()> {
     if exists(work)?
@@ -283,7 +295,7 @@ fn finish_interrupted(options: &Options, store: &Path, work: &Path) -> Result<()
         return Ok(());
     }
     println!(
-        "{} already has format 3. There is nothing to do.",
+        "{} already has format 4. There is nothing to do.",
         store.display()
     );
     Ok(())
@@ -305,7 +317,7 @@ fn keep_backup(store: &Path, work: &Path, backup: &Path) -> Result<()> {
 }
 
 fn report(store: &Path, backup: &Path) {
-    println!("Done. {} now has format 3.", store.display());
+    println!("Done. {} now has format 4.", store.display());
     println!(
         "The old store is unchanged at {}. Delete it once you have checked your files.",
         backup.display()
@@ -319,16 +331,6 @@ struct Expected {
 }
 
 fn convert(old: &OldStore, target: &mut Target, passphrase: &str) -> Result<Expected> {
-    let store_id: [u8; 16] = random()?;
-    // Format 2 encrypted its data with the key derived from the passphrase.
-    // The new store keeps that key, so the encrypted data stays as it is. Data
-    // of the older formats is encrypted again, with a new random key.
-    let data_key = match old.format {
-        Format::V2 => old.key,
-        Format::V0 | Format::V1 => random()?,
-    };
-    target.key = data_key;
-
     let mut progress = Progress::new(old.entries.len());
     let mut records = Vec::new();
     let mut entries = BTreeMap::new();
@@ -348,8 +350,8 @@ fn convert(old: &OldStore, target: &mut Target, passphrase: &str) -> Result<Expe
         );
         progress.advance();
     }
-    write_metadata(target, records, old.next_inode, store_id)?;
-    let key_file = lock_key(passphrase, old.costs, data_key, store_id)?;
+    target.finish(&records, old.next_inode)?;
+    let key_file = lock_key(passphrase, old.costs, &target.key, target.store_id)?;
     target.put_file("_kdf.json", &key_file)?;
     Ok(Expected {
         next_inode: old.next_inode,
@@ -357,41 +359,33 @@ fn convert(old: &OldStore, target: &mut Target, passphrase: &str) -> Result<Expe
     })
 }
 
-/// Where the bytes of a file are in the new store.
-enum NewContent {
-    Zeros,
-    Inline(Vec<u8>),
-    Stored { levels: u8, reference: ObjectRef },
-}
-
 fn convert_file(
     old: &OldStore,
     entry: &Entry,
     target: &mut Target,
-) -> Result<(NewContent, [u8; 32])> {
+) -> Result<(Content<Place>, [u8; 32])> {
     let mut digest = ContentDigest::new(entry.size);
     // A short first chunk waits here until it is known to be the only one.
-    let mut short_first: Option<(Vec<u8>, Option<ObjectRef>)> = None;
+    let mut short_first: Option<Vec<u8>> = None;
     let mut stored = Vec::new();
-    old.read_chunks(entry, &mut |number, bytes, source| {
-        let trimmed = trim_zeros(bytes);
-        digest.add(number, trimmed);
-        if number == 0 && trimmed.len() <= INLINE_LIMIT {
-            short_first = Some((bytes.to_vec(), source));
+    old.read_chunks(entry, &mut |number, bytes| {
+        digest.add(number, bytes);
+        if number == 0 && bytes.len() <= INLINE_LIMIT {
+            short_first = Some(bytes.to_vec());
             return Ok(());
         }
-        if let Some((bytes, source)) = short_first.take() {
-            stored.push((0, target.put_chunk(old, &bytes, source)?));
+        if let Some(bytes) = short_first.take() {
+            stored.push((0, target.put(&bytes)?));
         }
-        stored.push((number, target.put_chunk(old, bytes, source)?));
+        stored.push((number, target.put(bytes)?));
         Ok(())
     })?;
     let content = match (short_first, stored.last()) {
-        (Some((bytes, _)), _) => NewContent::Inline(trim_zeros(&bytes).to_vec()),
-        (None, None) => NewContent::Zeros,
+        (Some(bytes), _) => Content::Inline(bytes),
+        (None, None) => Content::Zeros,
         (None, Some(&(last, _))) => {
-            let (levels, reference) = write_tree(target, stored, last)?;
-            NewContent::Stored { levels, reference }
+            let (levels, top) = write_tree(&mut |_, node| target.put(node), stored, last)?;
+            Content::Stored { levels, top }
         }
     };
     Ok((content, digest.finish()))
@@ -407,26 +401,22 @@ fn compare(expected: &Expected, new: &NewStore) -> Result<()> {
         return differs("number of files".into());
     }
     let mut progress = Progress::new(new.records.len());
-    let mut objects = new.metadata_objects.clone();
     for ((&inode, (entry, digest)), (&new_inode, record)) in
         expected.entries.iter().zip(&new.records)
     {
         if inode != new_inode || record.entry != *entry {
             return differs(format!("inode {inode}, {:?}", entry.name));
         }
-        if new.content_digest(record, &mut objects)? != *digest {
+        if new.content_digest(record)? != *digest {
             return differs(format!("contents of inode {inode}, {:?}", entry.name));
         }
         progress.advance();
     }
-    if objects != new.object_names()? {
-        return differs("unused or missing objects".into());
-    }
-    Ok(())
+    new.check_all_bytes_are_used()
 }
 
 // ---------------------------------------------------------------------------
-// What both formats share
+// What all formats share
 // ---------------------------------------------------------------------------
 
 /// A file or directory. Times are nanoseconds since 1970.
@@ -457,7 +447,9 @@ enum OldContent {
     None,
     /// Formats 0 and 1: one encrypted file.
     Blob(String),
-    /// Format 2: the stored chunks in ascending order.
+    /// Format 3: the first bytes of a short file.
+    Inline(Vec<u8>),
+    /// Formats 2 and 3: the stored chunks in ascending order.
     Chunks(Vec<(u64, ObjectRef)>),
 }
 
@@ -468,8 +460,8 @@ struct ObjectRef {
     digest: [u8; 32],
 }
 
-/// Checks that all entries form one tree and returns nothing else. The names
-/// are the ones both formats allow.
+/// Checks that all entries form one tree. The names are the ones that every
+/// format allows.
 fn check_tree(entries: &BTreeMap<u64, Entry>, next_inode: u64) -> Result<()> {
     match entries.get(&ROOT_INODE) {
         Some(root) if root.directory && root.name.is_empty() && root.parent == ROOT_INODE => {}
@@ -516,26 +508,23 @@ fn check_tree(entries: &BTreeMap<u64, Entry>, next_inode: u64) -> Result<()> {
 
 /// Identifies the contents of a file by its size and its bytes other than
 /// long runs of zeros, so that a sparse file costs only what it stores.
-struct ContentDigest(blake2::Blake2s256);
+struct ContentDigest(sha2::Sha256);
 
 impl ContentDigest {
     fn new(size: u64) -> Self {
-        use blake2::Digest;
-        Self(blake2::Blake2s256::new().chain_update(size.to_le_bytes()))
+        use sha2::Digest;
+        Self(sha2::Sha256::new().chain_update(size.to_le_bytes()))
     }
 
     fn add(&mut self, number: u64, trimmed: &[u8]) {
-        use blake2::Digest;
-        if trimmed.is_empty() {
-            return;
-        }
+        use sha2::Digest;
         self.0.update(number.to_le_bytes());
         self.0.update((trimmed.len() as u64).to_le_bytes());
         self.0.update(trimmed);
     }
 
     fn finish(self) -> [u8; 32] {
-        use blake2::Digest;
+        use sha2::Digest;
         self.0.finalize().into()
     }
 }
@@ -554,21 +543,6 @@ fn trim_zeros(bytes: &[u8]) -> &[u8] {
 
 const NONCE: usize = 24;
 const TAG: usize = 16;
-
-fn seal(key: &Key, associated: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
-    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-    let nonce: [u8; NONCE] = random()?;
-    let ciphertext = chacha20poly1305::XChaCha20Poly1305::new(key.into())
-        .encrypt(
-            &nonce.into(),
-            Payload {
-                msg: plaintext,
-                aad: associated,
-            },
-        )
-        .map_err(|_| "encryption failed")?;
-    Ok([&nonce[..], &ciphertext].concat())
-}
 
 fn open(key: &Key, associated: &[u8], wire: &[u8]) -> Option<Vec<u8>> {
     use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -661,7 +635,7 @@ fn derive_key_v0(passphrase: &str, rounds: u32, with_length: bool) -> Key {
 }
 
 // ---------------------------------------------------------------------------
-// Reading formats 0, 1 and 2
+// Reading formats 0 to 3
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -669,6 +643,7 @@ enum Format {
     V0,
     V1,
     V2,
+    V3,
 }
 
 impl Format {
@@ -681,6 +656,7 @@ impl Format {
             Self::V0 => ".v0-backup",
             Self::V1 => ".v1-backup",
             Self::V2 => ".v2-backup",
+            Self::V3 => ".v3-backup",
         }
     }
 }
@@ -690,7 +666,7 @@ struct KeyFileVersion {
     format_version: u32,
 }
 
-/// The format of a store, or `None` for format 3.
+/// The format of a store, or `None` for format 4.
 fn detect(store: &Path) -> Result<Option<Format>> {
     let has = |name: &str| exists(&store.join(name));
     let key_file = store.join("_kdf.json");
@@ -700,7 +676,8 @@ fn detect(store: &Path) -> Result<Option<Format>> {
             .map_err(|error| format!("{} is damaged: {error}", key_file.display()))?;
         match format_version {
             1 => {}
-            2 => return Ok(None),
+            2 => return detect_v3(store),
+            3 => return Ok(None),
             newer => {
                 return Err(format!(
                     "{} was made by a newer zerotrust-drive (key file version {newer})",
@@ -735,7 +712,12 @@ fn detect(store: &Path) -> Result<Option<Format>> {
             store.display()
         ));
     }
-    if has("_root.age")? || has("_zdrive-v2")? || has(".zdrive-v2")? {
+    if has("_root.age")?
+        || has("_zdrive-v2")?
+        || has(".zdrive-v2")?
+        || has("_zdrive-v3")?
+        || has(NAMESPACE)?
+    {
         return Err(format!(
             "{} is incomplete: _kdf.json is missing",
             store.display()
@@ -750,6 +732,28 @@ fn detect(store: &Path) -> Result<Option<Format>> {
     ))
 }
 
+fn detect_v3(store: &Path) -> Result<Option<Format>> {
+    let missing = ["_root.age", "_zdrive-v3"]
+        .into_iter()
+        .find_map(|name| match exists(&store.join(name)) {
+            Ok(true) => None,
+            Ok(false) => Some(Ok(name)),
+            Err(error) => Some(Err(error)),
+        })
+        .transpose()?;
+    match missing {
+        None => Ok(Some(Format::V3)),
+        Some(name) if exists(&store.join("_zdrive-v3"))? || name != "_root.age" => Err(format!(
+            "{} is incomplete: {name} is missing",
+            store.display()
+        )),
+        Some(_) => Err(format!(
+            "{} holds a key file but no files yet; delete this directory to start over",
+            store.display()
+        )),
+    }
+}
+
 const MAX_KEY_FILE: u64 = 64 * 1024;
 const MAX_INDEX: u64 = 64 * 1024 * 1024;
 const MAX_METADATA: u64 = 64 * 1024;
@@ -760,7 +764,7 @@ A store created without a passphrase uses zerotrust-demo-passphrase";
 struct OldStore {
     format: Format,
     path: PathBuf,
-    /// Format 2: where the objects are.
+    /// Formats 2 and 3: where the objects are.
     namespace: PathBuf,
     key: Key,
     costs: Costs,
@@ -784,6 +788,27 @@ struct OldKeyFile {
     m_cost: u32,
     t_cost: u32,
     p_cost: u32,
+    /// Format 3 has a random data key, which the passphrase only locks.
+    store_id: Option<[u8; 16]>,
+    locked_data_key: Option<Vec<u8>>,
+    /// MD5 of the key files before this one, in hexadecimal digits.
+    #[serde(default)]
+    replaces: Vec<String>,
+}
+
+impl OldKeyFile {
+    /// Opens the data key of format 3.
+    fn unlock(&self, passphrase_key: &Key) -> Option<Key> {
+        let mut label = b"zerotrust-drive\0v3\0data-key\0".to_vec();
+        label.extend_from_slice(&self.store_id?);
+        label.extend_from_slice(&self.salt);
+        for cost in [self.m_cost, self.t_cost, self.p_cost] {
+            label.extend_from_slice(&cost.to_le_bytes());
+        }
+        label.extend(self.replaces.iter().flat_map(|md5| md5.bytes()));
+        let key = open(passphrase_key, &label, self.locked_data_key.as_ref()?)?;
+        Key::try_from(key).ok()
+    }
 }
 
 #[derive(Deserialize)]
@@ -820,8 +845,8 @@ struct OldChild {
     inode: u64,
 }
 
-/// Gets the number of a chunk, its bytes and, for format 2, its stored form.
-type Visitor<'a> = dyn FnMut(u64, &[u8], Option<ObjectRef>) -> Result<()> + 'a;
+/// Gets the number of a chunk and its bytes without the zeros at the end.
+type Visitor<'a> = dyn FnMut(u64, &[u8]) -> Result<()> + 'a;
 
 impl OldStore {
     fn open(path: &Path, format: Format, passphrase: &str, accept: Accept) -> Result<Self> {
@@ -839,11 +864,16 @@ impl OldStore {
             head: (PathBuf::new(), [0; 32]),
         };
         let mut key_file_bytes = Vec::new();
+        let mut store_id = [0; 16];
         if format != Format::V0 {
             key_file_bytes = read_bounded(&path.join("_kdf.json"), MAX_KEY_FILE)?;
             let file: OldKeyFile = serde_json::from_slice(&key_file_bytes)
                 .map_err(|error| format!("_kdf.json is damaged: {error}"))?;
-            if file.algorithm != "argon2id" || file.salt.len() != 16 {
+            if file.algorithm != "argon2id"
+                || file.salt.len() != 16
+                || file.store_id.is_some() != (format == Format::V3)
+                || file.locked_data_key.is_some() != (format == Format::V3)
+            {
                 return Err("_kdf.json has unknown settings".into());
             }
             store.costs = Costs {
@@ -852,6 +882,10 @@ impl OldStore {
                 lanes: file.p_cost,
             };
             store.key = derive_key(passphrase, &file.salt, store.costs)?;
+            if let Some(id) = file.store_id {
+                store.key = file.unlock(&store.key).ok_or(WRONG_PASSPHRASE)?;
+                store_id = id;
+            }
         }
         let index = match format {
             Format::V0 => {
@@ -872,6 +906,10 @@ impl OldStore {
                 open(&store.key, b"zerotrust-drive\0v1\0index", &wire).ok_or(WRONG_PASSPHRASE)?
             }
             Format::V2 => store.open_v2(&key_file_bytes, accept.older_state)?,
+            Format::V3 => {
+                store.open_v3(store_id, accept.older_state)?;
+                return Ok(store);
+            }
         };
         store.read_index(&index)?;
         if format == Format::V1 {
@@ -1024,12 +1062,7 @@ impl OldStore {
                 };
             }
             let chunks = self.list_chunks(parse_file_root(name)?, inode.size)?;
-            for (_, reference) in &chunks {
-                let path = self.object_path(reference);
-                let metadata = fs::symlink_metadata(&path).map_err(|error| at(&path, error))?;
-                self.data_bytes += metadata.len();
-            }
-            return Ok(OldContent::Chunks(chunks));
+            return self.locate_chunks(chunks, inode.size);
         }
         if !is_blob_name(name) {
             return Err(format!("its contents have the invalid name {name:?}"));
@@ -1043,6 +1076,20 @@ impl OldStore {
             Err(error) => return Err(at(&path, error)),
         }
         Ok(OldContent::Blob(name.clone()))
+    }
+
+    fn locate_chunks(&mut self, chunks: Vec<(u64, ObjectRef)>, size: u64) -> Result<OldContent> {
+        if let Some(&(last, _)) = chunks.last()
+            && (size == 0 || last > (size - 1) / CHUNK as u64)
+        {
+            return Err("it has data after its end".into());
+        }
+        for (_, reference) in &chunks {
+            let path = self.object_path(reference);
+            let metadata = fs::symlink_metadata(&path).map_err(|error| at(&path, error))?;
+            self.data_bytes += metadata.len();
+        }
+        Ok(OldContent::Chunks(chunks))
     }
 
     /// Calls `visit` with every chunk that has a byte other than zero.
@@ -1075,19 +1122,21 @@ impl OldStore {
                 for (number, chunk) in bytes.chunks(CHUNK).enumerate() {
                     let trimmed = trim_zeros(chunk);
                     if !trimmed.is_empty() {
-                        visit(number as u64, trimmed, None)?;
+                        visit(number as u64, trimmed)?;
                     }
                 }
                 Ok(())
             }
+            OldContent::Inline(bytes) => visit(0, bytes),
             OldContent::Chunks(chunks) => {
-                for &(number, reference) in chunks {
-                    let bytes = self.object("data", &reference, CHUNK as u64)?;
+                for (number, reference) in chunks {
+                    let bytes = self.object("data", reference, CHUNK as u64)?;
                     let room = entry.size.saturating_sub(number * CHUNK as u64);
-                    if bytes.len() as u64 > room || trim_zeros(&bytes).is_empty() {
+                    let trimmed = trim_zeros(&bytes);
+                    if bytes.len() as u64 > room || trimmed.is_empty() {
                         return Err(format!("chunk {number} does not fit the file"));
                     }
-                    visit(number, &bytes, Some(reference))?;
+                    visit(*number, trimmed)?;
                 }
                 Ok(())
             }
@@ -1095,9 +1144,8 @@ impl OldStore {
     }
 
     /// The new store needs this much space, a little more than less.
-    fn space_estimate(&self, data_is_shared: bool) -> u64 {
-        let metadata = (1 << 20) + 1024 * self.entries.len() as u64 + self.data_bytes / 16384;
-        metadata + if data_is_shared { 0 } else { self.data_bytes }
+    fn space_estimate(&self) -> u64 {
+        (1 << 20) + 1024 * self.entries.len() as u64 + self.data_bytes + self.data_bytes / 2048
     }
 
     fn path_of(&self, inode: u64) -> String {
@@ -1110,8 +1158,21 @@ impl OldStore {
             inode = entry.parent;
         }
         names.reverse();
-        format!("/{}", names.join("/"))
+        printable(&format!("/{}", names.join("/")))
     }
+}
+
+/// A name of a file in the drive can hold line breaks and terminal codes.
+fn printable(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    for character in text.chars() {
+        if character.is_control() {
+            shown.extend(character.escape_default());
+        } else {
+            shown.push(character);
+        }
+    }
+    shown
 }
 
 fn nanoseconds(seconds: u64) -> i64 {
@@ -1143,11 +1204,12 @@ fn check_names(store: &Path, format: Format) -> Result<Vec<String>> {
         "_migrate.lock",
         ".migrate_staging",
     ];
-    const MARKS: [&str; 11] = [
+    const MARKS: [&str; 12] = [
         "_index",
         "_root",
         "_kdf",
         "zdrive-v",
+        "zdrive-pull",
         "_rekey",
         "rekey_staging",
         "_migrate",
@@ -1171,7 +1233,19 @@ fn check_names(store: &Path, format: Format) -> Result<Vec<String>> {
                  Open the store once with zerotrust-drive 0.27.0 to finish it, then run this again"
             ));
         }
+        if format == Format::V3 && name == "_zdrive-pull.pending" {
+            return Err(
+                "the first download of this store did not finish. Finish it with \
+                 zerotrust-drive 0.28.0, or upgrade the computer that filled the cloud folder"
+                    .into(),
+            );
+        }
         let known = match name {
+            _ if format == Format::V3 => {
+                ["_kdf.json", "_root.age", "_write.manifest", "_zdrive-v3"].contains(&name)
+                    || is_ready_name(name, &READY_V3)
+                    || is_staged_key_file(name)
+            }
             "_index.age" => true,
             "_kdf.json" => format != Format::V0,
             "_root.age" | "_write.manifest" => format == Format::V2,
@@ -1179,7 +1253,7 @@ fn check_names(store: &Path, format: Format) -> Result<Vec<String>> {
             // left this directory behind. The store is still format 1.
             "_zdrive-v2" | ".zdrive-v2" => format != Format::V0,
             MIGRATION_PLAN | MIGRATION_DONE | ".v2_migrate_progress" => true,
-            _ => is_blob_name(name) || is_ready_name(name),
+            _ => is_blob_name(name) || is_ready_name(name, &READY_V2),
         };
         if !known {
             let lower = name.to_ascii_lowercase();
@@ -1216,6 +1290,10 @@ fn check_names(store: &Path, format: Format) -> Result<Vec<String>> {
              Run zerotrust-drive 0.27.0 with --migrate-v2 to finish it, then run this again"
             .into());
     }
+    if format == Format::V3 {
+        unknown.sort();
+        return Ok(unknown);
+    }
     if format == Format::V2 && has("_index.age") != plan {
         return Err(
             "_index.age and _root.age are both there, but not the record of an upgrade between \
@@ -1230,18 +1308,35 @@ fn check_names(store: &Path, format: Format) -> Result<Vec<String>> {
     Ok(unknown)
 }
 
-/// Prepared files that an interrupted save of format 2 may leave behind.
-fn is_ready_name(name: &str) -> bool {
+const READY_V2: [&str; 4] = [
+    "_z2-head-",
+    "_z2-manifest-",
+    "_z2-migration-plan-",
+    "_z2-migration-completion-",
+];
+
+const READY_V3: [&str; 2] = ["_z3-head-", "_z3-manifest-"];
+
+/// Prepared files that an interrupted save may leave behind.
+fn is_ready_name(name: &str, prefixes: &[&str]) -> bool {
     let name = name.strip_prefix('.').unwrap_or(name);
-    [
-        "_z2-head-",
-        "_z2-manifest-",
-        "_z2-migration-plan-",
-        "_z2-migration-completion-",
-    ]
-    .iter()
-    .filter_map(|prefix| name.strip_prefix(prefix)?.strip_suffix(".ready"))
-    .any(is_hex_id)
+    prefixes
+        .iter()
+        .filter_map(|prefix| name.strip_prefix(prefix)?.strip_suffix(".ready"))
+        .any(is_hex_id)
+}
+
+/// `._kdf.json.<process>.<number>.tmp`, left by an interrupted change of the
+/// passphrase.
+fn is_staged_key_file(name: &str) -> bool {
+    name.strip_prefix("._kdf.json.")
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+        .and_then(|rest| rest.split_once('.'))
+        .is_some_and(|(process, number)| {
+            [process, number]
+                .iter()
+                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        })
 }
 
 fn is_hex_id(text: &str) -> bool {
@@ -1307,7 +1402,8 @@ struct OldSlot {
 #[derive(Deserialize)]
 struct OldManifest {
     manifest_version: u32,
-    kdf_fingerprint: OldFingerprint,
+    /// Only format 2 has it.
+    kdf_fingerprint: Option<OldFingerprint>,
     #[serde(default)]
     old_root: Option<OldFingerprint>,
     new_root: OldFingerprint,
@@ -1330,7 +1426,72 @@ enum OldFingerprint {
     Ciphertext { len: u64, digest: [u8; 32] },
 }
 
+impl OldManifest {
+    fn decode_v3(plaintext: &[u8]) -> Result<Self> {
+        let mut record = Decoder(plaintext);
+        record.expect(3)?;
+        let _transaction: [u8; 16] = record.array()?;
+        let _store: [u8; 16] = record.array()?;
+        let old_root = record.option(OldFingerprint::decode_v3)?;
+        let new_root = OldFingerprint::decode_v3(&mut record)?;
+        let _previous = record.option(ObjectRef::decode)?;
+        let _origin = record.option(ObjectRef::decode)?;
+        let _generation = ObjectRef::decode(&mut record)?;
+        let generation_number = record.u64()?;
+        let _lineage: [u8; 16] = record.array()?;
+        let root_ready_name = record.text()?;
+        let _manifest_ready_name = record.text()?;
+        record.option(skip_checkpoint)?;
+        record.end()?;
+        Ok(Self {
+            manifest_version: 3,
+            kdf_fingerprint: None,
+            old_root,
+            new_root,
+            generation_number,
+            root_ready_name,
+        })
+    }
+}
+
+impl OldLedgerTip {
+    fn decode_v3(plaintext: &[u8]) -> Result<Self> {
+        let mut record = Decoder(plaintext);
+        record.expect(3)?;
+        let _sequence = record.u64()?;
+        let _store_and_lineage: [u8; 32] = record.array()?;
+        // Its last segment: sequence, id, digest and length.
+        record.option(|record| record.array::<64>())?;
+        let _chain: [u8; 32] = record.array()?;
+        let _transactions = record.u64()?;
+        let folded_through_generation = record.u64()?;
+        let _origin = ObjectRef::decode(&mut record)?;
+        let active_origin_number = record.u64()?;
+        // Two older saves that are kept: reference and number of each.
+        record.option(|record| record.array::<112>())?;
+        record.end()?;
+        Ok(Self {
+            ledger_version: 3,
+            folded_through_generation,
+            active_origin_number,
+        })
+    }
+}
+
+/// Sequence, then three saves: reference and number, but no number for the
+/// last one.
+fn skip_checkpoint(record: &mut Decoder<'_>) -> Result<()> {
+    record.take(8 + (48 + 8) + (48 + 8) + 48).map(|_| ())
+}
+
 impl OldFingerprint {
+    fn decode_v3(record: &mut Decoder<'_>) -> Result<Self> {
+        Ok(Self::Ciphertext {
+            len: record.u64()?,
+            digest: record.array()?,
+        })
+    }
+
     fn matches(&self, bytes: &[u8]) -> bool {
         match self {
             Self::Exact { bytes: expected } => expected == bytes,
@@ -1368,54 +1529,126 @@ impl OldStore {
             return Err("the generation record is damaged".into());
         }
         if !accept_older_state {
-            let newest = self.newest_recorded_generation()?;
-            if newest > generation.number {
-                return Err(format!(
-                    "_root.age holds save number {}, but the history of the store already names \
-                     save number {newest}. A sync program or a backup may have put an older \
-                     _root.age back. Restore the newest one, or add --accept-older-state to \
-                     upgrade what is there now",
-                    generation.number
-                ));
-            }
+            self.refuse_older_state(generation.number)?;
         }
         self.object("index", &generation.index, MAX_INDEX)
     }
 
+    fn open_v3(&mut self, store_id: [u8; 16], accept_older_state: bool) -> Result<()> {
+        self.namespace = self.path.join("_zdrive-v3");
+        let mut root = self.read_head("_root.age", MAX_METADATA)?;
+        if let Some(staged) = self.pending_root(&root, &[])? {
+            root = staged;
+        }
+        let root = open(&self.key, b"zerotrust-drive\0v3\0root", &root)
+            .ok_or("_root.age is damaged or belongs to another store")?;
+        let mut root = Decoder(&root);
+        root.expect(3)?;
+        let generation = ObjectRef::decode(&mut root)?;
+        root.end()?;
+
+        let generation = self.object("generation", &generation, MAX_METADATA)?;
+        let mut generation = Decoder(&generation);
+        generation.expect(3)?;
+        if generation.array()? != store_id {
+            return Err("_root.age belongs to another store".into());
+        }
+        let number = generation.u64()?;
+        let _lineage: [u8; 16] = generation.array()?;
+        let _previous = generation.option(ObjectRef::decode)?;
+        let _origin = generation.option(ObjectRef::decode)?;
+        generation.option(skip_checkpoint)?;
+        let index = Index::read(generation, &mut |kind, page| {
+            self.object(kind, page, MAX_MANIFEST)
+        })?;
+        if !accept_older_state {
+            self.refuse_older_state(number)?;
+        }
+
+        self.next_inode = index.next_inode;
+        self.entries = index.entries();
+        for (inode, record) in index.records {
+            let content = match record.content {
+                Content::Zeros => OldContent::None,
+                Content::Inline(bytes) => OldContent::Inline(bytes),
+                Content::Stored { levels, top } => {
+                    let get =
+                        &mut |kind: &str, node: &ObjectRef| self.object(kind, node, MAX_METADATA);
+                    read_tree(get, top, levels, record.entry.size)
+                        .and_then(|chunks| self.locate_chunks(chunks, record.entry.size))
+                        .map_err(|error| format!("{}: {error}", self.path_of(inode)))?
+                }
+            };
+            if let Some(entry) = self.entries.get_mut(&inode) {
+                entry.content = content;
+            }
+        }
+        Ok(())
+    }
+
+    fn refuse_older_state(&self, number: u64) -> Result<()> {
+        let newest = self.newest_recorded_generation()?;
+        if newest > number {
+            return Err(format!(
+                "_root.age holds save number {number}, but the history of the store already \
+                 names save number {newest}. A sync program or a backup may have put an older \
+                 _root.age back. Restore the newest one, or add --accept-older-state to upgrade \
+                 what is there now"
+            ));
+        }
+        Ok(())
+    }
+
     /// The root that an interrupted save had already prepared. Everything it
-    /// needs was written before its record, so 0.27.0 finishes such a save.
+    /// needs was written before its record, so the version that wrote it finishes
+    /// such a save.
     fn pending_root(&self, current: &[u8], key_file: &[u8]) -> Result<Option<Vec<u8>>> {
         let path = self.path.join("_write.manifest");
         if !exists(&path)? {
             return Ok(None);
         }
         let wire = read_bounded(&path, MAX_MANIFEST)?;
-        let manifest = self.manifest(&wire).ok_or(WRONG_PASSPHRASE)?;
-        if manifest.kdf_fingerprint.matches(key_file) {
+        // Only the key file of format 3 shows whether the passphrase is right.
+        let (unreadable, ready_names, version) = match self.format {
+            Format::V3 => ("_write.manifest is damaged", &READY_V3[..], "0.28.0"),
+            _ => (WRONG_PASSPHRASE, &READY_V2[..], "0.27.0"),
+        };
+        let manifest = self.manifest(&wire).ok_or(unreadable)?;
+        if manifest
+            .kdf_fingerprint
+            .is_none_or(|fingerprint| fingerprint.matches(key_file))
+        {
             if manifest.new_root.matches(current) {
                 return Ok(None);
             }
             let ready = &manifest.root_ready_name;
-            if manifest.old_root.is_some_and(|root| root.matches(current)) && is_ready_name(ready) {
+            if manifest.old_root.is_some_and(|root| root.matches(current))
+                && is_ready_name(ready, ready_names)
+            {
                 let staged = read_bounded(&self.path.join(ready), MAX_METADATA)?;
                 if manifest.new_root.matches(&staged) {
                     return Ok(Some(staged));
                 }
             }
         }
-        Err("an interrupted save does not match the store. \
-             Open the store once with zerotrust-drive 0.27.0, then run this again"
-            .into())
+        Err(format!(
+            "an interrupted save does not match the store. \
+             Open the store once with zerotrust-drive {version}, then run this again"
+        ))
     }
 
     fn manifest(&self, wire: &[u8]) -> Option<OldManifest> {
+        if self.format == Format::V3 {
+            let plaintext = open(&self.key, b"zerotrust-drive\0v3\0write-manifest", wire)?;
+            return OldManifest::decode_v3(&plaintext).ok();
+        }
         let plaintext = open(
             &self.key,
             b"zerotrust-drive\0v2\0normal-write-manifest\0",
             wire,
         )?;
         let manifest: OldManifest = serde_json::from_slice(&plaintext).ok()?;
-        (manifest.manifest_version == 1).then_some(manifest)
+        (manifest.manifest_version == 1 && manifest.kdf_fingerprint.is_some()).then_some(manifest)
     }
 
     fn newest_recorded_generation(&self) -> Result<u64> {
@@ -1444,13 +1677,21 @@ impl OldStore {
             return Ok(0);
         }
         let wire = read_bounded(&path, MAX_METADATA + (NONCE + TAG) as u64)?;
-        open(
-            &self.key,
-            b"zerotrust-drive\0v2\0evidence-ledger-tip\0",
-            &wire,
-        )
-        .and_then(|plaintext| serde_json::from_slice::<OldLedgerTip>(&plaintext).ok())
-        .filter(|tip| tip.ledger_version == 1)
+        match self.format {
+            Format::V3 => open(
+                &self.key,
+                b"zerotrust-drive\0v3\0evidence-ledger-tip\0",
+                &wire,
+            )
+            .and_then(|plaintext| OldLedgerTip::decode_v3(&plaintext).ok()),
+            _ => open(
+                &self.key,
+                b"zerotrust-drive\0v2\0evidence-ledger-tip\0",
+                &wire,
+            )
+            .and_then(|plaintext| serde_json::from_slice::<OldLedgerTip>(&plaintext).ok())
+            .filter(|tip| tip.ledger_version == 1),
+        }
         .map(|tip| tip.folded_through_generation.max(tip.active_origin_number))
         .ok_or_else(|| {
             format!(
@@ -1463,9 +1704,14 @@ impl OldStore {
     }
 
     fn object_path(&self, reference: &ObjectRef) -> PathBuf {
+        let suffix = if self.format == Format::V3 {
+            "z3"
+        } else {
+            "z2"
+        };
         self.namespace
             .join("objects")
-            .join(format!("{}.z2", hex(&reference.id)))
+            .join(format!("{}.{suffix}", hex(&reference.id)))
     }
 
     fn object(&self, kind: &str, reference: &ObjectRef, limit: u64) -> Result<Vec<u8>> {
@@ -1474,8 +1720,17 @@ impl OldStore {
         if fingerprint(&wire) != reference.digest {
             return Err(format!("{} is damaged", path.display()));
         }
-        open(&self.key, &object_label("v2", kind, &reference.id), &wire)
-            .ok_or_else(|| format!("{} cannot be decrypted", path.display()))
+        // Format 3 took over the data of format 2 as it was.
+        let version = match (self.format, kind) {
+            (Format::V3, "data") | (Format::V2, _) => "v2",
+            _ => "v3",
+        };
+        open(
+            &self.key,
+            &object_label(version, kind, &reference.id),
+            &wire,
+        )
+        .ok_or_else(|| format!("{} cannot be decrypted", path.display()))
     }
 
     fn list_chunks(&self, root: ObjectRef, size: u64) -> Result<Vec<(u64, ObjectRef)>> {
@@ -1493,11 +1748,6 @@ impl OldStore {
         }
         if let Some(tree) = root.tree {
             self.walk_tree(&tree, root.height, 0, &mut chunks)?;
-        }
-        if let Some(&(last, _)) = chunks.last()
-            && (size == 0 || last > (size - 1) / CHUNK as u64)
-        {
-            return Err("it has data after its end".into());
         }
         Ok(chunks)
     }
@@ -1567,153 +1817,85 @@ fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
 }
 
 // ---------------------------------------------------------------------------
-// Writing format 3
+// Records of formats 3 and 4
 // ---------------------------------------------------------------------------
 
+/// Files up to this size are part of the file index.
 const INLINE_LIMIT: usize = 256;
 const INODES_PER_PAGE: u64 = 128;
 const FANOUT: u64 = 256;
-const NAMESPACE: &str = "_zdrive-v3";
-const FORMAT: u32 = 3;
 
-/// Receives the files of the new store. Without a directory it only counts.
-struct Target {
-    directory: Option<PathBuf>,
-    key: Key,
-    written: Vec<PathBuf>,
-    copied: HashMap<[u8; 16], [u8; 32]>,
-    metadata_bytes: u64,
-    data_bytes: u64,
+/// How a format refers to an object. Apart from that and the version, the
+/// index and the chunk lists of formats 3 and 4 are the same.
+trait Reference: Copy {
+    const FORMAT: u32;
+    fn encode(&self, encoder: &mut Encoder);
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self>;
 }
 
-impl Target {
-    fn measure() -> Self {
-        Self {
-            directory: None,
-            key: [0; 32],
-            written: Vec::new(),
-            copied: HashMap::new(),
-            metadata_bytes: 0,
-            data_bytes: 0,
-        }
+impl Reference for ObjectRef {
+    const FORMAT: u32 = 3;
+
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.raw(&self.id).raw(&self.digest);
     }
 
-    fn create(directory: &Path) -> Result<Self> {
-        for name in ["", "objects", "evidence", "gc", "ledger"] {
-            let path = directory.join(NAMESPACE).join(name);
-            fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&path)
-                .map_err(|error| format!("cannot create {}: {error}", path.display()))?;
-            step("directory created");
-        }
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self> {
         Ok(Self {
-            directory: Some(directory.to_path_buf()),
-            ..Self::measure()
+            id: decoder.array()?,
+            digest: decoder.array()?,
         })
-    }
-
-    /// Space for the files that were counted, in blocks of 4 KiB.
-    fn needed(&self, data_is_shared: bool) -> u64 {
-        self.metadata_bytes + if data_is_shared { 0 } else { self.data_bytes }
-    }
-
-    fn write(&mut self, path: PathBuf, bytes: &[u8]) -> Result<()> {
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .and_then(|mut file| file.write_all(bytes))
-            .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
-        self.written.push(path);
-        step("file written");
-        Ok(())
-    }
-
-    fn put_file(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
-        self.metadata_bytes += blocks(bytes.len());
-        match &self.directory {
-            Some(directory) => self.write(directory.join(name), bytes),
-            None => Ok(()),
-        }
-    }
-
-    /// Data keeps the label of format 2, so that its encrypted form can stay.
-    fn put_object(&mut self, kind: &str, plaintext: &[u8]) -> Result<ObjectRef> {
-        let version = if kind == "data" { "v2" } else { "v3" };
-        let id: [u8; 16] = random()?;
-        let wire = seal(&self.key, &object_label(version, kind, &id), plaintext)?;
-        if kind == "data" {
-            self.data_bytes += blocks(wire.len());
-        } else {
-            self.metadata_bytes += blocks(wire.len());
-        }
-        if let Some(directory) = &self.directory {
-            self.write(object_path(directory, &id), &wire)?;
-        }
-        Ok(ObjectRef {
-            id,
-            digest: fingerprint(&wire),
-        })
-    }
-
-    /// Copies the encrypted bytes if the old store has them in the same form.
-    fn put_chunk(
-        &mut self,
-        old: &OldStore,
-        bytes: &[u8],
-        source: Option<ObjectRef>,
-    ) -> Result<ObjectRef> {
-        let Some(reference) = source else {
-            return self.put_object("data", bytes);
-        };
-        match self.copied.insert(reference.id, reference.digest) {
-            None => {}
-            Some(digest) if digest == reference.digest => return Ok(reference),
-            Some(_) => return Err("two different chunks have the same name".into()),
-        }
-        self.data_bytes += blocks(bytes.len() + NONCE + TAG);
-        if let Some(directory) = &self.directory {
-            let from = old.object_path(&reference);
-            let to = object_path(directory, &reference.id);
-            fs::copy(&from, &to).map_err(|error| {
-                format!(
-                    "cannot copy {} to {}: {error}",
-                    from.display(),
-                    to.display()
-                )
-            })?;
-            self.written.push(to);
-            step("chunk copied");
-        }
-        Ok(reference)
-    }
-
-    fn sync(&self) -> Result<()> {
-        let Some(directory) = &self.directory else {
-            return Ok(());
-        };
-        for path in &self.written {
-            sync_file(path)?;
-        }
-        step("files synced");
-        for name in ["objects", "evidence", "gc", "ledger", ""] {
-            sync_directory(&directory.join(NAMESPACE).join(name))?;
-        }
-        sync_directory(directory)
     }
 }
 
-fn object_path(directory: &Path, id: &[u8; 16]) -> PathBuf {
-    directory
-        .join(NAMESPACE)
-        .join("objects")
-        .join(format!("{}.z3", hex(id)))
+/// Where an object of format 4 is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Place {
+    save: SaveId,
+    offset: u32,
+    length: u32,
 }
 
-fn blocks(bytes: usize) -> u64 {
-    (bytes as u64).next_multiple_of(4096)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct SaveId {
+    number: u64,
+    id: [u8; 16],
+}
+
+impl SaveId {
+    fn file_name(&self) -> String {
+        format!("{:020}-{}", self.number, hex(&self.id))
+    }
+}
+
+impl Reference for Place {
+    const FORMAT: u32 = 4;
+
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder
+            .u64(self.save.number)
+            .raw(&self.save.id)
+            .u32(self.offset)
+            .u32(self.length);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self> {
+        Ok(Self {
+            save: SaveId {
+                number: decoder.u64()?,
+                id: decoder.array()?,
+            },
+            offset: decoder.u32()?,
+            length: decoder.u32()?,
+        })
+    }
+}
+
+/// Where the bytes of a file are.
+enum Content<R> {
+    Zeros,
+    Inline(Vec<u8>),
+    Stored { levels: u8, top: R },
 }
 
 /// Integers are little endian. A list and a text start with their length.
@@ -1743,34 +1925,33 @@ impl Encoder {
         self.u32(value.len() as u32).raw(value)
     }
 
-    fn reference(&mut self, value: &ObjectRef) -> &mut Self {
-        self.raw(&value.id).raw(&value.digest)
-    }
-
-    fn slots(&mut self, slots: &[(u8, ObjectRef)]) -> &mut Self {
+    fn slots<R: Reference>(&mut self, slots: &[(u8, R)]) -> &mut Self {
         self.u32(slots.len() as u32);
         for (slot, child) in slots {
-            self.u8(*slot).reference(child);
+            child.encode(self.u8(*slot));
         }
         self
     }
 }
+
+/// Stores an object of the named kind.
+type Put<'a, R> = dyn FnMut(&str, &[u8]) -> Result<R> + 'a;
 
 /// Levels of the chunk tree above the data: none for a file of one chunk.
 fn levels_for(last_chunk: u64) -> u8 {
     (u64::BITS - last_chunk.leading_zeros()).div_ceil(8) as u8
 }
 
-fn write_tree(
-    target: &mut Target,
-    chunks: Vec<(u64, ObjectRef)>,
+fn write_tree<R: Reference>(
+    put: &mut Put<'_, R>,
+    chunks: Vec<(u64, R)>,
     last: u64,
-) -> Result<(u8, ObjectRef)> {
+) -> Result<(u8, R)> {
     let levels = levels_for(last);
     let mut nodes = chunks;
     for level in 1..=levels {
-        nodes = write_level(target, nodes, "tree", |encoder, _| {
-            encoder.u32(FORMAT).u8(level);
+        nodes = write_level(put, nodes, "tree", |encoder, _| {
+            encoder.u32(R::FORMAT).u8(level);
         })?;
     }
     match nodes.as_slice() {
@@ -1780,28 +1961,28 @@ fn write_tree(
 }
 
 /// Groups numbered children by 256 and writes one object for each group.
-fn write_level(
-    target: &mut Target,
-    children: Vec<(u64, ObjectRef)>,
+fn write_level<R: Reference>(
+    put: &mut Put<'_, R>,
+    children: Vec<(u64, R)>,
     kind: &str,
     header: impl Fn(&mut Encoder, u64),
-) -> Result<Vec<(u64, ObjectRef)>> {
+) -> Result<Vec<(u64, R)>> {
     let mut parents = Vec::new();
     for group in children.chunk_by(|left, right| left.0 / FANOUT == right.0 / FANOUT) {
         let number = group[0].0 / FANOUT;
-        let slots: Vec<(u8, ObjectRef)> = group
+        let slots: Vec<(u8, R)> = group
             .iter()
-            .map(|(child, reference)| ((child % FANOUT) as u8, *reference))
+            .map(|&(child, reference)| ((child % FANOUT) as u8, reference))
             .collect();
         let mut encoder = Encoder::default();
         header(&mut encoder, number);
         encoder.slots(&slots);
-        parents.push((number, target.put_object(kind, &encoder.0)?));
+        parents.push((number, put(kind, &encoder.0)?));
     }
     Ok(parents)
 }
 
-fn encode_record(inode: u64, entry: &Entry, content: &NewContent) -> Vec<u8> {
+fn encode_record<R: Reference>(inode: u64, entry: &Entry, content: &Content<R>) -> Vec<u8> {
     let mut encoder = Encoder::default();
     encoder
         .u8((inode % INODES_PER_PAGE) as u8)
@@ -1819,128 +2000,53 @@ fn encode_record(inode: u64, entry: &Entry, content: &NewContent) -> Vec<u8> {
     }
     encoder.u8(1).u64(entry.size);
     match content {
-        NewContent::Zeros => encoder.u8(0),
-        NewContent::Inline(bytes) => encoder.u8(1).bytes(bytes),
-        NewContent::Stored { levels, reference } => encoder.u8(2).u8(*levels).reference(reference),
-    };
+        Content::Zeros => {
+            encoder.u8(0);
+        }
+        Content::Inline(bytes) => {
+            encoder.u8(1).bytes(bytes);
+        }
+        Content::Stored { levels, top } => top.encode(encoder.u8(2).u8(*levels)),
+    }
     encoder.0
 }
 
-/// Writes the index pages, the generation record and `_root.age`.
-fn write_metadata(
-    target: &mut Target,
-    records: Vec<(u64, Vec<u8>)>,
+/// Writes the pages of a file index and returns its root in encoded form.
+fn write_index<R: Reference>(
+    put: &mut Put<'_, R>,
+    records: &[(u64, Vec<u8>)],
     next_inode: u64,
-    store_id: [u8; 16],
-) -> Result<()> {
+) -> Result<Vec<u8>> {
     let mut pages = Vec::new();
     let same_page =
         |left: &(u64, _), right: &(u64, _)| left.0 / INODES_PER_PAGE == right.0 / INODES_PER_PAGE;
     for page in records.chunk_by(same_page) {
         let number = page[0].0 / INODES_PER_PAGE;
         let mut encoder = Encoder::default();
-        encoder.u32(FORMAT).u8(0).u64(number).u32(page.len() as u32);
+        encoder
+            .u32(R::FORMAT)
+            .u8(0)
+            .u64(number)
+            .u32(page.len() as u32);
         for (_, record) in page {
             encoder.raw(record);
         }
-        pages.push((number, target.put_object("index", &encoder.0)?));
+        pages.push((number, put("index", &encoder.0)?));
     }
     let mut level = 0;
     while pages.last().is_some_and(|&(number, _)| number >= FANOUT) {
         level += 1;
-        pages = write_level(target, pages, "index", |encoder, number| {
-            encoder.u32(FORMAT).u8(level).u64(number);
+        pages = write_level(put, pages, "index", |encoder, number| {
+            encoder.u32(R::FORMAT).u8(level).u64(number);
         })?;
     }
-    let slots: Vec<(u8, ObjectRef)> = pages
+    let slots: Vec<(u8, R)> = pages
         .iter()
         .map(|&(number, reference)| (number as u8, reference))
         .collect();
-
-    let mut generation = Encoder::default();
-    generation
-        .u32(FORMAT)
-        .raw(&store_id)
-        .u64(1)
-        .raw(&random::<16>()?)
-        // No previous generation, no origin and no checkpoint.
-        .raw(&[0, 0, 0])
-        .u64(next_inode)
-        .u8(level)
-        .slots(&slots);
-    let generation = target.put_object("generation", &generation.0)?;
-
     let mut root = Encoder::default();
-    root.u32(FORMAT).reference(&generation);
-    let root = seal(&target.key, b"zerotrust-drive\0v3\0root", &root.0)?;
-    target.put_file("_root.age", &root)
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct KeyFile {
-    format_version: u32,
-    algorithm: String,
-    salt: Vec<u8>,
-    m_cost: u32,
-    t_cost: u32,
-    p_cost: u32,
-    store_id: [u8; 16],
-    locked_data_key: Vec<u8>,
-}
-
-impl KeyFile {
-    /// Ties the locked key to every other value of the file.
-    fn label(&self) -> Vec<u8> {
-        [
-            b"zerotrust-drive\0v3\0data-key\0".as_slice(),
-            &self.store_id,
-            &self.salt,
-            &self.m_cost.to_le_bytes(),
-            &self.t_cost.to_le_bytes(),
-            &self.p_cost.to_le_bytes(),
-        ]
-        .concat()
-    }
-}
-
-fn lock_key(passphrase: &str, costs: Costs, key: Key, store_id: [u8; 16]) -> Result<Vec<u8>> {
-    let salt: [u8; 16] = random()?;
-    let costs = Costs {
-        memory: costs.memory.max(DEFAULT_COSTS.memory),
-        passes: costs.passes.max(DEFAULT_COSTS.passes),
-        lanes: costs.lanes.max(DEFAULT_COSTS.lanes),
-    };
-    let passphrase_key = derive_key(passphrase, &salt, costs)?;
-    let mut file = KeyFile {
-        format_version: 2,
-        algorithm: "argon2id".into(),
-        salt: salt.to_vec(),
-        m_cost: costs.memory,
-        t_cost: costs.passes,
-        p_cost: costs.lanes,
-        store_id,
-        locked_data_key: Vec::new(),
-    };
-    file.locked_data_key = seal(&passphrase_key, &file.label(), &key)?;
-    serde_json::to_vec_pretty(&file).map_err(|error| format!("cannot write the key file: {error}"))
-}
-
-// ---------------------------------------------------------------------------
-// Reading format 3 back, without any code of the writer
-// ---------------------------------------------------------------------------
-
-struct NewStore {
-    path: PathBuf,
-    key: Key,
-    next_inode: u64,
-    records: BTreeMap<u64, NewRecord>,
-    metadata_objects: HashSet<OsString>,
-}
-
-struct NewRecord {
-    entry: Entry,
-    content: NewContent,
+    root.u64(next_inode).u8(level).slots(&slots);
+    Ok(root.0)
 }
 
 struct Decoder<'a>(&'a [u8]);
@@ -1950,7 +2056,7 @@ impl<'a> Decoder<'a> {
         let (value, rest) = self
             .0
             .split_at_checked(length)
-            .ok_or("a new record is too short")?;
+            .ok_or("a record is too short")?;
         self.0 = rest;
         Ok(value)
     }
@@ -1958,7 +2064,7 @@ impl<'a> Decoder<'a> {
     fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
         self.take(N)?
             .try_into()
-            .map_err(|_| "a new record is too short".into())
+            .map_err(|_| "a record is too short".into())
     }
 
     fn u8(&mut self) -> Result<u8> {
@@ -1982,32 +2088,37 @@ impl<'a> Decoder<'a> {
         self.take(length as usize)
     }
 
-    fn reference(&mut self) -> Result<ObjectRef> {
-        Ok(ObjectRef {
-            id: self.array()?,
-            digest: self.array()?,
-        })
+    fn text(&mut self) -> Result<String> {
+        String::from_utf8(self.bytes()?.to_vec()).map_err(|_| "a record has invalid text".into())
+    }
+
+    fn option<T>(&mut self, value: impl FnOnce(&mut Self) -> Result<T>) -> Result<Option<T>> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => value(self).map(Some),
+            _ => Err("a record has an invalid option".into()),
+        }
     }
 
     /// Children in strictly rising order.
-    fn slots(&mut self) -> Result<Vec<(u8, ObjectRef)>> {
-        let mut slots = Vec::new();
+    fn slots<R: Reference>(&mut self) -> Result<Vec<(u8, R)>> {
+        let mut slots: Vec<(u8, R)> = Vec::new();
         for _ in 0..self.u32()? {
             let slot = self.u8()?;
             if slots.last().is_some_and(|&(last, _)| last >= slot) {
-                return Err("the children of a new record are out of order".into());
+                return Err("the children of a record are out of order".into());
             }
-            slots.push((slot, self.reference()?));
+            slots.push((slot, R::decode(self)?));
         }
         if slots.is_empty() {
-            return Err("a new record has no children".into());
+            return Err("a record has no children".into());
         }
         Ok(slots)
     }
 
     fn expect(&mut self, value: u32) -> Result<()> {
         if self.u32()? != value {
-            return Err("a new record has a wrong version".into());
+            return Err("a record has a wrong version".into());
         }
         Ok(())
     }
@@ -2016,115 +2127,109 @@ impl<'a> Decoder<'a> {
         if self.0.is_empty() {
             Ok(())
         } else {
-            Err("a new record has bytes after its end".into())
+            Err("a record has bytes after its end".into())
         }
     }
 }
 
-impl NewStore {
-    fn open(path: &Path, passphrase: &str) -> Result<Self> {
-        let key_file: KeyFile = parse(
-            "the new key file",
-            &read_bounded(&path.join("_kdf.json"), MAX_KEY_FILE)?,
-        )?;
-        let costs = Costs {
-            memory: key_file.m_cost,
-            passes: key_file.t_cost,
-            lanes: key_file.p_cost,
+/// Reads an object of the named kind.
+type Get<'a, R> = dyn FnMut(&str, &R) -> Result<Vec<u8>> + 'a;
+
+struct Record<R> {
+    entry: Entry,
+    content: Content<R>,
+}
+
+impl<R: Reference> Record<R> {
+    fn decode(page: &mut Decoder<'_>) -> Result<Self> {
+        let mut entry = Entry {
+            name: page.text()?,
+            parent: page.u64()?,
+            directory: false,
+            mode: u16::from_le_bytes(page.array()?),
+            uid: page.u32()?,
+            gid: page.u32()?,
+            accessed: page.i64()?,
+            modified: page.i64()?,
+            changed: page.i64()?,
+            size: 0,
+            content: OldContent::None,
         };
-        let passphrase_key = derive_key(passphrase, &key_file.salt, costs)?;
-        let key = open(
-            &passphrase_key,
-            &key_file.label(),
-            &key_file.locked_data_key,
-        )
-        .and_then(|key| Key::try_from(key).ok())
-        .ok_or("the new key file cannot be opened")?;
-        let mut store = Self {
-            path: path.to_path_buf(),
-            key,
-            next_inode: 0,
+        let mut content = Content::Zeros;
+        match page.u8()? {
+            0 => entry.directory = true,
+            1 => {
+                entry.size = page.u64()?;
+                content = match page.u8()? {
+                    0 => Content::Zeros,
+                    1 => Content::Inline(page.bytes()?.to_vec()),
+                    2 => Content::Stored {
+                        levels: page.u8()?,
+                        top: R::decode(page)?,
+                    },
+                    _ => return Err("a record has unknown contents".into()),
+                };
+            }
+            _ => return Err("a record has an unknown type".into()),
+        }
+        if let Content::Inline(bytes) = &content
+            && (bytes.is_empty()
+                || bytes.len() > 256
+                || bytes.len() as u64 > entry.size
+                || bytes.last() == Some(&0))
+        {
+            return Err("the short contents of a record are wrong".into());
+        }
+        Ok(Self { entry, content })
+    }
+}
+
+struct Index<R> {
+    next_inode: u64,
+    records: BTreeMap<u64, Record<R>>,
+}
+
+impl<R: Reference> Index<R> {
+    /// Reads the root from the end of `parent`, then all pages.
+    fn read(mut parent: Decoder<'_>, get: &mut Get<'_, R>) -> Result<Self> {
+        let mut index = Self {
+            next_inode: parent.u64()?,
             records: BTreeMap::new(),
-            metadata_objects: HashSet::new(),
         };
-
-        let wire = read_bounded(&path.join("_root.age"), 4096)?;
-        let root = open(&store.key, b"zerotrust-drive\0v3\0root", &wire)
-            .ok_or("the new _root.age cannot be decrypted")?;
-        let mut root = Decoder(&root);
-        root.expect(3)?;
-        let generation = root.reference()?;
-        root.end()?;
-
-        let generation = store.metadata("generation", &generation)?;
-        let mut generation = Decoder(&generation);
-        generation.expect(3)?;
-        if generation.array::<16>()? != key_file.store_id || generation.u64()? != 1 {
-            return Err("the new generation record is wrong".into());
-        }
-        generation.array::<16>()?;
-        if generation.array::<3>()? != [0, 0, 0] {
-            return Err("the new store names an older generation".into());
-        }
-        store.next_inode = generation.u64()?;
-        let level = generation.u8()?;
-        let pages = generation.slots()?;
-        generation.end()?;
+        let level = parent.u8()?;
+        let pages = parent.slots()?;
+        parent.end()?;
         if level > 0 && pages.last().is_none_or(|&(slot, _)| slot == 0) {
-            return Err("the new index has a needless level".into());
+            return Err("the file index has a needless level".into());
         }
         for (slot, page) in pages {
-            store.read_page(&page, level, u64::from(slot))?;
+            index.read_page(&page, level, u64::from(slot), get)?;
         }
-        let entries = store
-            .records
+        let entries = index.entries();
+        check_tree(&entries, index.next_inode)
+            .map_err(|error| format!("the file index is wrong: {error}"))?;
+        Ok(index)
+    }
+
+    fn entries(&self) -> BTreeMap<u64, Entry> {
+        self.records
             .iter()
             .map(|(&inode, record)| (inode, record.entry.clone()))
-            .collect();
-        check_tree(&entries, store.next_inode)
-            .map_err(|error| format!("the new index is wrong: {error}"))?;
-        Ok(store)
+            .collect()
     }
 
-    fn wire(&self, reference: &ObjectRef, limit: usize) -> Result<Vec<u8>> {
-        let path = self
-            .path
-            .join("_zdrive-v3/objects")
-            .join(format!("{}.z3", hex(&reference.id)));
-        let wire = read_bounded(&path, limit as u64 + 40)?;
-        if fingerprint(&wire) != reference.digest {
-            return Err(format!("{} was not written correctly", path.display()));
-        }
-        Ok(wire)
-    }
-
-    fn metadata(&mut self, kind: &str, reference: &ObjectRef) -> Result<Vec<u8>> {
-        self.metadata_objects
-            .insert(format!("{}.z3", hex(&reference.id)).into());
-        let limit = if kind == "index" { 256 } else { 64 } * 1024;
-        let label = [
-            b"zerotrust-drive\0v3\0object\0".as_slice(),
-            kind.as_bytes(),
-            b"\0",
-            &reference.id,
-        ]
-        .concat();
-        open(&self.key, &label, &self.wire(reference, limit)?)
-            .ok_or_else(|| format!("a new {kind} record cannot be decrypted"))
-    }
-
-    fn read_page(&mut self, page: &ObjectRef, level: u8, number: u64) -> Result<()> {
-        let page = self.metadata("index", page)?;
+    fn read_page(&mut self, page: &R, level: u8, number: u64, get: &mut Get<'_, R>) -> Result<()> {
+        let page = get("index", page)?;
         let mut page = Decoder(&page);
-        page.expect(3)?;
+        page.expect(R::FORMAT)?;
         if page.u8()? != level || page.u64()? != number {
-            return Err("a new index page is in the wrong place".into());
+            return Err("an index page is in the wrong place".into());
         }
         if level > 0 {
             let children = page.slots()?;
             page.end()?;
             for (slot, child) in children {
-                self.read_page(&child, level - 1, number * 256 + u64::from(slot))?;
+                self.read_page(&child, level - 1, number * 256 + u64::from(slot), get)?;
             }
             return Ok(());
         }
@@ -2138,142 +2243,782 @@ impl NewStore {
                     .last_key_value()
                     .is_some_and(|(&last, _)| last >= inode)
             {
-                return Err("a new index page is out of order".into());
+                return Err("an index page is out of order".into());
             }
-            let record = NewRecord::decode(&mut page)?;
-            self.records.insert(inode, record);
+            self.records.insert(inode, Record::decode(&mut page)?);
         }
         if count == 0 {
-            return Err("a new index page is empty".into());
+            return Err("an index page is empty".into());
         }
         page.end()
     }
+}
 
-    /// Reads a whole file and notes the objects that it uses.
-    fn content_digest(
+/// Lists the stored chunks of a file in ascending order.
+fn read_tree<R: Reference>(
+    get: &mut Get<'_, R>,
+    top: R,
+    levels: u8,
+    size: u64,
+) -> Result<Vec<(u64, R)>> {
+    fn walk<R: Reference>(
+        get: &mut Get<'_, R>,
+        node: R,
+        level: u8,
+        first: u64,
+        chunks: &mut Vec<(u64, R)>,
+    ) -> Result<()> {
+        if level == 0 {
+            chunks.push((first, node));
+            return Ok(());
+        }
+        let node = get("tree", &node)?;
+        let mut node = Decoder(&node);
+        node.expect(R::FORMAT)?;
+        if node.u8()? != level {
+            return Err("a chunk list is in the wrong place".into());
+        }
+        let children = node.slots()?;
+        node.end()?;
+        for (slot, child) in children {
+            let number = first + (u64::from(slot) << (8 * (u32::from(level) - 1)));
+            walk(get, child, level - 1, number, chunks)?;
+        }
+        Ok(())
+    }
+
+    // 64-bit sizes have at most 2^42 chunks of 4 MiB.
+    if levels > 6 {
+        return Err("a chunk list has too many levels".into());
+    }
+    let mut chunks = Vec::new();
+    walk(get, top, levels, 0, &mut chunks)?;
+    let last = chunks.last().map_or(0, |&(last, _)| last);
+    if levels > 0 && last < 1 << (8 * (u32::from(levels) - 1)) {
+        return Err("a chunk list has a needless level".into());
+    }
+    if size == 0 || last > (size - 1) / CHUNK as u64 {
+        return Err("it has data after its end".into());
+    }
+    Ok(chunks)
+}
+
+// ---------------------------------------------------------------------------
+// Encryption of format 4
+// ---------------------------------------------------------------------------
+
+/// Every page of a message is encrypted alone and followed by its tag.
+const PAGE: usize = 64 * 1024;
+
+fn derive(secret: &Key, store_id: &[u8; 16], purpose: &[&[u8]]) -> Key {
+    let mut key = [0; 32];
+    hkdf::Hkdf::<sha2::Sha256>::new(Some(store_id), secret)
+        .expand(&purpose.concat(), &mut key)
+        .expect("HKDF can always give 32 bytes");
+    key
+}
+
+fn save_key(key: &Key, store_id: &[u8; 16], save: &SaveId) -> Key {
+    derive(
+        key,
+        store_id,
+        &[
+            b"zerotrust-drive v4 save",
+            &save.number.to_le_bytes(),
+            &save.id,
+        ],
+    )
+}
+
+/// The key of a save is used for no other file, so page numbers are enough.
+fn page_nonce(number: u64, last: bool) -> [u8; 12] {
+    let mut nonce = [0; 12];
+    nonce[3..11].copy_from_slice(&number.to_be_bytes());
+    nonce[11] = last.into();
+    nonce
+}
+
+fn seal_v4(key: &Key, nonce: [u8; 12], label: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
+    use aes_gcm::aead::{Aead, KeyInit, Payload};
+    aes_gcm::Aes256Gcm::new(key.into())
+        .encrypt(
+            &nonce.into(),
+            Payload {
+                msg: plaintext,
+                aad: label,
+            },
+        )
+        .map_err(|_| "encryption failed".into())
+}
+
+fn open_v4(key: &Key, nonce: [u8; 12], label: &[u8], wire: &[u8]) -> Option<Vec<u8>> {
+    use aes_gcm::aead::{Aead, KeyInit, Payload};
+    aes_gcm::Aes256Gcm::new(key.into())
+        .decrypt(
+            &nonce.into(),
+            Payload {
+                msg: wire,
+                aad: label,
+            },
+        )
+        .ok()
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyFile {
+    format_version: u32,
+    cipher: String,
+    algorithm: String,
+    salt: [u8; 16],
+    m_cost: u32,
+    t_cost: u32,
+    p_cost: u32,
+    store_id: [u8; 16],
+    passphrase_check: Key,
+    locked_data_key: Vec<u8>,
+}
+
+const PASSPHRASE_CHECK: &[u8] = b"zerotrust-drive v4 passphrase check";
+const LOCK: &[u8] = b"zerotrust-drive v4 lock";
+
+impl KeyFile {
+    /// Ties the locked key to every other value of the file.
+    fn label(&self) -> Vec<u8> {
+        let mut label = Encoder(b"zerotrust-drive v4 key file".to_vec());
+        label
+            .u32(self.format_version)
+            .bytes(self.cipher.as_bytes())
+            .bytes(self.algorithm.as_bytes())
+            .bytes(&self.salt)
+            .u32(self.m_cost)
+            .u32(self.t_cost)
+            .u32(self.p_cost)
+            .raw(&self.store_id)
+            // This key file replaces no other one.
+            .u32(0);
+        label.0
+    }
+}
+
+fn lock_key(passphrase: &str, costs: Costs, key: &Key, store_id: [u8; 16]) -> Result<Vec<u8>> {
+    let salt = random()?;
+    let costs = Costs {
+        memory: costs.memory.max(DEFAULT_COSTS.memory),
+        passes: costs.passes.max(DEFAULT_COSTS.passes),
+        lanes: costs.lanes.max(DEFAULT_COSTS.lanes),
+    };
+    let passphrase_key = derive_key(passphrase, &salt, costs)?;
+    let mut file = KeyFile {
+        format_version: 3,
+        cipher: "aes-256-gcm".into(),
+        algorithm: "argon2id".into(),
+        salt,
+        m_cost: costs.memory,
+        t_cost: costs.passes,
+        p_cost: costs.lanes,
+        store_id,
+        passphrase_check: derive(&passphrase_key, &store_id, &[PASSPHRASE_CHECK]),
+        locked_data_key: Vec::new(),
+    };
+    // The salt is new, so this key locks nothing else.
+    let lock = derive(&passphrase_key, &store_id, &[LOCK]);
+    file.locked_data_key = seal_v4(&lock, [0; 12], &file.label(), key)?;
+    serde_json::to_vec_pretty(&file).map_err(|error| format!("cannot write the key file: {error}"))
+}
+
+// ---------------------------------------------------------------------------
+// Writing format 4
+// ---------------------------------------------------------------------------
+
+const NAMESPACE: &str = "_zdrive-v4";
+const SAVES: &str = "saves";
+/// A save file gets no more objects once it has this size.
+const SAVE_BYTES: u64 = 64 << 20;
+/// How many ids of earlier saves a history page holds.
+const IDS_PER_PAGE: usize = 256;
+/// How many history pages the next level combines.
+const PAGES_PER_PAGE: usize = 64;
+
+/// Receives the files of the new store. Without a directory it only counts.
+///
+/// The data is spread over several saves, because later versions of the drive
+/// replace whole files. Every save but the last describes an empty drive.
+struct Target {
+    directory: Option<PathBuf>,
+    key: Key,
+    store_id: [u8; 16],
+    save_bytes: u64,
+    /// The index record of the root directory.
+    root: Vec<u8>,
+    save: OpenSave,
+    /// The ids of the last saves that no history page lists yet.
+    recent: Vec<[u8; 16]>,
+    /// For each level, the history pages that no higher page lists yet.
+    pages: Vec<Vec<Place>>,
+    written: Vec<PathBuf>,
+    /// Space for all files so far, in blocks of 4 KiB.
+    space: u64,
+}
+
+struct OpenSave {
+    id: SaveId,
+    key: Key,
+    file: Option<File>,
+    path: PathBuf,
+    /// Bytes that are not encrypted yet: at least one, once there are any,
+    /// because only the end of the file shows which page is the last.
+    buffer: Vec<u8>,
+    pages: u64,
+    length: u64,
+    holds_objects: bool,
+}
+
+impl Target {
+    fn new(directory: Option<&Path>, save_bytes: u64, root: &Entry) -> Result<Self> {
+        if let Some(directory) = directory {
+            for path in [
+                directory.join(NAMESPACE),
+                directory.join(NAMESPACE).join(SAVES),
+            ] {
+                fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&path)
+                    .map_err(|error| format!("cannot create {}: {error}", path.display()))?;
+                step("directory created");
+            }
+        }
+        let key = random()?;
+        let store_id = random()?;
+        Ok(Self {
+            save: OpenSave::create(directory, &key, &store_id, 1)?,
+            directory: directory.map(Path::to_path_buf),
+            key,
+            store_id,
+            save_bytes,
+            root: encode_record(ROOT_INODE, root, &Content::<Place>::Zeros),
+            recent: Vec::new(),
+            pages: Vec::new(),
+            written: Vec::new(),
+            space: 0,
+        })
+    }
+
+    fn put(&mut self, object: &[u8]) -> Result<Place> {
+        if self.save.holds_objects && self.save.length + object.len() as u64 > self.save_bytes {
+            self.next_save()?;
+        }
+        self.save.holds_objects = true;
+        self.save.append(object)
+    }
+
+    /// Writes the index and with it the last save.
+    fn finish(&mut self, records: &[(u64, Vec<u8>)], next_inode: u64) -> Result<()> {
+        let index = write_index(&mut |_, object| self.put(object), records, next_inode)?;
+        self.finish_save(&index)
+    }
+
+    fn next_save(&mut self) -> Result<()> {
+        let empty_drive = [(ROOT_INODE, self.root.clone())];
+        let save = &mut self.save;
+        let index = write_index(
+            &mut |_, object| save.append(object),
+            &empty_drive,
+            ROOT_INODE + 1,
+        )?;
+        self.finish_save(&index)?;
+
+        let SaveId { number, id } = self.save.id;
+        self.save = OpenSave::create(
+            self.directory.as_deref(),
+            &self.key,
+            &self.store_id,
+            number + 1,
+        )?;
+        self.recent.push(id);
+        if self.recent.len() < IDS_PER_PAGE {
+            return Ok(());
+        }
+        let mut covered = IDS_PER_PAGE as u64;
+        let mut page = Encoder::default();
+        page.u32(Place::FORMAT)
+            .u8(0)
+            .u64(number / covered - 1)
+            .u32(self.recent.len() as u32)
+            .raw(self.recent.as_flattened());
+        self.recent.clear();
+        for level in 0.. {
+            let place = self.save.append(&page.0)?;
+            if self.pages.len() == level {
+                self.pages.push(Vec::new());
+            }
+            self.pages[level].push(place);
+            if self.pages[level].len() < PAGES_PER_PAGE {
+                break;
+            }
+            covered *= PAGES_PER_PAGE as u64;
+            page = Encoder::default();
+            page.u32(Place::FORMAT)
+                .u8(level as u8 + 1)
+                .u64(number / covered - 1);
+            encode_places(&mut page, &self.pages[level]);
+            self.pages[level].clear();
+        }
+        Ok(())
+    }
+
+    fn finish_save(&mut self, index: &[u8]) -> Result<()> {
+        let mut record = Encoder::default();
+        record
+            .u32(Place::FORMAT)
+            .raw(&self.store_id)
+            .u64(self.save.id.number)
+            .u32(self.recent.len() as u32)
+            .raw(self.recent.as_flattened())
+            .u32(self.pages.len() as u32);
+        for pages in &self.pages {
+            encode_places(&mut record, pages);
+        }
+        record.raw(index);
+        let length = record.0.len() as u32;
+        record.u32(length);
+        self.space += blocks(self.save.finish(&record.0)?);
+        if self.directory.is_some() {
+            self.written.push(self.save.path.clone());
+            step("save written");
+        }
+        Ok(())
+    }
+
+    fn put_file(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
+        self.space += blocks(bytes.len() as u64);
+        if let Some(directory) = &self.directory {
+            let path = directory.join(name);
+            create_file(&path)?
+                .write_all(bytes)
+                .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+            self.written.push(path);
+            step("file written");
+        }
+        Ok(())
+    }
+
+    fn sync(&self) -> Result<()> {
+        let Some(directory) = &self.directory else {
+            return Ok(());
+        };
+        for path in &self.written {
+            sync_file(path)?;
+        }
+        step("files synced");
+        sync_directory(&directory.join(NAMESPACE).join(SAVES))?;
+        sync_directory(&directory.join(NAMESPACE))?;
+        sync_directory(directory)
+    }
+}
+
+impl OpenSave {
+    fn create(
+        directory: Option<&Path>,
+        key: &Key,
+        store_id: &[u8; 16],
+        number: u64,
+    ) -> Result<Self> {
+        let id = SaveId {
+            number,
+            id: random()?,
+        };
+        let mut save = Self {
+            id,
+            key: save_key(key, store_id, &id),
+            file: None,
+            path: PathBuf::new(),
+            buffer: Vec::new(),
+            pages: 0,
+            length: 0,
+            holds_objects: false,
+        };
+        if let Some(directory) = directory {
+            save.path = directory.join(NAMESPACE).join(SAVES).join(id.file_name());
+            save.file = Some(create_file(&save.path)?);
+            step("save created");
+        }
+        Ok(save)
+    }
+
+    fn append(&mut self, object: &[u8]) -> Result<Place> {
+        let too_long = |_| "a save file became too long".to_string();
+        let place = Place {
+            save: self.id,
+            offset: self.length.try_into().map_err(too_long)?,
+            length: object.len().try_into().map_err(too_long)?,
+        };
+        self.length += object.len() as u64;
+        self.buffer.extend_from_slice(object);
+        let complete = self.buffer.len().saturating_sub(1) / PAGE * PAGE;
+        let rest = self.buffer.split_off(complete);
+        let pages = std::mem::replace(&mut self.buffer, rest);
+        self.write_pages(&pages, false)?;
+        Ok(place)
+    }
+
+    /// Adds the save record and returns the length of the file.
+    fn finish(&mut self, record: &[u8]) -> Result<u64> {
+        self.append(record)?;
+        let last = std::mem::take(&mut self.buffer);
+        self.write_pages(&last, true)?;
+        self.file = None;
+        Ok(self.length + self.pages * TAG as u64)
+    }
+
+    fn write_pages(&mut self, plaintext: &[u8], last: bool) -> Result<()> {
+        for page in plaintext.chunks(PAGE) {
+            if let Some(file) = &mut self.file {
+                let wire = seal_v4(&self.key, page_nonce(self.pages, last), b"", page)?;
+                file.write_all(&wire)
+                    .map_err(|error| format!("cannot write {}: {error}", self.path.display()))?;
+            }
+            self.pages += 1;
+        }
+        Ok(())
+    }
+}
+
+fn encode_places(encoder: &mut Encoder, places: &[Place]) {
+    encoder.u32(places.len() as u32);
+    for place in places {
+        place.encode(encoder);
+    }
+}
+
+fn create_file(path: &Path) -> Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|error| format!("cannot create {}: {error}", path.display()))
+}
+
+fn blocks(bytes: u64) -> u64 {
+    bytes.next_multiple_of(4096)
+}
+
+// ---------------------------------------------------------------------------
+// Reading format 4 back. Shares only key derivation with the writer
+// ---------------------------------------------------------------------------
+
+struct NewStore {
+    directory: PathBuf,
+    saves: Vec<NewSave>,
+    next_inode: u64,
+    records: BTreeMap<u64, Record<Place>>,
+    /// Everything that was read so far.
+    used: RefCell<BTreeSet<Place>>,
+    /// The page that was read last. Most objects are small and side by side.
+    page: RefCell<Option<NewPage>>,
+}
+
+struct NewSave {
+    id: SaveId,
+    key: Key,
+    /// Length of the plaintext.
+    length: u64,
+    /// Length of the part before the save record.
+    objects: u64,
+}
+
+struct NewPage {
+    save: u64,
+    file: File,
+    number: u64,
+    bytes: Vec<u8>,
+}
+
+impl NewStore {
+    fn open(path: &Path, passphrase: &str) -> Result<Self> {
+        let key_file: KeyFile = parse(
+            "the new key file",
+            &read_bounded(&path.join("_kdf.json"), MAX_KEY_FILE)?,
+        )?;
+        let costs = Costs {
+            memory: key_file.m_cost,
+            passes: key_file.t_cost,
+            lanes: key_file.p_cost,
+        };
+        let store_id = key_file.store_id;
+        let passphrase_key = derive_key(passphrase, &key_file.salt, costs)?;
+        if derive(&passphrase_key, &store_id, &[PASSPHRASE_CHECK]) != key_file.passphrase_check {
+            return Err("the new key file has a wrong passphrase check".into());
+        }
+        let lock = derive(&passphrase_key, &store_id, &[LOCK]);
+        let key = open_v4(&lock, [0; 12], &key_file.label(), &key_file.locked_data_key)
+            .and_then(|key| Key::try_from(key).ok())
+            .ok_or("the new key file cannot be opened")?;
+
+        if names_in(&path.join(NAMESPACE))? != [SAVES] {
+            return Err("the new store has unknown files".into());
+        }
+        let directory = path.join(NAMESPACE).join(SAVES);
+        let mut store = Self {
+            saves: Vec::new(),
+            directory,
+            next_inode: 0,
+            records: BTreeMap::new(),
+            used: RefCell::default(),
+            page: RefCell::new(None),
+        };
+        for name in names_in(&store.directory)? {
+            let number = store.saves.len() as u64 + 1;
+            let id = name
+                .strip_prefix(&format!("{number:020}-"))
+                .and_then(unhex)
+                .ok_or("a new save is missing or has a wrong name")?;
+            let id = SaveId { number, id };
+            let path = store.directory.join(&name);
+            let length = fs::symlink_metadata(&path)
+                .map_err(|error| at(&path, error))?
+                .len();
+            store.saves.push(NewSave {
+                id,
+                key: save_key(&key, &store_id, &id),
+                length: length - length.div_ceil((PAGE + TAG) as u64) * TAG as u64,
+                objects: 0,
+            });
+        }
+        let mut checked = HashSet::new();
+        for number in 0..store.saves.len() {
+            let index = store.read_save(number, &store_id, &mut checked)?;
+            if number + 1 < store.saves.len() {
+                if index.records.len() != 1 || index.next_inode != 2 {
+                    return Err("an unfinished state of the new store has files".into());
+                }
+            } else {
+                store.next_inode = index.next_inode;
+                store.records = index.records;
+            }
+        }
+        if store.records.is_empty() {
+            return Err("the new store has no saves".into());
+        }
+        Ok(store)
+    }
+
+    fn read_save(
+        &mut self,
+        number: usize,
+        store_id: &[u8; 16],
+        checked: &mut HashSet<Place>,
+    ) -> Result<Index<Place>> {
+        let save = &self.saves[number];
+        let end = save.length.checked_sub(4).ok_or("a new save is empty")?;
+        let length = self.read_range(save, end, 4)?;
+        let length = Decoder(&length).u32()?;
+        let start = end
+            .checked_sub(length.into())
+            .ok_or("a new save record is too long")?;
+        let record = self.read_range(save, start, length as usize)?;
+        self.saves[number].objects = start;
+
+        let mut record = Decoder(&record);
+        record.expect(4)?;
+        if record.array::<16>()? != *store_id || record.u64()? != number as u64 + 1 {
+            return Err("a new save record is in the wrong file".into());
+        }
+        // The saves before this one: `number` of them.
+        let paged = number / 256;
+        if record.u32()? as usize != number % 256 {
+            return Err("a new save lists a wrong number of earlier saves".into());
+        }
+        for earlier in &self.saves[paged * 256..number] {
+            if record.array()? != earlier.id.id {
+                return Err("a new save names a wrong earlier save".into());
+            }
+        }
+        let mut lists = Vec::new();
+        for _ in 0..record.u32()? {
+            let mut places = Vec::new();
+            for _ in 0..record.u32()? {
+                places.push(Place::decode(&mut record)?);
+            }
+            lists.push(places);
+        }
+        // Pages of all levels together, oldest first.
+        let mut covered = 0;
+        for (level, places) in lists.iter().enumerate().rev() {
+            for &place in places {
+                covered = self.check_history(place, level, covered, checked)?;
+            }
+            if places.len() > 63 {
+                return Err("a new save lists too many history pages".into());
+            }
+        }
+        if covered != paged || lists.last().is_some_and(Vec::is_empty) {
+            return Err("a new save lists wrong history pages".into());
+        }
+        Index::read(record, &mut |kind, place| self.object(kind, place))
+    }
+
+    /// Checks a history page that starts at the id page `first`, and returns
+    /// the id page after it.
+    fn check_history(
         &self,
-        record: &NewRecord,
-        objects: &mut HashSet<OsString>,
-    ) -> Result<[u8; 32]> {
+        place: Place,
+        level: usize,
+        first: usize,
+        checked: &mut HashSet<Place>,
+    ) -> Result<usize> {
+        let wrong = "a history page of the new store is wrong";
+        let covers = 64_usize.checked_pow(level as u32).ok_or(wrong)?;
+        if !checked.insert(place) {
+            return Ok(first + covers);
+        }
+        let page = self.object("history", &place)?;
+        let mut page = Decoder(&page);
+        page.expect(4)?;
+        if usize::from(page.u8()?) != level || page.u64()? != (first / covers) as u64 {
+            return Err(wrong.into());
+        }
+        if level == 0 {
+            let saves = self.saves.get(first * 256..(first + 1) * 256);
+            let saves = saves.filter(|_| page.u32() == Ok(256)).ok_or(wrong)?;
+            for save in saves {
+                if page.array()? != save.id.id {
+                    return Err(wrong.into());
+                }
+            }
+        } else {
+            if page.u32()? != 64 {
+                return Err(wrong.into());
+            }
+            let mut next = first;
+            for _ in 0..64 {
+                next = self.check_history(Place::decode(&mut page)?, level - 1, next, checked)?;
+            }
+        }
+        page.end()?;
+        Ok(first + covers)
+    }
+
+    fn object(&self, kind: &str, place: &Place) -> Result<Vec<u8>> {
+        let limit = match kind {
+            "data" => CHUNK,
+            "index" => 256 * 1024,
+            _ => 64 * 1024,
+        };
+        let end = u64::from(place.offset) + u64::from(place.length);
+        let save = place
+            .save
+            .number
+            .checked_sub(1)
+            .and_then(|number| self.saves.get(number as usize))
+            .filter(|save| save.id == place.save && end <= save.objects)
+            .ok_or("the new store refers to something that it does not hold")?;
+        if place.length == 0 || place.length as usize > limit {
+            return Err(format!("a new {kind} object has a wrong length"));
+        }
+        self.used.borrow_mut().insert(*place);
+        self.read_range(save, place.offset.into(), place.length as usize)
+    }
+
+    fn read_range(&self, save: &NewSave, offset: u64, length: usize) -> Result<Vec<u8>> {
+        let mut bytes = Vec::with_capacity(length);
+        while bytes.len() < length {
+            let position = offset + bytes.len() as u64;
+            let number = position / 65_536;
+            let start = (position % 65_536) as usize;
+            let mut cache = self.page.borrow_mut();
+            let page = match cache.take() {
+                Some(page) if page.save == save.id.number && page.number == number => page,
+                last => self.read_page(save, number, last)?,
+            };
+            let available = page
+                .bytes
+                .get(start..)
+                .filter(|rest| !rest.is_empty())
+                .ok_or("a new save is too short")?;
+            let take = available.len().min(length - bytes.len());
+            bytes.extend_from_slice(&available[..take]);
+            *cache = Some(page);
+        }
+        Ok(bytes)
+    }
+
+    fn read_page(&self, save: &NewSave, number: u64, last: Option<NewPage>) -> Result<NewPage> {
+        let path = self.directory.join(save.id.file_name());
+        let file = match last {
+            Some(page) if page.save == save.id.number => page.file,
+            _ => File::open(&path).map_err(|error| at(&path, error))?,
+        };
+        let start = number * 65_536;
+        let length = save.length.saturating_sub(start).min(65_536) as usize;
+        let mut wire = vec![0; length + 16];
+        file.read_exact_at(&mut wire, number * 65_552)
+            .map_err(|error| at(&path, error))?;
+        let mut nonce = [0; 12];
+        nonce[3..11].copy_from_slice(&number.to_be_bytes());
+        nonce[11] = u8::from(start + 65_536 >= save.length);
+        let bytes = open_v4(&save.key, nonce, b"", &wire)
+            .ok_or_else(|| format!("{} was not written correctly", path.display()))?;
+        Ok(NewPage {
+            save: save.id.number,
+            file,
+            number,
+            bytes,
+        })
+    }
+
+    /// Reads a whole file.
+    fn content_digest(&self, record: &Record<Place>) -> Result<[u8; 32]> {
         let size = record.entry.size;
         let mut digest = ContentDigest::new(size);
         match &record.content {
-            NewContent::Zeros => {}
-            NewContent::Inline(bytes) => {
-                if bytes.is_empty()
-                    || bytes.len() > 256
-                    || bytes.len() as u64 > size
-                    || bytes.last() == Some(&0)
-                {
-                    return Err("the short contents of a new record are wrong".into());
-                }
-                digest.add(0, bytes);
-            }
-            NewContent::Stored { levels, reference } => {
-                let last = size
-                    .checked_sub(1)
-                    .ok_or("an empty file has contents in the new store")?
-                    / CHUNK as u64;
-                let highest =
-                    self.digest_tree(reference, *levels, 0, last, size, objects, &mut digest)?;
-                if *levels > 0 && highest < 1 << (8 * (u32::from(*levels) - 1)) {
-                    return Err("a new chunk list has a needless level".into());
+            Content::Zeros => {}
+            Content::Inline(bytes) => digest.add(0, bytes),
+            Content::Stored { levels, top } => {
+                let get = &mut |kind: &str, place: &Place| self.object(kind, place);
+                for (number, place) in read_tree(get, *top, *levels, size)? {
+                    let bytes = self.object("data", &place)?;
+                    if bytes.last() == Some(&0) || bytes.len() as u64 > size - number * CHUNK as u64
+                    {
+                        return Err("a new chunk does not fit its file".into());
+                    }
+                    digest.add(number, &bytes);
                 }
             }
         }
         Ok(digest.finish())
     }
 
-    /// Returns the highest chunk number below `node`.
-    #[allow(clippy::too_many_arguments)]
-    fn digest_tree(
-        &self,
-        node: &ObjectRef,
-        level: u8,
-        first: u64,
-        last: u64,
-        size: u64,
-        objects: &mut HashSet<OsString>,
-        digest: &mut ContentDigest,
-    ) -> Result<u64> {
-        let name = format!("{}.z3", hex(&node.id));
-        objects.insert(name.into());
-        if level == 0 {
-            let wire = self.wire(node, CHUNK)?;
-            let label = [b"zerotrust-drive\0v2\0object\0data\0".as_slice(), &node.id].concat();
-            let bytes = open(&self.key, &label, &wire).ok_or("a new chunk cannot be decrypted")?;
-            let trimmed = trim_zeros(&bytes);
-            if first > last
-                || trimmed.is_empty()
-                || bytes.len() as u64 > size - first * CHUNK as u64
-            {
-                return Err("a new chunk does not fit its file".into());
+    /// After all files were read: every byte of every save must have been one
+    /// of the objects in use or the save record, and none of them two.
+    fn check_all_bytes_are_used(&self) -> Result<()> {
+        let mut ends = vec![0; self.saves.len()];
+        for place in self.used.borrow().iter() {
+            let end = &mut ends[place.save.number as usize - 1];
+            if u64::from(place.offset) != *end {
+                return Err("the new store has unused or shared bytes".into());
             }
-            digest.add(first, trimmed);
-            return Ok(first);
+            *end += u64::from(place.length);
         }
-        let label = [b"zerotrust-drive\0v3\0object\0tree\0".as_slice(), &node.id].concat();
-        let plaintext = open(&self.key, &label, &self.wire(node, 64 * 1024)?)
-            .ok_or("a new chunk list cannot be decrypted")?;
-        let mut decoder = Decoder(&plaintext);
-        decoder.expect(3)?;
-        if decoder.u8()? != level {
-            return Err("a new chunk list is in the wrong place".into());
+        if ends.iter().ne(self.saves.iter().map(|save| &save.objects)) {
+            return Err("the new store has unused bytes".into());
         }
-        let children = decoder.slots()?;
-        decoder.end()?;
-        let mut highest = first;
-        for (slot, child) in children {
-            let number = first + (u64::from(slot) << (8 * (u32::from(level) - 1)));
-            highest = self.digest_tree(&child, level - 1, number, last, size, objects, digest)?;
-        }
-        Ok(highest)
-    }
-
-    fn object_names(&self) -> Result<HashSet<OsString>> {
-        let directory = self.path.join("_zdrive-v3/objects");
-        fs::read_dir(&directory)
-            .and_then(|entries| entries.map(|entry| Ok(entry?.file_name())).collect())
-            .map_err(|error| at(&directory, error))
+        Ok(())
     }
 }
 
-impl NewRecord {
-    fn decode(page: &mut Decoder<'_>) -> Result<Self> {
-        let name = String::from_utf8(page.bytes()?.to_vec())
-            .map_err(|_| "a new record has an invalid name")?;
-        let mut entry = Entry {
-            name,
-            parent: page.u64()?,
-            directory: false,
-            mode: u16::from_le_bytes(page.array()?),
-            uid: page.u32()?,
-            gid: page.u32()?,
-            accessed: page.i64()?,
-            modified: page.i64()?,
-            changed: page.i64()?,
-            size: 0,
-            content: OldContent::None,
-        };
-        let mut content = NewContent::Zeros;
-        match page.u8()? {
-            0 => entry.directory = true,
-            1 => {
-                entry.size = page.u64()?;
-                content = match page.u8()? {
-                    0 => NewContent::Zeros,
-                    1 => NewContent::Inline(page.bytes()?.to_vec()),
-                    2 => NewContent::Stored {
-                        levels: page.u8()?,
-                        reference: page.reference()?,
-                    },
-                    _ => return Err("a new record has unknown contents".into()),
-                };
-            }
-            _ => return Err("a new record has an unknown type".into()),
-        }
-        Ok(Self { entry, content })
-    }
+/// The names in a directory, sorted.
+fn names_in(directory: &Path) -> Result<Vec<String>> {
+    let mut names = fs::read_dir(directory)
+        .and_then(|entries| {
+            entries
+                .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+                .collect::<std::io::Result<Vec<_>>>()
+        })
+        .map_err(|error| at(directory, error))?;
+    names.sort();
+    Ok(names)
 }
 
 // ---------------------------------------------------------------------------
@@ -2384,14 +3129,7 @@ fn check_leftover_work(work: &Path) -> Result<()> {
     if !exists(work)? {
         return Ok(());
     }
-    let ours = [
-        "_kdf.json",
-        "_root.age",
-        NAMESPACE,
-        "_probe-a",
-        "_probe-b",
-        ".DS_Store",
-    ];
+    let ours = ["_kdf.json", NAMESPACE, "_probe-a", "_probe-b", ".DS_Store"];
     let is_ours = fs::symlink_metadata(work).is_ok_and(|metadata| metadata.is_dir())
         && fs::read_dir(work)
             .map_err(|error| at(work, error))?
@@ -2517,26 +3255,6 @@ fn free_space(path: &Path) -> Result<u64> {
     };
     #[allow(clippy::unnecessary_cast, reason = "the types differ between systems")]
     Ok((info.f_bavail as u64).saturating_mul(info.f_frsize as u64))
-}
-
-/// Whether a copied file shares its blocks with the original on this disk.
-fn shares_blocks(path: &Path) -> Result<bool> {
-    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|error| error.to_string())?;
-    // SAFETY: `statfs` is plain data, and the call only writes to it.
-    let info = unsafe {
-        let mut info: libc::statfs = std::mem::zeroed();
-        if libc::statfs(c_path.as_ptr(), &mut info) != 0 {
-            return Err(at(path, io::Error::last_os_error()));
-        }
-        info
-    };
-    #[cfg(target_os = "macos")]
-    let shares = info
-        .f_fstypename
-        .starts_with(&b"apfs\0".map(|byte| byte as libc::c_char));
-    #[cfg(target_os = "linux")]
-    let shares = i128::from(info.f_type) == i128::from(libc::BTRFS_SUPER_MAGIC);
-    Ok(shares)
 }
 
 fn human(bytes: u64) -> String {
@@ -2681,10 +3399,11 @@ mod tests {
 
     const PASSPHRASE: &str = "format-fixture-passphrase";
     const OLD_PASSPHRASE: &str = "old stores passphrase";
-    const FIXTURES: [(&str, &str); 3] = [
+    const FIXTURES: [(&str, &str); 4] = [
         ("v0", OLD_PASSPHRASE),
         ("v1", PASSPHRASE),
         ("v2", PASSPHRASE),
+        ("v3", PASSPHRASE),
     ];
 
     /// Kills the process at the step whose number `UPGRADE_TEST_KILL_AT` holds.
@@ -2749,6 +3468,7 @@ mod tests {
                 store: self.store(),
                 dry_run,
                 accept,
+                save_bytes: SAVE_BYTES,
             };
             upgrade(&options, || Ok(passphrase.to_string()))
         }
@@ -2802,10 +3522,28 @@ mod tests {
         all
     }
 
+    fn seal(key: &Key, associated: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
+        use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+        let nonce: [u8; NONCE] = random()?;
+        let ciphertext = chacha20poly1305::XChaCha20Poly1305::new(key.into())
+            .encrypt(
+                &nonce.into(),
+                Payload {
+                    msg: plaintext,
+                    aad: associated,
+                },
+            )
+            .map_err(|_| "encryption failed")?;
+        Ok([&nonce[..], &ciphertext].concat())
+    }
+
     fn digest_of(bytes: &[u8]) -> [u8; 32] {
         let mut digest = ContentDigest::new(bytes.len() as u64);
         for (number, chunk) in bytes.chunks(CHUNK).enumerate() {
-            digest.add(number as u64, trim_zeros(chunk));
+            let trimmed = trim_zeros(chunk);
+            if !trimmed.is_empty() {
+                digest.add(number as u64, trimmed);
+            }
         }
         digest.finish()
     }
@@ -2833,6 +3571,13 @@ mod tests {
             return files;
         }
         add("/hello.txt", b"zerotrust-drive format fixture\n".to_vec());
+        if name == "v3" {
+            let mut two_chunks = vec![0xa5; 1000];
+            two_chunks.resize(CHUNK, 0);
+            two_chunks.extend(b"second chunk");
+            add("/one-object.bin", vec![0x5a; 1000]);
+            add("/two-objects.bin", two_chunks);
+        }
         files
     }
 
@@ -2862,20 +3607,20 @@ mod tests {
             }
             path
         };
-        let mut objects = HashSet::new();
         for (&inode, record) in &new.records {
             if record.entry.is_file() {
                 let path = path_of(inode);
                 let bytes = files.remove(&path).unwrap_or_else(|| panic!("{path}"));
                 assert_eq!(record.entry.size, bytes.len() as u64, "{path}");
                 assert_eq!(
-                    new.content_digest(record, &mut objects).unwrap(),
+                    new.content_digest(record).unwrap(),
                     digest_of(&bytes),
                     "{path}"
                 );
             }
         }
         assert!(files.is_empty(), "missing: {:?}", files.keys());
+        new.check_all_bytes_are_used().unwrap();
         new
     }
 
@@ -3025,10 +3770,7 @@ mod tests {
                 digest.add(*number, bytes);
             }
             assert_eq!(file.entry.size, size);
-            assert_eq!(
-                new.content_digest(file, &mut HashSet::new()).unwrap(),
-                digest.finish()
-            );
+            assert_eq!(new.content_digest(file).unwrap(), digest.finish());
         }
         for damaged in [
             &[(301, &b"past the end"[..])][..],
@@ -3044,31 +3786,421 @@ mod tests {
     }
 
     #[test]
-    fn data_of_format_2_is_copied_and_older_data_gets_a_new_key() {
-        let scene = Scene::fixture("v2");
-        put_large_file(&scene, &[(0, &[1; 300]), (1, &[2; 300])], 2 * CHUNK as u64);
-        let before = snapshot(&scene.store());
-        scene.upgrade(PASSPHRASE).unwrap();
-        let after = snapshot(&scene.store());
-        let objects = |files: &BTreeMap<PathBuf, Option<Vec<u8>>>, suffix: &str| {
-            files
-                .iter()
-                .filter(|(name, _)| name.extension().is_some_and(|found| found == suffix))
-                .map(|(name, bytes)| (name.file_stem().unwrap().to_owned(), bytes.clone()))
-                .collect::<BTreeMap<_, _>>()
-        };
-        let (before, after) = (objects(&before, "z2"), objects(&after, "z3"));
-        let kept = after
-            .iter()
-            .filter(|(name, bytes)| before.get(*name) == Some(bytes));
-        assert_eq!(kept.count(), 2);
-
+    fn every_upgrade_makes_a_new_key() {
+        let old = OldStore::open(
+            &Scene::fixture("v3").store(),
+            Format::V3,
+            PASSPHRASE,
+            Accept::default(),
+        )
+        .unwrap()
+        .key;
         let keys = [(); 2].map(|()| {
-            let scene = Scene::fixture("v1");
+            let scene = Scene::fixture("v3");
             scene.upgrade(PASSPHRASE).unwrap();
-            NewStore::open(&scene.store(), PASSPHRASE).unwrap().key
+            fs::read(scene.path("_kdf.json")).unwrap()
+        });
+        let keys = keys.map(|file| {
+            let file: KeyFile = serde_json::from_slice(&file).unwrap();
+            let costs = Costs {
+                memory: file.m_cost,
+                passes: file.t_cost,
+                lanes: file.p_cost,
+            };
+            let passphrase_key = derive_key(PASSPHRASE, &file.salt, costs).unwrap();
+            let lock = derive(&passphrase_key, &file.store_id, &[LOCK]);
+            open_v4(&lock, [0; 12], &file.label(), &file.locked_data_key).unwrap()
         });
         assert_ne!(keys[0], keys[1]);
+        assert!(!keys.contains(&old.to_vec()));
+    }
+
+    /// A store of format 3 with contents that the fixture does not have.
+    struct V3 {
+        scene: Scene,
+        key: Key,
+        store_id: [u8; 16],
+    }
+
+    const V3_ROOT: &[u8] = b"zerotrust-drive\0v3\0root";
+
+    impl V3 {
+        fn new(replaces: &[&str]) -> Self {
+            let scene = Scene::empty();
+            for directory in [
+                "",
+                "_zdrive-v3",
+                "_zdrive-v3/objects",
+                "_zdrive-v3/evidence",
+            ] {
+                fs::create_dir(scene.path(directory)).unwrap();
+            }
+            let (key, store_id, salt) = ([5; 32], [6; 16], [7; 16]);
+            let costs = Costs {
+                memory: 8,
+                passes: 1,
+                lanes: 1,
+            };
+            let mut label = b"zerotrust-drive\0v3\0data-key\0".to_vec();
+            label.extend([store_id, salt].concat());
+            label.extend(
+                [costs.memory, costs.passes, costs.lanes]
+                    .map(u32::to_le_bytes)
+                    .concat(),
+            );
+            label.extend(replaces.concat().bytes());
+            let passphrase_key = derive_key(PASSPHRASE, &salt, costs).unwrap();
+            let mut file = serde_json::json!({
+                "format_version": 2, "algorithm": "argon2id", "salt": salt,
+                "m_cost": costs.memory, "t_cost": costs.passes, "p_cost": costs.lanes,
+                "store_id": store_id,
+                "locked_data_key": seal(&passphrase_key, &label, &key).unwrap(),
+            });
+            if !replaces.is_empty() {
+                file["replaces"] = replaces.into();
+            }
+            fs::write(scene.path("_kdf.json"), file.to_string()).unwrap();
+            Self {
+                scene,
+                key,
+                store_id,
+            }
+        }
+
+        fn put(&self, kind: &str, plaintext: &[u8]) -> Result<ObjectRef> {
+            let id = random()?;
+            // Data objects did not change with format 3.
+            let version = if kind == "data" { "v2" } else { "v3" };
+            let wire = seal(&self.key, &object_label(version, kind, &id), plaintext)?;
+            let name = format!("_zdrive-v3/objects/{}.z3", hex(&id));
+            fs::write(self.scene.path(&name), &wire).unwrap();
+            Ok(ObjectRef {
+                id,
+                digest: fingerprint(&wire),
+            })
+        }
+
+        /// Makes the chunk list of a file.
+        fn content(&self, chunks: &[(u64, &[u8])]) -> Content<ObjectRef> {
+            let last = chunks.last().unwrap().0;
+            let chunks = chunks
+                .iter()
+                .map(|(number, bytes)| (*number, self.put("data", bytes).unwrap()))
+                .collect();
+            let (levels, top) =
+                write_tree(&mut |kind, node| self.put(kind, node), chunks, last).unwrap();
+            Content::Stored { levels, top }
+        }
+
+        /// Writes save `number` with these files and returns its root file.
+        fn save(&self, number: u64, files: &[(u64, u64, Content<ObjectRef>)]) -> Vec<u8> {
+            let entry = |name: String, directory: bool, size: u64| Entry {
+                name,
+                parent: ROOT_INODE,
+                directory,
+                mode: 0o640,
+                uid: 1,
+                gid: 2,
+                accessed: -3,
+                modified: 4_000_000_005,
+                changed: 6,
+                size,
+                content: OldContent::None,
+            };
+            let mut records = vec![(
+                ROOT_INODE,
+                encode_record::<ObjectRef>(
+                    ROOT_INODE,
+                    &entry(String::new(), true, 0),
+                    &Content::Zeros,
+                ),
+            )];
+            for (inode, size, content) in files {
+                let entry = entry(format!("file{inode}"), false, *size);
+                records.push((*inode, encode_record(*inode, &entry, content)));
+            }
+            let next = records.last().unwrap().0 + 1;
+            let index = write_index(&mut |kind, page| self.put(kind, page), &records, next);
+            let mut generation = Encoder::default();
+            generation
+                .u32(3)
+                .raw(&self.store_id)
+                .u64(number)
+                .raw(&[8; 16]);
+            if number == 1 {
+                generation.raw(&[0, 0, 0]);
+            } else {
+                // The save before it, the first save and a checkpoint.
+                generation.u8(1).raw(&[9; 48]).u8(1).raw(&[10; 48]);
+                generation.u8(1).raw(&[11; 8 + 56 + 56 + 48]);
+            }
+            generation.raw(&index.unwrap());
+            let generation = self.put("generation", &generation.0).unwrap();
+            let mut root = Encoder::default();
+            generation.encode(root.u32(3));
+            seal(&self.key, V3_ROOT, &root.0).unwrap()
+        }
+
+        fn set_root(&self, root: &[u8]) {
+            fs::write(self.scene.path("_root.age"), root).unwrap();
+        }
+
+        /// The record of a save that replaces one root file by another.
+        fn manifest(&self, number: u64, old: Option<&[u8]>, new: &[u8], ready: &str) -> Vec<u8> {
+            let mut record = Encoder::default();
+            record.u32(3).raw(&[1; 16]).raw(&self.store_id);
+            if let Some(old) = old {
+                record.u8(1).u64(old.len() as u64).raw(&fingerprint(old));
+            } else {
+                record.u8(0);
+            }
+            record.u64(new.len() as u64).raw(&fingerprint(new));
+            // The save before it, but no first save.
+            record.u8(1).raw(&[9; 48]).u8(0).raw(&[12; 48]);
+            record.u64(number).raw(&[8; 16]);
+            for name in [ready, "_z3-manifest-000102030405060708090a0b0c0d0e0f.ready"] {
+                record.bytes(name.as_bytes());
+            }
+            record.u8(0);
+            seal(&self.key, b"zerotrust-drive\0v3\0write-manifest", &record.0).unwrap()
+        }
+    }
+
+    #[test]
+    fn an_older_state_of_format_3_needs_consent() {
+        let tip = |folded: u64, origin: u64| {
+            let mut tip = Encoder::default();
+            tip.u32(3).u64(1).raw(&[6; 16]).raw(&[8; 16]);
+            tip.u8(1).raw(&[1; 64]).raw(&[2; 32]).u64(3).u64(folded);
+            tip.raw(&[4; 48]).u64(origin).u8(1).raw(&[5; 112]);
+            tip.0
+        };
+        let evidence = "evidence/normal-000102030405060708090a0b0c0d0e0f-manifest.durable";
+        let ledger = "ledger/_tip.age";
+        // Save 5 is there. What names save 7 shows that it is not the newest.
+        for (path, plaintext, expected) in [
+            (evidence, None, "save number 7"),
+            (ledger, Some(tip(7, 1)), "save number 7"),
+            (ledger, Some(tip(1, 7)), "save number 7"),
+            (ledger, Some(tip(5, 5)), ""),
+            (ledger, Some(b"not a tip".to_vec()), "_tip.age is damaged"),
+        ] {
+            let store = V3::new(&[]);
+            store.set_root(&store.save(5, &[]));
+            let label = b"zerotrust-drive\0v3\0evidence-ledger-tip\0";
+            let wire = match plaintext {
+                Some(plaintext) => seal(&store.key, label, &plaintext).unwrap(),
+                None => store.manifest(7, None, b"newer", "_z3-head-7.ready"),
+            };
+            let path = store.scene.path("_zdrive-v3").join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, wire).unwrap();
+            if expected.is_empty() {
+                store.scene.upgrade(PASSPHRASE).unwrap();
+                continue;
+            }
+            let error = store.scene.refused(PASSPHRASE);
+            assert!(
+                error.contains(expected) && error.contains("--accept-older-state"),
+                "{error}"
+            );
+            store.scene.upgrade_with(PASSPHRASE, false, OLDER).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_prepared_save_of_format_3_is_finished_first() {
+        let store = V3::new(&[]);
+        let ready = "_z3-head-000102030405060708090a0b0c0d0e0f.ready";
+        let older = store.save(4, &[]);
+        let newer = store.save(5, &[(2, 3, Content::Inline(b"new".to_vec()))]);
+        let write = |name: &str, bytes: &[u8]| fs::write(store.scene.path(name), bytes).unwrap();
+        store.set_root(&older);
+        write(
+            "_write.manifest",
+            &store.manifest(5, Some(&older), &newer, ready),
+        );
+        assert!(store.scene.refused(PASSPHRASE).contains(ready));
+        write(ready, b"something else");
+        assert!(store.scene.refused(PASSPHRASE).contains("0.28.0"));
+        write(
+            "_write.manifest",
+            b"damaged, but long enough to hold a nonce and a tag",
+        );
+        assert!(
+            store
+                .scene
+                .refused(PASSPHRASE)
+                .contains("_write.manifest is damaged")
+        );
+        // The record of another save.
+        write(
+            "_write.manifest",
+            &store.manifest(5, Some(b"?"), &newer, ready),
+        );
+        write(ready, &newer);
+        assert!(store.scene.refused(PASSPHRASE).contains("0.28.0"));
+
+        write(
+            "_write.manifest",
+            &store.manifest(5, Some(&older), &newer, ready),
+        );
+        store.scene.upgrade(PASSPHRASE).unwrap();
+        let new = NewStore::open(&store.scene.store(), PASSPHRASE).unwrap();
+        assert_eq!(
+            new.content_digest(&new.records[&2]).unwrap(),
+            digest_of(b"new")
+        );
+    }
+
+    #[test]
+    fn contents_of_format_3_survive() {
+        let store = V3::new(&[
+            "0123456789abcdef0123456789abcdef",
+            "00ff00ff00ff00ff00ff00ff00ff00ff",
+        ]);
+        let full = generated("full", CHUNK);
+        let large = 70_000 * CHUNK as u64;
+        let files: [(u64, u64, &[(u64, &[u8])]); 5] = [
+            (2, 0, &[]),
+            (3, 9, &[(0, b"inline")]),
+            (4, CHUNK as u64 + 1, &[(0, &full), (1, b"!")]),
+            // The file index has two levels, and this chunk list has three.
+            (
+                40_000,
+                large,
+                &[(0, b"a"), (255, b"b"), (256, b"c"), (69_999, &full)],
+            ),
+            // Format 2 did not drop zeros at the end of a chunk.
+            (
+                40_001,
+                1000,
+                &[(0, &[b"zeros".as_slice(), &[0; 400]].concat())],
+            ),
+        ];
+        let contents = files.map(|(inode, size, chunks)| {
+            let content = match chunks {
+                [] => Content::Zeros,
+                [(0, bytes)] if inode == 3 => Content::Inline(bytes.to_vec()),
+                _ => store.content(chunks),
+            };
+            (inode, size, content)
+        });
+        store.set_root(&store.save(7, &contents));
+        store.scene.upgrade(PASSPHRASE).unwrap();
+        let new = NewStore::open(&store.scene.store(), PASSPHRASE).unwrap();
+        assert_eq!((new.records.len(), new.next_inode), (6, 40_002));
+        for (inode, size, chunks) in files {
+            let record = &new.records[&inode];
+            let entry = &record.entry;
+            assert_eq!(
+                (entry.size, entry.mode, entry.uid, entry.gid),
+                (size, 0o640, 1, 2)
+            );
+            assert_eq!(
+                (entry.accessed, entry.modified, entry.changed),
+                (-3, 4_000_000_005, 6)
+            );
+            let mut digest = ContentDigest::new(size);
+            for (number, bytes) in chunks {
+                digest.add(*number, trim_zeros(bytes));
+            }
+            assert_eq!(
+                new.content_digest(record).unwrap(),
+                digest.finish(),
+                "{inode}"
+            );
+        }
+    }
+
+    #[test]
+    fn damage_of_format_3_is_named() {
+        let store = V3::new(&[]);
+        let good = generated("good", 1000);
+        for (chunks, size) in [
+            (
+                &[(0, &good[..]), (2, b"past the end")][..],
+                2 * CHUNK as u64,
+            ),
+            (&[(0, &good[..])], 999),
+        ] {
+            store.set_root(&store.save(1, &[(2, size, store.content(chunks))]));
+            let error = store.scene.upgrade(PASSPHRASE).unwrap_err();
+            assert!(error.starts_with("/file2: "), "{error}");
+        }
+        store.set_root(&store.save(1, &[(2, 5, Content::Inline(b"zero\0".to_vec()))]));
+        assert!(store.scene.refused(PASSPHRASE).contains("short contents"));
+
+        let content = store.content(&[(0, &good)]);
+        let Content::Stored { top, .. } = &content else {
+            unreachable!()
+        };
+        let object = format!("_zdrive-v3/objects/{}.z3", hex(&top.id));
+        store.set_root(&store.save(1, &[(2, 1000, content)]));
+        flip_last_byte(&store.scene.path(&object));
+        let error = store.scene.upgrade(PASSPHRASE).unwrap_err();
+        assert!(
+            error.starts_with("/file2: ") && error.contains("damaged"),
+            "{error}"
+        );
+        fs::remove_file(store.scene.path(&object)).unwrap();
+        assert!(store.scene.refused(PASSPHRASE).contains("/file2: "));
+    }
+
+    /// A store that is larger than one save, with a history that needs all
+    /// kinds of history pages.
+    #[test]
+    fn many_saves_have_a_complete_history() {
+        let scene = Scene::empty();
+        fs::create_dir(scene.store()).unwrap();
+        let root = Entry {
+            name: String::new(),
+            parent: ROOT_INODE,
+            directory: true,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            accessed: 0,
+            modified: 0,
+            changed: 0,
+            size: 0,
+            content: OldContent::None,
+        };
+        // 256 saves fill a page, and 64 of them the page above.
+        const SAVES: u64 = 256 * 64 + 2 * 256 + 3;
+        let mut target = Target::new(Some(&scene.store()), 1, &root).unwrap();
+        let mut records = vec![(ROOT_INODE, target.root.clone())];
+        for inode in 2..=SAVES {
+            let place = target.put(trim_zeros(&inode.to_le_bytes())).unwrap();
+            assert_eq!(place.save.number, inode - 1);
+            let file = Entry {
+                name: inode.to_string(),
+                directory: false,
+                size: 8,
+                ..root.clone()
+            };
+            let content = Content::Stored {
+                levels: 0,
+                top: place,
+            };
+            records.push((inode, encode_record(inode, &file, &content)));
+        }
+        // Everything else fits in one more save.
+        target.save_bytes = u64::MAX;
+        target.finish(&records, SAVES + 1).unwrap();
+        let costs = DEFAULT_COSTS;
+        let key_file = lock_key(PASSPHRASE, costs, &target.key, target.store_id).unwrap();
+        target.put_file("_kdf.json", &key_file).unwrap();
+        assert_eq!(target.save.id.number, SAVES - 1);
+        assert_eq!((target.recent.len(), target.pages.len()), (1, 2));
+
+        let new = NewStore::open(&scene.store(), PASSPHRASE).unwrap();
+        assert_eq!(new.saves.len() as u64, SAVES - 1);
+        for (inode, record) in new.records.iter().skip(1) {
+            let expected = digest_of(&inode.to_le_bytes());
+            assert_eq!(new.content_digest(record).unwrap(), expected);
+        }
+        new.check_all_bytes_are_used().unwrap();
     }
 
     #[test]
@@ -3091,6 +4223,8 @@ mod tests {
             store: std::env::var_os("UPGRADE_TEST_STORE").unwrap().into(),
             dry_run: false,
             accept: Accept::default(),
+            // Every object gets a save of its own.
+            save_bytes: 1,
         };
         upgrade(&options, || {
             Ok(std::env::var("UPGRADE_TEST_PASSPHRASE").unwrap())
@@ -3136,7 +4270,7 @@ mod tests {
                 assert_eq!(snapshot(&scene.directory.join(&backup)), old);
                 assert_eq!(fs::read_dir(&scene.directory).unwrap().count(), 2);
             }
-            assert!(kills >= 14, "{name}: only {kills} steps");
+            assert!(kills >= 11, "{name}: only {kills} steps");
         }
     }
 
@@ -3157,21 +4291,28 @@ mod tests {
             error.contains("/hello.txt") && error.contains("damaged"),
             "{error}"
         );
+        assert!(error.ends_with("was not changed."), "{error}");
         assert!(scene.path("_index.age").exists());
 
-        let scene = Scene::fixture("v2");
-        let objects = scene.path("_zdrive-v2/objects");
-        let largest = fs::read_dir(objects)
-            .unwrap()
-            .map(|entry| entry.unwrap())
-            .max_by_key(|entry| entry.metadata().unwrap().len())
-            .unwrap();
-        flip_last_byte(&largest.path());
-        let error = scene
-            .upgrade_with(PASSPHRASE, true, Accept::default())
-            .unwrap_err();
-        assert!(error.contains("damaged"), "{error}");
-        assert!(scene.path("_root.age").exists());
+        for (name, objects) in [("v2", "_zdrive-v2/objects"), ("v3", "_zdrive-v3/objects")] {
+            let scene = Scene::fixture(name);
+            let largest = fs::read_dir(scene.path(objects))
+                .unwrap()
+                .map(|entry| entry.unwrap())
+                .max_by_key(|entry| entry.metadata().unwrap().len())
+                .unwrap();
+            flip_last_byte(&largest.path());
+            let error = scene
+                .upgrade_with(PASSPHRASE, true, Accept::default())
+                .unwrap_err();
+            assert!(error.contains("damaged"), "{error}");
+            assert!(scene.path("_root.age").exists());
+        }
+    }
+
+    #[test]
+    fn names_are_printed_without_control_characters() {
+        assert_eq!(printable("/a\nb/\u{1b}[2J 世界"), "/a\\nb/\\u{1b}[2J 世界");
     }
 
     fn flip_last_byte(path: &Path) {
@@ -3192,6 +4333,14 @@ mod tests {
             ("v1", "_v2_migrate.plan.age", "--migrate-v2"),
             ("v2", "_index.age", "merged two stores"),
             ("v2", ".zdrive-v2", "only one of them"),
+            ("v3", "_root 2.age", "copies of store files"),
+            ("v3", "_index.age", "copies of store files"),
+            (
+                "v3",
+                "_zdrive-v3 (conflicted copy)",
+                "copies of store files",
+            ),
+            ("v3", "_zdrive-pull.pending", "first download"),
         ] {
             let scene = Scene::fixture(fixture);
             fs::write(scene.path(name), "x").unwrap();
@@ -3213,6 +4362,32 @@ mod tests {
         let scene = Scene::fixture("v1");
         fs::remove_file(scene.path("_index.age")).unwrap();
         assert!(scene.refused(PASSPHRASE).contains("_index.age is missing"));
+
+        for (name, passphrase) in FIXTURES {
+            let missing = if name == "v0" {
+                "_index.age"
+            } else {
+                "_kdf.json"
+            };
+            let scene = Scene::fixture(name);
+            fs::remove_file(scene.path(missing)).unwrap();
+            let error = scene.refused(passphrase);
+            match name {
+                // Without its key file, format 1 looks like format 0.
+                "v0" => assert!(error.contains("not an encrypted"), "{error}"),
+                "v1" => assert!(error.contains("passphrase is wrong"), "{error}"),
+                _ => assert!(error.contains("_kdf.json is missing"), "{error}"),
+            }
+        }
+        for missing in ["_root.age", "_zdrive-v3"] {
+            let scene = Scene::fixture("v3");
+            fs::rename(scene.path(missing), scene.directory.join("elsewhere")).unwrap();
+            assert!(
+                scene
+                    .refused(PASSPHRASE)
+                    .contains(&format!("{missing} is missing"))
+            );
+        }
 
         let scene = Scene::fixture("v1");
         fs::create_dir(scene.directory.join("store.upgrade-unfinished")).unwrap();
@@ -3446,7 +4621,7 @@ mod tests {
         grown.resize(5000, 0);
         for (name, content) in [("inner", generated("i", 10)), ("one", grown)] {
             let file = new.records.values().find(|file| file.entry.name == name);
-            let digest = new.content_digest(file.unwrap(), &mut HashSet::new());
+            let digest = new.content_digest(file.unwrap());
             assert_eq!(digest.unwrap(), digest_of(&content));
         }
     }
@@ -3557,7 +4732,7 @@ mod tests {
         let new = NewStore::open(&scene.store(), PASSPHRASE).unwrap();
         assert_eq!(new.next_inode, 9_000_002);
         for (number, bytes) in files {
-            let digest = new.content_digest(&new.records[&number], &mut HashSet::new());
+            let digest = new.content_digest(&new.records[&number]);
             assert_eq!(digest.unwrap(), digest_of(&bytes), "{number}");
         }
     }

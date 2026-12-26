@@ -131,7 +131,8 @@ struct Session {
     metadata: Value,
     size: u64,
     received: Vec<u8>,
-    created: Option<String>,
+    /// The answer of a completed session: the file as it was created.
+    created: Option<Value>,
     /// The file whose content this session replaces, for an update.
     update_of: Option<String>,
 }
@@ -157,6 +158,8 @@ struct State {
     page_size: Option<usize>,
     omit_checksums: bool,
     foreign_location: bool,
+    /// Where clients reach this server if there is another one in front of it.
+    front: Option<String>,
     /// Every API request fails with 503, as during an outage.
     offline: bool,
     /// Delay applied before answering every API request.
@@ -628,6 +631,10 @@ impl FakeDrive {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
+    pub(crate) fn set_front(&self, url: String) {
+        self.lock().front = Some(url);
+    }
+
     pub(crate) fn base_url(&self) -> &str {
         &self.base
     }
@@ -684,6 +691,7 @@ impl FakeDrive {
         std::mem::take(&mut self.lock().pack_reads)
     }
 
+    /// From now on the last byte of this pack is wrong whenever it is read.
     pub(crate) fn corrupt_pack_download(&self, id: &str) {
         self.lock().corrupt_pack = Some(id.to_owned());
     }
@@ -1267,7 +1275,7 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>, base: &str) {
         && file.name.ends_with(".zpk")
     {
         if guard.corrupt_pack.as_ref() == Some(id)
-            && reply.body.len() == file.content.len()
+            && file.content.ends_with(&reply.body)
             && let Some(last) = reply.body.last_mut()
         {
             *last ^= 1;
@@ -1423,7 +1431,7 @@ fn open_session(
     let origin = if state.foreign_location {
         "http://203.0.113.9"
     } else {
-        base
+        state.front.as_deref().unwrap_or(base)
     };
     let mut reply = Reply::empty(200);
     reply.headers.push((
@@ -1437,9 +1445,8 @@ fn session_reply(state: &mut State, session_id: &str) -> Reply {
     let Some(session) = state.sessions.get(session_id) else {
         return Reply::error(404, "notFound", "Upload session not found.");
     };
-    if let Some(id) = &session.created {
-        let file = state.files.get(id).cloned().expect("created file");
-        return Reply::json(200, &state.file_json(&file));
+    if let Some(created) = &session.created {
+        return Reply::json(200, created);
     }
     let received = session.received.len() as u64;
     if received < session.size {
@@ -1452,21 +1459,24 @@ fn session_reply(state: &mut State, session_id: &str) -> Reply {
         return reply;
     }
     let (metadata, content) = (session.metadata.clone(), session.received.clone());
-    if let Some(id) = session.update_of.clone() {
-        let reply = state.replace_content(&id, &metadata, content);
-        if reply.status == 200
-            && let Some(session) = state.sessions.get_mut(session_id)
-        {
-            session.created = Some(id);
-        }
-        return reply;
-    }
-    let reply = state.create(&metadata, content);
+    let updated = session.update_of.clone();
+    let (id, reply) = match &updated {
+        Some(id) => (
+            Some(id.as_str()),
+            state.replace_content(id, &metadata, content),
+        ),
+        None => (
+            metadata.get("id").and_then(Value::as_str),
+            state.create(&metadata, content),
+        ),
+    };
     if reply.status == 200
-        && let Some(id) = metadata.get("id").and_then(Value::as_str)
-        && let Some(session) = state.sessions.get_mut(session_id)
+        && let Some(file) = id.and_then(|id| state.files.get(id))
     {
-        session.created = Some(id.to_string());
+        let created = state.file_json(file);
+        if let Some(session) = state.sessions.get_mut(session_id) {
+            session.created = Some(created);
+        }
     }
     reply
 }

@@ -45,7 +45,6 @@ pub(crate) enum YandexFault {
     CorruptBody,
     IgnoreRange,
     ContentRange(Option<&'static str>),
-    ExtraByte,
     /// Accept upload PUT with HTTP 202 and withhold the resource from `GET`
     /// for this many checks before materializing it.
     Accept202Delayed(usize),
@@ -726,8 +725,7 @@ fn handle(mut stream: TcpStream, state: Arc<Mutex<State>>, base_url: &str) {
             send_error(&mut stream, 404, "DiskNotFoundError", None);
             return;
         };
-        let mut data = item.content;
-        let total = data.len();
+        let total = item.content.len();
         let range = req.headers.get("range");
         let (status, mut headers, mut slice) = if let Some(range) = range
             && !matches!(remaining_fault, Some(YandexFault::IgnoreRange))
@@ -759,14 +757,14 @@ fn handle(mut stream: TcpStream, state: Arc<Mutex<State>>, base_url: &str) {
                 send_error(&mut stream, 416, "RangeNotSatisfiable", None);
                 return;
             }
-            let slice = data[start..=end].to_vec();
+            let slice = item.content[start..=end].to_vec();
             (
                 206,
                 vec![("Content-Range", format!("bytes {start}-{end}/{total}"))],
                 slice,
             )
         } else {
-            (200, Vec::new(), std::mem::take(&mut data))
+            (200, Vec::new(), item.content.clone())
         };
         if let Some(YandexFault::ContentRange(value)) = remaining_fault {
             headers.clear();
@@ -774,17 +772,14 @@ fn handle(mut stream: TcpStream, state: Arc<Mutex<State>>, base_url: &str) {
                 headers.push(("Content-Range", value.to_owned()));
             }
         }
-        if matches!(remaining_fault, Some(YandexFault::ExtraByte)) {
-            slice.push(42);
-        }
+        let reaches_the_end = item.content.ends_with(&slice);
         let served = match remaining_fault {
             Some(YandexFault::TruncateBody(keep)) => keep.min(slice.len()),
             _ => slice.len(),
         };
         {
             let mut guard = state.lock().unwrap();
-            if ((guard.corrupt_pack.as_ref() == Some(&item.path)
-                && range.is_none_or(|value| value.ends_with('-')))
+            if ((guard.corrupt_pack.as_ref() == Some(&item.path) && reaches_the_end)
                 || matches!(remaining_fault, Some(YandexFault::CorruptBody)))
                 && let Some(last) = slice.last_mut()
             {
@@ -1154,21 +1149,20 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::remote::cli::{Action, StoreKind};
+    use crate::remote::cli::{Action, Target, execute};
     use crate::remote::config::{
         ClientKind, Issuer, Paths, RemoteConfig, RemoteMode, RemoteName, RemoteProviderKind,
         SCOPE_YANDEX_APP_FOLDER, SCOPE_YANDEX_DISK, SealedToken, test_kdf,
     };
-    use crate::remote::format::root_record_name;
     use crate::remote::lease;
     use crate::remote::provider::RemoteProvider;
     use crate::remote::state::RemoteState;
     use crate::remote::sync::tests::{PASSPHRASE, Store, content, quiet};
     use crate::remote::sync::{self, PullOutcome, Relation, Remote};
-    use crate::remote::{RemoteError, TestDir, md5_bytes};
+    use crate::remote::{RemoteError, TestDir};
 
     #[test]
-    fn yandex_full_verify_fetches_fresh_bytes_and_preserves_pull_progress() {
+    fn yandex_full_verify_fetches_fresh_bytes() {
         let fake = FakeYandexDisk::start();
         let folder = "disk:/verify";
         let client = fake.client();
@@ -1189,7 +1183,6 @@ mod tests {
         sync::tests::check_fresh_verification(
             &remote,
             &origin,
-            &pack.id,
             &bytes,
             || {
                 fake.take_downloads(&pack.id)
@@ -1447,7 +1440,7 @@ mod tests {
         let mut origin = Store::origin("yandex-e2e-origin");
         let pushed = sync::push(&remote, &origin.local(), &mut origin.state(folder)).unwrap();
         assert!(!pushed.up_to_date);
-        assert_eq!(pushed.number, origin.head.number());
+        assert_eq!(pushed.number, origin.head.number);
         assert!(fake.saw_oauth_header(YANDEX_OAUTH_TOKEN));
         assert!(!fake.transfer_received_auth());
 
@@ -1477,31 +1470,27 @@ mod tests {
         let before = fake.child_names(&packs);
         origin.write("second.bin", content(17, 48 * 1024));
         let second = sync::push(&remote, &origin.local(), &mut origin.state(folder)).unwrap();
-        assert_eq!(second.number, origin.head.number());
+        assert_eq!(second.number, origin.head.number);
 
         let st = sync::status(&remote, &replica.local(), &mut replica.state(folder)).unwrap();
         assert_eq!(st.relation, Relation::RemoteAhead);
 
-        // A bad suffix followed by a bad full copy must not advance the replica.
+        // A damaged pack must not change the replica.
         let name = fake
             .child_names(&packs)
             .into_iter()
             .find(|n| !before.contains(n))
             .unwrap();
         let id = format!("{packs}/{name}");
-        let root = replica.base.join(crate::store::ROOT_FILE);
-        let previous = std::fs::read(&root).unwrap();
-        let incoming = replica.state(folder).incoming_dir();
-        let path = sync::incoming_pack_path(&incoming, &id);
-        std::fs::write(&path, &fake.lock().items[&id].content[..32]).unwrap();
+        let saves = replica.base.join(crate::store::STORE_DIR).join("saves");
+        let previous = crate::store::testing::names(&saves);
         fake.lock().corrupt_pack = Some(id.clone());
         let failed = sync::pull(&remote, &replica.local(), &mut replica.state(folder));
         assert!(
             matches!(failed, Err(RemoteError::Integrity(_))),
             "{failed:?}"
         );
-        assert_eq!(std::fs::read(&root).unwrap(), previous);
-        assert_eq!(path.metadata().unwrap().len(), 0);
+        assert_eq!(crate::store::testing::names(&saves), previous);
         fake.lock().corrupt_pack = None;
         let pulled = sync::pull(&remote, &replica.local(), &mut replica.state(folder)).unwrap();
         assert_eq!(pulled.outcome, PullOutcome::Advanced);
@@ -1536,14 +1525,12 @@ mod tests {
         drop(s1);
         drop(s2);
 
-        // 5. Fork detection via listing: inject a rival valid root at the same generation number.
+        // 5. Fork detection via listing: add a valid root of another save with the same number.
         replica.write("fork-a.txt", content(33, 1024));
-        let rival_root = std::fs::read(replica.base.join(crate::store::ROOT_FILE)).unwrap();
-        let rival_name = root_record_name(replica.head.number(), &md5_bytes(&rival_root));
-        // Push origin's distinct edit at the same generation number first.
+        let (rival_name, rival_root) = replica.root_record();
+        // Push origin's different save with the same number first.
         origin.write("fork-b.txt", content(44, 1024));
         sync::push(&remote, &origin.local(), &mut origin.state(folder)).unwrap();
-        // Inject replica's competing root record at the same generation number.
         fake.put_raw(&format!("{folder}/roots/{rival_name}"), &rival_root);
         let forked = sync::status(&remote, &origin.local(), &mut origin.state(folder)).unwrap();
         assert_eq!(forked.relation, Relation::Forked);
@@ -1561,6 +1548,7 @@ mod tests {
         let store = Store::origin("yandex-cli-origin");
         let state_root = TestDir::new("yandex-cli-state");
         let state_dir = state_root.path().join("state");
+        let target = Target::for_test(&store.base, &state_dir).unwrap();
 
         // Run through remote::cli::execute for push, status, and verify --full.
         let remote = Remote {
@@ -1568,42 +1556,16 @@ mod tests {
             folder_id: folder,
             log: &quiet,
         };
-        let pushed = crate::remote::cli::execute(
-            Action::Push,
-            StoreKind::Ready,
-            &remote,
-            &store.base,
-            "yandex-store",
-            PASSPHRASE,
-            &state_dir,
-        )
-        .unwrap();
+        let pushed = execute(Action::Push, &remote, &target, PASSPHRASE).unwrap();
         assert!(pushed.healthy);
-        assert!(pushed.lines[0].starts_with("pushed generation"));
+        assert!(pushed.lines[0].starts_with("pushed save"));
 
-        let status = crate::remote::cli::execute(
-            Action::Status,
-            StoreKind::Ready,
-            &remote,
-            &store.base,
-            "yandex-store",
-            PASSPHRASE,
-            &state_dir,
-        )
-        .unwrap();
+        let status = execute(Action::Status, &remote, &target, PASSPHRASE).unwrap();
         assert!(status.healthy);
         assert!(status.lines.contains(&"state: in sync".to_string()));
 
-        let verified = crate::remote::cli::execute(
-            Action::Verify { full: true },
-            StoreKind::Ready,
-            &remote,
-            &store.base,
-            "yandex-store",
-            PASSPHRASE,
-            &state_dir,
-        )
-        .unwrap();
+        let verified =
+            execute(Action::Verify { full: true }, &remote, &target, PASSPHRASE).unwrap();
         assert!(verified.healthy, "{verified:?}");
 
         // Verify overwrite=false conflict on an existing file path maps to RemoteError::Conflict.

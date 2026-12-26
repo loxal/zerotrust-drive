@@ -10,9 +10,9 @@ use crate::crypto::StoreKey;
 use crate::remote::TestDir;
 use crate::remote::fake::{FakeDrive, Fault, Op, ROOT_ID};
 use crate::remote::format::{
-    EPOCH_RECORD_FORMAT, EPOCH_RECORD_VERSION, EPOCHS_DIR, EpochRecord, derive_remote_epoch_key,
-    encode_epoch_record, encode_pack_header, epoch_record_name, pack_name, parse_pack_name,
-    parse_root_record_name, root_record_name,
+    EPOCH_RECORD_FORMAT, EPOCH_RECORD_VERSION, EPOCHS_DIR, EpochRecord, encode_epoch_record,
+    encode_pack_header, epoch_record_name, pack_name, parse_pack_name, parse_root_record_name,
+    root_record_name,
 };
 use crate::remote::gdrive::FOLDER_MIME;
 use crate::remote::lease;
@@ -20,13 +20,13 @@ use crate::remote::provider::{
     ProviderCapabilities, RemoteProvider, RetryPolicy, UploadCheckpoint,
 };
 use crate::remote::state::{PendingPushFence, PendingRoot, RemoteState};
-use crate::remote::sync::tests::{PASSPHRASE, Store, content, quiet};
+use crate::remote::sync::tests::{Store, content, quiet};
 use crate::remote::sync::{self, PullOutcome, Remote};
 use crate::remote::yandex_fake::{FakeYandexDisk, YandexFault, YandexOp};
 use crate::remote::{RemoteError, md5_bytes};
-use crate::store::ObjectRef;
-use crate::store::replica;
-use crate::store::testing::with_objects;
+use crate::sealed::KeySource;
+use crate::store::SaveId;
+use crate::store::saves::save_key;
 
 enum Backend {
     GoogleDrive(FakeDrive),
@@ -140,16 +140,17 @@ impl RemoteProvider for LaggingProvider {
             .upload_file(parent, name, source, checkpoint, persist)
     }
 
-    fn download_range(&self, id: &str, offset: u64, len: u64) -> Result<Vec<u8>, RemoteError> {
-        self.inner.download_range(id, offset, len)
+    fn open_range(
+        &self,
+        id: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Box<dyn std::io::Read + Send>, RemoteError> {
+        self.inner.open_range(id, offset, len)
     }
 
     fn download_bytes(&self, file: &RemoteFile, max_len: u64) -> Result<Vec<u8>, RemoteError> {
         self.inner.download_bytes(file, max_len)
-    }
-
-    fn download_to(&self, file: &RemoteFile, dest: &Path) -> Result<(), RemoteError> {
-        self.inner.download_to(file, dest)
     }
 
     fn set_properties(
@@ -327,7 +328,7 @@ impl GcEnv {
     /// Files the sync state of `store` where this computer keeps the states
     /// of its replicas, next to the GC state.
     fn remember(&self, store: &Store) -> PathBuf {
-        let dir = self.remote_dir_root.path().join("v3-00112233aabbccdd");
+        let dir = self.remote_dir_root.path().join("v4-00112233aabbccdd");
         let mut sibling = RemoteState::open(&dir, &self.folder).unwrap();
         sibling.record = store.state(&self.folder).record.clone();
         sibling.save().unwrap();
@@ -349,23 +350,7 @@ impl GcEnv {
     ) -> impl FnOnce() + Send + use<> {
         let provider = Arc::clone(&self.provider);
         let folder = self.folder.clone();
-        let key = derive_remote_epoch_key(&store.key);
-        let record = EpochRecord {
-            format: EPOCH_RECORD_FORMAT.to_string(),
-            version: EPOCH_RECORD_VERSION,
-            epoch,
-            record_id: [epoch as u8; 16],
-            previous_epoch: epoch - 1,
-            store_id: store.key.store_id,
-            actor_id: [0xa0; 16],
-            created_unix_seconds: lease::unix_now(),
-            head_number: Some(1),
-            head_generation: Some(ObjectRef::from_parts([1; 16], [2; 32])),
-            retained_floor_number: Some(1),
-            retained_floor_generation: Some(ObjectRef::from_parts([1; 16], [2; 32])),
-            planned_delete_packs: packs.len() as u64,
-            planned_delete_roots: 0,
-        };
+        let key = store.key.clone();
         move || {
             let epochs = match epochs_folders(&provider.list(&folder).unwrap()).pop() {
                 Some(folder) => folder,
@@ -374,15 +359,8 @@ impl GcEnv {
                     provider.create_folder(&folder, EPOCHS_DIR, &id).unwrap()
                 }
             };
-            provider
-                .upload_small(
-                    &epochs.id,
-                    &epoch_record_name(epoch, &record.record_id),
-                    &provider.reserve_ids(1).unwrap().remove(0),
-                    &encode_epoch_record(&key, &record).unwrap(),
-                    &BTreeMap::new(),
-                )
-                .unwrap();
+            let (name, sealed) = epoch_record(&key, epoch, [epoch as u8; 16], packs.len());
+            upload(provider.as_ref(), &epochs.id, &name, &sealed);
             for pack in packs {
                 provider.delete(&pack.id).unwrap();
             }
@@ -396,23 +374,32 @@ impl GcEnv {
         assert_eq!(fresh.contents(), store.contents());
     }
 
-    /// Uploads a valid, immutable, completely unreferenced `.zpk` pack directly
-    /// into `packs/` to simulate a failed or aborted push that never wrote a root.
-    fn upload_orphan_pack(&self, seed: u8, payload_len: usize) -> RemoteFile {
-        let layout = self.layout();
-        let payload = content(seed, payload_len);
-        let digest = crate::store::replica::ciphertext_digest(&payload);
-        let reference = ObjectRef::from_parts([seed; 16], digest);
-        let header = encode_pack_header(&[(reference, payload.len() as u64)]).unwrap();
-        let mut pack_bytes = Vec::with_capacity(header.len() + payload.len());
-        pack_bytes.extend_from_slice(&header);
-        pack_bytes.extend_from_slice(&payload);
-        let md5 = md5_bytes(&pack_bytes);
-        let name = pack_name(&md5, pack_bytes.len() as u64);
-        let id = self.provider.reserve_ids(1).unwrap().remove(0);
-        self.provider
-            .upload_small(&layout.packs, &name, &id, &pack_bytes, &BTreeMap::new())
-            .unwrap()
+    fn upload_pack(&self, save: SaveId, bytes: &[u8]) -> RemoteFile {
+        let mut pack = encode_pack_header(0, &[(save, bytes.len() as u64)]).unwrap();
+        pack.extend_from_slice(bytes);
+        let name = pack_name(&md5_bytes(&pack), pack.len() as u64);
+        upload(self.provider.as_ref(), &self.layout().packs, &name, &pack)
+    }
+
+    /// Uploads a valid pack that no save needs, like a push that never wrote
+    /// its root record.
+    fn upload_orphan_pack(&self, key: &StoreKey, seed: u8, len: usize) -> RemoteFile {
+        let save = SaveId {
+            number: 1,
+            id: [seed; 16],
+        };
+        let mut bytes = content(seed, len);
+        let tag = save_key(&KeySource::new(key), &save).seal(0, true, &mut bytes);
+        bytes.extend_from_slice(&tag);
+        self.upload_pack(save, &bytes)
+    }
+
+    /// Publishes the newest save of `store` whatever the remote holds.
+    fn publish_unchecked(&self, store: &Store) {
+        let bytes = std::fs::read(store.save_path(&store.head)).unwrap();
+        self.upload_pack(store.head, &bytes);
+        let (name, record) = store.root_record();
+        upload(self.provider.as_ref(), &self.layout().roots, &name, &record);
     }
 
     fn run_gc(
@@ -421,30 +408,47 @@ impl GcEnv {
         with_local_hint: bool,
         options: GcOptions,
     ) -> Result<GcReport, RemoteError> {
-        if with_local_hint {
-            let mut state = store.state(&self.folder);
-            run(
-                &self.remote(),
-                &store.key,
-                &self.remote_dir(),
-                Some(LocalHint {
-                    base: &store.base,
-                    pin: &store.pin,
-                }),
-                Some(&mut state),
-                options,
-            )
-        } else {
-            run(
-                &self.remote(),
-                &store.key,
-                &self.remote_dir(),
-                None,
-                None,
-                options,
-            )
-        }
+        let state = with_local_hint.then(|| store.state(&self.folder));
+        run(
+            &self.remote(),
+            &store.key,
+            &self.remote_dir(),
+            state.as_ref().map(|state| (&store.store, state)),
+            options,
+        )
     }
+}
+
+fn upload(provider: &dyn RemoteProvider, folder: &str, name: &str, bytes: &[u8]) -> RemoteFile {
+    let id = provider.reserve_ids(1).unwrap().remove(0);
+    provider
+        .upload_small(folder, name, &id, bytes, &BTreeMap::new())
+        .unwrap()
+}
+
+/// The epoch record of a GC on another computer: its file name and content.
+fn epoch_record(
+    key: &StoreKey,
+    epoch: u64,
+    record_id: [u8; 16],
+    packs: usize,
+) -> (String, Vec<u8>) {
+    let record = EpochRecord {
+        format: EPOCH_RECORD_FORMAT.to_string(),
+        version: EPOCH_RECORD_VERSION,
+        epoch,
+        record_id,
+        previous_epoch: epoch - 1,
+        store_id: key.store_id,
+        actor_id: [0xa0; 16],
+        created_unix_seconds: lease::unix_now(),
+        head_number: Some(1),
+        head_id: Some([1; 16]),
+        planned_delete_packs: packs as u64,
+        planned_delete_roots: 0,
+    };
+    let sealed = encode_epoch_record(&KeySource::new(key), &record).unwrap();
+    (epoch_record_name(epoch, &record_id), sealed)
 }
 
 pub(crate) fn both_backends(mut test: impl FnMut(GcEnv, &str)) {
@@ -501,8 +505,8 @@ fn dry_run_and_apply_reclaim_orphan_packs_leaving_reachable_intact() {
         let live_packs_before = env.list_packs();
         assert!(!live_packs_before.is_empty());
 
-        let orphan1 = env.upload_orphan_pack(0xaa, 4096);
-        let orphan2 = env.upload_orphan_pack(0xbb, 2048);
+        let orphan1 = env.upload_orphan_pack(&store.key, 0xaa, 4096);
+        let orphan2 = env.upload_orphan_pack(&store.key, 0xbb, 2048);
         let expected_reclaim = orphan1.size().unwrap() + orphan2.size().unwrap();
         assert_eq!(env.list_packs().len(), live_packs_before.len() + 2);
 
@@ -565,7 +569,7 @@ fn google_drive_permanent_flag_deletes_instead_of_trashing() {
     let env = GcEnv::gdrive();
     let store = Store::origin("gc-perm-gd");
     env.push(&store).unwrap();
-    let orphan = env.upload_orphan_pack(0xcc, 4096);
+    let orphan = env.upload_orphan_pack(&store.key, 0xcc, 4096);
 
     let mut opts = apply_opts();
     opts.permanent = true;
@@ -582,132 +586,121 @@ fn google_drive_permanent_flag_deletes_instead_of_trashing() {
 }
 
 #[test]
-fn origin_checkpoint_default_preserves_lagging_replicas_and_prune_reclaims_pre_checkpoint() {
+fn gc_removes_what_newer_saves_replaced_and_older_replicas_still_advance() {
     both_backends(|env, label| {
-        let mut replica_a = Store::create(
-            &format!("gc-ckpt-a-{label}"),
+        let mut origin = Store::create(
+            &format!("gc-replaced-{label}"),
             &[("doc.txt", content(1, 4096))],
         );
-        replica_a.write("doc.txt", content(2, 4096));
-        assert_eq!(env.push(&replica_a).unwrap().number, 2);
-
-        // Two lagging replicas pinned at generation 2.
-        let mut lagging_before_prune =
-            env.bootstrap(&format!("gc-ckpt-b1-{label}"), &replica_a.key);
-        let mut lagging_after_prune = env.bootstrap(&format!("gc-ckpt-b2-{label}"), &replica_a.key);
-        assert_eq!(lagging_before_prune.head.number(), 2);
-
-        // Advance gens 3..=5, pushing each so pre-checkpoint packs and roots exist.
-        for seed in 3..=5u8 {
-            replica_a.write("doc.txt", content(seed, 4096));
-            assert_eq!(env.push(&replica_a).unwrap().number, u64::from(seed));
+        origin.write("doc.txt", content(2, 4096));
+        assert_eq!(env.push(&origin).unwrap().number, 2);
+        let mut lagging = env.bootstrap(&format!("gc-replaced-lagging-{label}"), &origin.key);
+        assert_eq!(lagging.head.number, 2);
+        for seed in 3..=6u8 {
+            origin.write("doc.txt", content(seed, 4096));
+            assert_eq!(env.push(&origin).unwrap().number, u64::from(seed));
         }
+        origin.write("post.txt", content(7, 4096));
+        assert_eq!(env.push(&origin).unwrap().number, 7);
+        let roots = env.list_roots().len();
+        let packs = env.list_packs().len();
+        assert_eq!((roots, packs), (6, 6), "{label}");
 
-        // Before compaction, --prune-pre-checkpoint MUST fail closed (no OriginCheckpoint).
-        let mut prune_opts = apply_opts();
-        prune_opts.prune_pre_checkpoint = true;
-        let err = env.run_gc(&replica_a, false, prune_opts).unwrap_err();
-        assert!(matches!(err, RemoteError::Integrity(_)), "{label}: {err}");
-
-        // Compact locally (creating OriginCheckpoint at gen 6) and push 6 and 7.
-        let compact = crate::store::compact(
-            &replica_a.base,
-            PASSPHRASE,
-            crate::store::CompactOptions {
-                keep_generations: 0,
-                evidence_only: false,
-                allow_behind_remote: true,
-            },
-        )
-        .unwrap();
-        assert!(compact.checkpoint_created);
-        assert_eq!(compact.head_generation, 6);
-        replica_a.reload();
-        assert_eq!(env.push(&replica_a).unwrap().number, 6);
-
-        let mut replica_at_6 = env.bootstrap(&format!("gc-ckpt-r6-{label}"), &replica_a.key);
-        assert_eq!(replica_at_6.head.number(), 6);
-
-        replica_a.write("post.txt", content(7, 4096));
-        assert_eq!(env.push(&replica_a).unwrap().number, 7);
-
-        let roots_before = env.list_roots().len();
-        let packs_before = env.list_packs().len();
-        assert!(roots_before >= 6);
-
-        // 1. Default GC (no --prune-pre-checkpoint) preserves ALL pre-checkpoint packs & roots!
-        let default_gc = env.run_gc(&replica_a, false, apply_opts()).unwrap();
-        assert_eq!(default_gc.deleted_roots, 0);
-        assert_eq!(default_gc.deleted_packs, 0);
-        assert_eq!(default_gc.published_epoch, None);
-        assert_eq!(env.list_roots().len(), roots_before);
-        assert_eq!(env.list_packs().len(), packs_before);
-
-        // Lagging replica at gen 2 STILL fast-forwards 2 -> 7 cleanly!
-        let pulled = env.pull(&mut lagging_before_prune).unwrap();
-        assert_eq!(pulled.outcome, PullOutcome::Advanced);
-        assert_eq!(lagging_before_prune.head.number(), 7);
-        assert_eq!(lagging_before_prune.contents(), replica_a.contents());
-
-        // 2. Dry-run --prune-pre-checkpoint lists pre-checkpoint roots & packs without mutating.
-        let prune_preview_opts = GcOptions {
-            prune_pre_checkpoint: true,
-            ..GcOptions::default()
-        };
-        let preview = env.run_gc(&replica_a, false, prune_preview_opts).unwrap();
+        // Only saves 6 and 7 are needed, and only the newest root record.
+        let preview = env.run_gc(&origin, false, GcOptions::default()).unwrap();
         assert!(preview.healthy, "{label}: {preview:?}");
-        assert_eq!(preview.newest_checkpoint_number, Some(6));
-        assert_eq!(preview.retained_floor_number, Some(6));
-        assert!(preview.reclaimable_roots >= 4, "{label}: {preview:?}");
-        assert!(preview.zero_live_packs >= 2, "{label}: {preview:?}");
-        assert_eq!(env.list_roots().len(), roots_before);
+        assert_eq!(preview.head_number, Some(7), "{label}");
+        assert_eq!(preview.reachable_saves, 2, "{label}");
+        assert_eq!(preview.reclaimable_roots, 5, "{label}");
+        assert_eq!(preview.zero_live_packs, 4, "{label}");
+        assert_eq!(env.list_roots().len(), roots, "{label}");
+        assert_eq!(env.list_packs().len(), packs, "{label}");
 
-        // 3. Apply --prune-pre-checkpoint deletes roots < 6 FIRST, then pre-checkpoint packs.
-        let pruned = env.run_gc(&replica_a, false, prune_opts).unwrap();
-        assert!(pruned.healthy);
-        assert_eq!(pruned.published_epoch, Some(1));
-        assert_eq!(pruned.deleted_roots, preview.reclaimable_roots);
-        assert_eq!(pruned.deleted_packs, preview.zero_live_packs);
-        assert!(
-            env.list_roots()
-                .iter()
-                .all(|f| { parse_root_record_name(&f.name).unwrap().0 >= 6 })
+        // The same with a local replica, whose saves need no download.
+        let with_replica = env.run_gc(&origin, true, GcOptions::default()).unwrap();
+        assert_eq!(with_replica.reclaimable_roots, 5, "{label}");
+        assert_eq!(with_replica.zero_live_packs, 4, "{label}");
+
+        // A replica here that last synced a removed root is no obstacle.
+        env.remember(&lagging);
+        let applied = env.run_gc(&origin, false, apply_opts()).unwrap();
+        assert!(applied.healthy, "{label}: {applied:?}");
+        assert_eq!(applied.published_epoch, Some(1), "{label}");
+        assert_eq!(applied.deleted_roots, 5, "{label}");
+        assert_eq!(applied.deleted_packs, 4, "{label}");
+        assert_eq!(env.list_roots().len(), 1, "{label}");
+        env.assert_intact(&origin, &format!("gc-replaced-{label}"));
+
+        let pulled = env.pull(&mut lagging).unwrap();
+        assert_eq!(pulled.outcome, PullOutcome::Advanced, "{label}");
+        assert_eq!(lagging.contents(), origin.contents(), "{label}");
+
+        // Another computer can go on from here.
+        lagging.write("eighth.txt", content(8, 2048));
+        assert_eq!(env.push(&lagging).unwrap().number, 8, "{label}");
+        env.assert_intact(&lagging, &format!("gc-replaced-eighth-{label}"));
+    });
+}
+
+/// A replica that nobody pushed from since the GC must still notice that it
+/// went a different way.
+#[test]
+fn a_fork_from_a_removed_save_is_refused() {
+    both_backends(|env, label| {
+        let mut origin = Store::origin(&format!("gc-late-fork-{label}"));
+        env.push(&origin).unwrap();
+        let mut late = env.bootstrap(&format!("gc-late-fork-b-{label}"), &origin.key);
+        origin.write("a.txt", content(3, 4096));
+        env.push(&origin).unwrap();
+        origin.write("a.txt", content(4, 4096));
+        env.push(&origin).unwrap();
+        assert_eq!(
+            env.run_gc(&origin, true, apply_opts())
+                .unwrap()
+                .deleted_roots,
+            2,
+            "{label}"
         );
 
-        // Fresh bootstrap at gen 7, replica at gen 6 fast-forward, and verify --full all pass!
-        let fresh = env.bootstrap(&format!("gc-ckpt-fresh-{label}"), &replica_a.key);
-        assert_eq!(fresh.head.number(), 7);
-        assert_eq!(fresh.contents(), replica_a.contents());
-        assert!(env.verify(&fresh, true).problems.is_empty());
+        late.write("late.txt", content(5, 4096));
+        let push = env.push(&late).unwrap_err();
+        assert!(matches!(push, RemoteError::Conflict(_)), "{label}: {push}");
+        let pull = env.pull(&mut late).unwrap_err();
+        assert!(matches!(pull, RemoteError::Diverged(_)), "{label}: {pull}");
+        env.assert_intact(&origin, &format!("gc-late-fork-{label}"));
+    });
+}
 
-        let pulled_6 = env.pull(&mut replica_at_6).unwrap();
-        assert_eq!(pulled_6.outcome, PullOutcome::Advanced);
-        assert_eq!(replica_at_6.head.number(), 7);
-        assert_eq!(replica_at_6.contents(), replica_a.contents());
+#[test]
+fn an_unreadable_newest_save_makes_nothing_reclaimable() {
+    both_backends(|env, label| {
+        let mut store = Store::origin(&format!("gc-unreadable-{label}"));
+        env.push(&store).unwrap();
+        let older: HashSet<String> = env.list_packs().into_iter().map(|p| p.id).collect();
+        store.write("a.txt", content(3, 4096));
+        env.push(&store).unwrap();
+        let orphan = env.upload_orphan_pack(&store.key, 0x51, 2048);
+        for pack in env.list_packs() {
+            if pack.id != orphan.id && !older.contains(&pack.id) {
+                env.provider.delete(&pack.id).unwrap();
+            }
+        }
+        let packs = env.list_packs().len();
+        assert_eq!(packs, 2, "{label}");
+        let preview = env.run_gc(&store, false, GcOptions::default()).unwrap();
+        assert!(!preview.healthy, "{label}: {preview:?}");
+        assert_eq!(preview.zero_live_packs, 0, "{label}: {preview:?}");
+        assert_eq!(preview.reclaimable_roots, 0, "{label}: {preview:?}");
+        env.run_gc(&store, false, apply_opts()).unwrap_err();
+        assert_eq!(env.list_packs().len(), packs, "{label}");
+        assert!(env.epochs_folders().is_empty(), "{label}");
 
-        // Lagging replica at gen 2 fails cleanly with actionable re-bootstrap guidance
-        // and leaves its local store uncorrupted.
-        let lag_contents_before = lagging_after_prune.contents();
-        let lag_err = env.pull(&mut lagging_after_prune).unwrap_err();
-        assert!(
-            matches!(lag_err, RemoteError::NotFound(ref msg) if msg.contains("reclaimed by remote garbage collection") && msg.contains("re-bootstrap")),
-            "{label}: unexpected lag pull error: {lag_err}"
-        );
-        assert_eq!(lagging_after_prune.head.number(), 2);
-        assert_eq!(lagging_after_prune.contents(), lag_contents_before);
-
-        // 4. Subsequent default GC after gen 8 succeeds cleanly (stops at OriginCheckpoint 6).
-        replica_a.write("gen8.txt", content(8, 2048));
-        assert_eq!(env.push(&replica_a).unwrap().number, 8);
-        let orphan = env.upload_orphan_pack(0xde, 1024);
-        // A replica here that last synced a pruned generation is no obstacle.
-        env.remember(&lagging_after_prune);
-        let gc2 = env.run_gc(&replica_a, false, apply_opts()).unwrap();
-        assert!(gc2.healthy);
-        assert_eq!(gc2.published_epoch, Some(2));
-        assert_eq!(gc2.deleted_packs, 1);
-        assert_eq!(gc2.reclaimed_bytes, orphan.size().unwrap());
-        assert_eq!(gc2.retained_floor_number, Some(6));
+        // The next save of the replica that holds it repairs the remote.
+        store.write("third.txt", content(4, 4096));
+        assert_eq!(env.push(&store).unwrap().saves, 2, "{label}");
+        env.assert_intact(&store, &format!("gc-unreadable-{label}"));
+        assert!(env.run_gc(&store, false, apply_opts()).unwrap().healthy);
+        env.assert_intact(&store, &format!("gc-unreadable-after-{label}"));
     });
 }
 
@@ -716,7 +709,7 @@ fn refuses_active_writer_lease_and_allows_stale_or_released_lease() {
     both_backends(|env, label| {
         let store = Store::origin(&format!("gc-lease-{label}"));
         env.push(&store).unwrap();
-        let _orphan = env.upload_orphan_pack(0x41, 2048);
+        let _orphan = env.upload_orphan_pack(&store.key, 0x41, 2048);
         let layout = env.layout();
 
         let peer_dir = TestDir::new(&format!("gc-lease-peer-{label}"));
@@ -748,63 +741,41 @@ fn refuses_active_writer_lease_and_allows_stale_or_released_lease() {
 }
 
 #[test]
-fn refuses_forked_remote_at_head_and_at_older_generation() {
+fn refuses_a_remote_forked_at_the_newest_or_at_an_older_save() {
     both_backends(|env, label| {
         let mut replica_a = Store::origin(&format!("gc-fork-a-{label}"));
         env.push(&replica_a).unwrap();
         let mut replica_b = env.bootstrap(&format!("gc-fork-b-{label}"), &replica_a.key);
-
-        // Both replicas diverge at generation 2.
         replica_a.write("a.txt", content(1, 2048));
         env.push(&replica_a).unwrap();
-
-        // Upload replica_b's gen 2 packs & root record directly to create a head fork.
         replica_b.write("b.txt", content(2, 2048));
-        let layout = env.layout();
-        let (_, b_root_bytes) =
-            with_objects(&replica_b.base, &replica_b.key, replica::local_head).unwrap();
-        let b_root_name = crate::remote::format::root_record_name(2, &md5_bytes(&b_root_bytes));
-        let id = env.provider.reserve_ids(1).unwrap().remove(0);
-        env.provider
-            .upload_small(
-                &layout.roots,
-                &b_root_name,
-                &id,
-                &b_root_bytes,
-                &BTreeMap::new(),
-            )
-            .unwrap();
+        env.publish_unchecked(&replica_b);
 
-        // Dry-run reports forked gen 2 and unhealthy.
         let preview = env.run_gc(&replica_a, false, GcOptions::default()).unwrap();
         assert!(!preview.healthy, "{label}: {preview:?}");
-        assert_eq!(preview.forked_generations, vec![2]);
-
-        // Apply refuses with Diverged and deletes nothing.
-        let err = env.run_gc(&replica_a, false, apply_opts()).unwrap_err();
-        assert!(matches!(err, RemoteError::Diverged(_)), "{label}: {err}");
-
-        // Now advance replica_a to gen 3 (head is unique at 3, fork is historical at gen 2).
-        replica_a.write("a3.txt", content(3, 2048));
-        let (_, a3_root_bytes) =
-            with_objects(&replica_a.base, &replica_a.key, replica::local_head).unwrap();
-        // Pack gen 3 objects into remote so gen 3 is intact, and publish root 3.
-        let a3_root_name = crate::remote::format::root_record_name(3, &md5_bytes(&a3_root_bytes));
-        let id3 = env.provider.reserve_ids(1).unwrap().remove(0);
-        env.provider
-            .upload_small(
-                &layout.roots,
-                &a3_root_name,
-                &id3,
-                &a3_root_bytes,
-                &BTreeMap::new(),
-            )
-            .unwrap();
-        let err_hist = env.run_gc(&replica_a, false, apply_opts()).unwrap_err();
+        assert_eq!(preview.forked_saves, vec![2], "{label}");
+        // Both branches count as needed.
+        assert_eq!(preview.zero_live_packs, 0, "{label}: {preview:?}");
+        assert_eq!(preview.reclaimable_roots, 0, "{label}: {preview:?}");
+        let error = env.run_gc(&replica_a, false, apply_opts()).unwrap_err();
         assert!(
-            matches!(err_hist, RemoteError::Diverged(_)),
-            "{label}: {err_hist}"
+            matches!(error, RemoteError::Diverged(_)),
+            "{label}: {error}"
         );
+
+        // Save 3 is the only newest one, and the fork is below it.
+        replica_a.write("a3.txt", content(3, 2048));
+        env.publish_unchecked(&replica_a);
+        let preview = env.run_gc(&replica_a, false, GcOptions::default()).unwrap();
+        assert_eq!(preview.head_number, Some(3), "{label}");
+        assert_eq!(preview.forked_saves, vec![2], "{label}");
+        assert_eq!(preview.zero_live_packs, 0, "{label}: {preview:?}");
+        let error = env.run_gc(&replica_a, false, apply_opts()).unwrap_err();
+        assert!(
+            matches!(error, RemoteError::Diverged(_)),
+            "{label}: {error}"
+        );
+        assert_eq!(env.list_packs().len(), 4, "{label}");
     });
 }
 
@@ -813,7 +784,7 @@ fn concurrent_pusher_pre_publish_epoch_fence_aborts_and_retries_cleanly() {
     both_backends(|env, label| {
         let mut store = Store::origin(&format!("gc-race-pre-{label}"));
         env.push(&store).unwrap();
-        let orphan = env.upload_orphan_pack(0x55, 2048);
+        let orphan = env.upload_orphan_pack(&store.key, 0x55, 2048);
 
         store.write("next.txt", content(5, 4096));
 
@@ -829,7 +800,7 @@ fn concurrent_pusher_pre_publish_epoch_fence_aborts_and_retries_cleanly() {
                 folder_id: &folder_clone,
                 log: &quiet,
             };
-            let report = run(&remote, &key_copy, &remote_dir, None, None, apply_opts()).unwrap();
+            let report = run(&remote, &key_copy, &remote_dir, None, apply_opts()).unwrap();
             assert_eq!(report.published_epoch, Some(1));
             // Reclaims both the pre-existing orphan pack AND the pusher's newly
             // uploaded, still-unreferenced gen 2 pack — proving why the pusher
@@ -865,7 +836,7 @@ fn concurrent_pusher_post_publish_epoch_fence_retracts_root_and_retries() {
     both_backends(|env, label| {
         let mut store = Store::origin(&format!("gc-race-post-{label}"));
         env.push(&store).unwrap();
-        let _orphan = env.upload_orphan_pack(0x66, 2048);
+        let _orphan = env.upload_orphan_pack(&store.key, 0x66, 2048);
 
         store.write("raced.txt", content(6, 4096));
 
@@ -874,40 +845,13 @@ fn concurrent_pusher_post_publish_epoch_fence_retracts_root_and_retries() {
         let provider_clone = Arc::clone(&env.provider);
         let folder_clone = env.folder.clone();
         let key_copy = store.key.clone();
-        let store_id = store.key.store_id;
         sync::set_after_publish_before_confirm_hook(move || {
             let epochs_id = provider_clone.reserve_ids(1).unwrap().remove(0);
             let epochs_folder = provider_clone
                 .create_folder(&folder_clone, EPOCHS_DIR, &epochs_id)
                 .unwrap();
-            let record_id = [0x77u8; 16];
-            let rec = EpochRecord {
-                format: EPOCH_RECORD_FORMAT.to_string(),
-                version: EPOCH_RECORD_VERSION,
-                epoch: 1,
-                record_id,
-                previous_epoch: 0,
-                store_id,
-                actor_id: [0x88u8; 16],
-                created_unix_seconds: lease::unix_now(),
-                head_number: Some(1),
-                head_generation: Some(ObjectRef::from_parts([1; 16], [2; 32])),
-                retained_floor_number: Some(1),
-                retained_floor_generation: Some(ObjectRef::from_parts([1; 16], [2; 32])),
-                planned_delete_packs: 1,
-                planned_delete_roots: 0,
-            };
-            let ct = encode_epoch_record(&derive_remote_epoch_key(&key_copy), &rec).unwrap();
-            let fid = provider_clone.reserve_ids(1).unwrap().remove(0);
-            provider_clone
-                .upload_small(
-                    &epochs_folder.id,
-                    &epoch_record_name(1, &record_id),
-                    &fid,
-                    &ct,
-                    &BTreeMap::new(),
-                )
-                .unwrap();
+            let (name, sealed) = epoch_record(&key_copy, 1, [0x77; 16], 1);
+            upload(provider_clone.as_ref(), &epochs_folder.id, &name, &sealed);
         });
 
         let roots_before = env.list_roots();
@@ -919,7 +863,7 @@ fn concurrent_pusher_post_publish_epoch_fence_retracts_root_and_retries() {
         // The just-published root record MUST have been retracted!
         assert_eq!(env.list_roots().len(), roots_before.len());
         let state = store.state(&env.folder);
-        assert_eq!(state.record.synced.as_ref().unwrap().number, 1);
+        assert_eq!(state.record.synced.as_ref().unwrap().number(), Some(1));
         assert!(state.record.pending_root.is_none());
         assert!(state.load_push_fence().unwrap().is_none());
         drop(state);
@@ -929,6 +873,56 @@ fn concurrent_pusher_post_publish_epoch_fence_retracts_root_and_retries() {
         assert!(!retry.up_to_date);
         assert_eq!(retry.number, 2);
         assert!(env.verify(&store, true).problems.is_empty());
+    });
+}
+
+/// An interrupted push left packs that no published save needs. A GC announced
+/// their deletion, and the next push lists them before they are gone.
+#[test]
+fn a_push_during_a_deletion_does_not_rely_on_packs_of_an_interrupted_push() {
+    both_backends(|env, label| {
+        let mut store = Store::origin(&format!("gc-deleting-{label}"));
+        env.push(&store).unwrap();
+        let ids = |files: Vec<RemoteFile>| -> HashSet<String> {
+            files.into_iter().map(|file| file.id).collect()
+        };
+        let (roots, packs) = (ids(env.list_roots()), ids(env.list_packs()));
+        let synced = store.state(&env.folder).record.synced.clone();
+        store.write("late.bin", content(9, 40_000));
+        env.push(&store).unwrap();
+        for root in env.list_roots() {
+            if !roots.contains(&root.id) {
+                env.provider.delete(&root.id).unwrap();
+            }
+        }
+        let mut state = store.state(&env.folder);
+        state.record.synced = synced;
+        state.save().unwrap();
+        drop(state);
+        let doomed: Vec<RemoteFile> = env.list_packs();
+        let doomed = doomed.iter().filter(|pack| !packs.contains(&pack.id));
+        let doomed: Vec<&RemoteFile> = doomed.collect();
+        assert_eq!(doomed.len(), 1, "{label}");
+
+        // Without a GC, the next push would use the pack that is there.
+        let epochs = env.provider.reserve_ids(1).unwrap().remove(0);
+        let epochs = env
+            .provider
+            .create_folder(&env.folder, EPOCHS_DIR, &epochs)
+            .unwrap();
+        let (name, sealed) = epoch_record(&store.key, 1, [0x91; 16], 1);
+        upload(env.provider.as_ref(), &epochs.id, &name, &sealed);
+        let pushed = env.push(&store).unwrap();
+        assert_eq!((pushed.saves, pushed.packs), (1, 1), "{label}");
+        for pack in doomed {
+            env.provider.delete(&pack.id).unwrap();
+        }
+        env.assert_intact(&store, &format!("deleting-{label}"));
+
+        // Packs of the new epoch are used again.
+        assert!(env.push(&store).unwrap().up_to_date);
+        store.write("more.bin", content(10, 40_000));
+        assert_eq!(env.push(&store).unwrap().saves, 1);
     });
 }
 
@@ -960,57 +954,19 @@ fn a_push_overtaken_by_gc_self_heals_after_the_next_push_failed_too() {
             root_record_name(3, &[0x5a; 16]),
             env.provider.reserve_ids(1).unwrap().remove(0),
             0,
+            2,
         );
         store.state(&env.folder).save_push_fence(&fence).unwrap();
     });
 }
 
 #[test]
-fn a_push_overtaken_by_gc_self_heals_below_a_new_checkpoint() {
-    self_heals_a_push_overtaken_by_gc("checkpoint", |env, store| {
+fn a_push_overtaken_by_gc_self_heals_after_a_compaction() {
+    self_heals_a_push_overtaken_by_gc("compaction", |env, store| {
         env.pull(store).unwrap();
-        compact(store);
+        store.write("big.bin", content(12, 400));
+        store.compact();
     });
-}
-
-#[test]
-fn a_push_overtaken_by_gc_self_heals_below_commits_and_a_new_checkpoint() {
-    self_heals_a_push_overtaken_by_gc("commits-checkpoint", |_, store| {
-        store.write("third.txt", content(12, 4096));
-        store.write("third.txt", content(13, 4096));
-        compact(store);
-    });
-}
-
-/// The root itself is above the checkpoint; older roots still need the
-/// generations below it.
-#[test]
-fn an_overtaken_push_of_a_checkpoint_repairs_the_history_below_it() {
-    self_heals(
-        "pushed-checkpoint",
-        |store| {
-            store.write("healed.txt", content(9, 4096));
-            store.write("healed.txt", content(10, 4096));
-            compact(store);
-        },
-        |_, _| {},
-        true,
-    );
-}
-
-#[test]
-fn a_repair_stops_at_history_that_local_gc_removed() {
-    self_heals(
-        "removed-history",
-        |store| store.write("healed.txt", content(9, 4096)),
-        |env, store| {
-            env.pull(store).unwrap();
-            compact_keeping(store, 0);
-            let plan = crate::store::gc_preview(&store.base, PASSPHRASE).unwrap();
-            crate::store::gc_quarantine(&store.base, PASSPHRASE, &plan.plan_id).unwrap();
-        },
-        false,
-    );
 }
 
 /// The unconfirmed root is not this push's own, so it stays, and the unmount
@@ -1035,36 +991,7 @@ fn a_repair_overtaken_by_another_gc_keeps_the_root_and_is_repeated() {
     });
 }
 
-fn compact(store: &mut Store) {
-    compact_keeping(store, 5);
-}
-
-fn compact_keeping(store: &mut Store, keep_generations: u64) {
-    let report = crate::store::compact(
-        &store.base,
-        PASSPHRASE,
-        crate::store::CompactOptions {
-            keep_generations,
-            evidence_only: false,
-            allow_behind_remote: true,
-        },
-    )
-    .unwrap();
-    assert!(report.checkpoint_created);
-    store.reload();
-}
-
 fn self_heals_a_push_overtaken_by_gc(case: &str, before_retry: impl Fn(&GcEnv, &mut Store)) {
-    let change = |store: &mut Store| store.write("healed.txt", content(9, 4096));
-    self_heals(case, change, before_retry, true);
-}
-
-fn self_heals(
-    case: &str,
-    change: impl Fn(&mut Store),
-    before_retry: impl Fn(&GcEnv, &mut Store),
-    history_kept: bool,
-) {
     both_backends(|env, label| {
         let label = &format!("{case}-{label}");
         let mut store = Store::origin(&format!("gc-crash-fence-{label}"));
@@ -1074,14 +1001,14 @@ fn self_heals(
         // Advance the local store and push it, then simulate that this push
         // crashed BEFORE `confirm_root` while GC bumped epoch 0 -> 1 and
         // deleted its newly uploaded pack!
-        change(&mut store);
+        store.write("healed.txt", content(9, 4096));
         let packs_gen1: HashSet<String> = env.list_packs().into_iter().map(|p| p.id).collect();
         env.push(&store).unwrap();
 
         let new_root = env
             .list_roots()
             .into_iter()
-            .find(|r| parse_root_record_name(&r.name).unwrap().0 == store.head.number())
+            .find(|r| parse_root_record_name(&r.name).unwrap().0 == store.head.number)
             .unwrap();
         let new_packs: Vec<RemoteFile> = env
             .list_packs()
@@ -1099,35 +1026,8 @@ fn self_heals(
             .provider
             .create_folder(&env.folder, EPOCHS_DIR, &epochs_id)
             .unwrap();
-        let store_id = store.key.store_id;
-        let record_id = [0x91u8; 16];
-        let rec = EpochRecord {
-            format: EPOCH_RECORD_FORMAT.to_string(),
-            version: EPOCH_RECORD_VERSION,
-            epoch: 1,
-            record_id,
-            previous_epoch: 0,
-            store_id,
-            actor_id: [0x92u8; 16],
-            created_unix_seconds: lease::unix_now(),
-            head_number: Some(1),
-            head_generation: Some(ObjectRef::from_parts([1; 16], [2; 32])),
-            retained_floor_number: Some(1),
-            retained_floor_generation: Some(ObjectRef::from_parts([1; 16], [2; 32])),
-            planned_delete_packs: new_packs.len() as u64,
-            planned_delete_roots: 0,
-        };
-        let ct = encode_epoch_record(&derive_remote_epoch_key(&store.key), &rec).unwrap();
-        let fid = env.provider.reserve_ids(1).unwrap().remove(0);
-        env.provider
-            .upload_small(
-                &epochs_folder.id,
-                &epoch_record_name(1, &record_id),
-                &fid,
-                &ct,
-                &BTreeMap::new(),
-            )
-            .unwrap();
+        let (name, sealed) = epoch_record(&store.key, 1, [0x91; 16], new_packs.len());
+        upload(env.provider.as_ref(), &epochs_folder.id, &name, &sealed);
 
         // Restore crashed pre-confirm state: pending_root + push-fence.json at epoch 0.
         {
@@ -1142,21 +1042,22 @@ fn self_heals(
                     new_root.name.clone(),
                     new_root.id.clone(),
                     0,
+                    store.head.number - 1,
                 ))
                 .unwrap();
         }
 
         before_retry(&env, &mut store);
 
-        // Restarted push MUST NOT return UpToDate — it repairs the missing objects!
+        // The next push must not call the remote up to date: it repairs it.
         let repaired = env.push(&store).unwrap();
         assert!(
             !repaired.up_to_date,
-            "{label}: stale fence must force Origin repair"
+            "{label}: a leftover fence must lead to a repair"
         );
         assert!(
-            repaired.objects > 0,
-            "{label}: must re-upload missing objects"
+            repaired.saves > 0,
+            "{label}: must upload the missing saves again"
         );
         assert!(
             store
@@ -1171,9 +1072,6 @@ fn self_heals(
         assert!(verify.problems.is_empty(), "{label}: {:?}", verify.problems);
         let fresh = env.bootstrap(&format!("gc-crash-fence-fresh-{label}"), &store.key);
         assert_eq!(fresh.contents(), store.contents());
-        if !history_kept {
-            return;
-        }
         env.pull(&mut lagging)
             .unwrap_or_else(|error| panic!("{label}: a replica behind the repair: {error}"));
         assert_eq!(lagging.contents(), store.contents());
@@ -1187,7 +1085,7 @@ fn gc_post_fence_barrier_aborts_on_root_arrival_and_concurrent_gc_race() {
     both_backends(|env, label| {
         let mut store = Store::origin(&format!("gc-barrier-{label}"));
         env.push(&store).unwrap();
-        let orphan = env.upload_orphan_pack(0x71, 2048);
+        let orphan = env.upload_orphan_pack(&store.key, 0x71, 2048);
 
         // 1. Concurrent push publishes a new root between GC Phase 1 and Phase 5 barrier.
         let mut store_for_hook = env.bootstrap(&format!("gc-barrier-b-{label}"), &store.key);
@@ -1217,38 +1115,11 @@ fn gc_post_fence_barrier_aborts_on_root_arrival_and_concurrent_gc_race() {
         let provider_clone = Arc::clone(&env.provider);
         let folder_clone = env.folder.clone();
         let key_copy = store.key.clone();
-        let store_id = store.key.store_id;
         set_after_epoch_upload_hook(move || {
             let listing = provider_clone.list(&folder_clone).unwrap();
             let epochs_folder = epochs_folders(&listing).remove(0);
-            let rival_id = [0xeeu8; 16];
-            let rival_rec = EpochRecord {
-                format: EPOCH_RECORD_FORMAT.to_string(),
-                version: EPOCH_RECORD_VERSION,
-                epoch: 2,
-                record_id: rival_id,
-                previous_epoch: 1,
-                store_id,
-                actor_id: [0xefu8; 16],
-                created_unix_seconds: lease::unix_now(),
-                head_number: Some(2),
-                head_generation: Some(ObjectRef::from_parts([3; 16], [4; 32])),
-                retained_floor_number: Some(1),
-                retained_floor_generation: Some(ObjectRef::from_parts([1; 16], [2; 32])),
-                planned_delete_packs: 1,
-                planned_delete_roots: 0,
-            };
-            let ct = encode_epoch_record(&derive_remote_epoch_key(&key_copy), &rival_rec).unwrap();
-            let fid = provider_clone.reserve_ids(1).unwrap().remove(0);
-            provider_clone
-                .upload_small(
-                    &epochs_folder.id,
-                    &epoch_record_name(2, &rival_id),
-                    &fid,
-                    &ct,
-                    &BTreeMap::new(),
-                )
-                .unwrap();
+            let (name, sealed) = epoch_record(&key_copy, 2, [0xee; 16], 1);
+            upload(provider_clone.as_ref(), &epochs_folder.id, &name, &sealed);
         });
 
         let err_race = env.run_gc(&store, false, apply_opts()).unwrap_err();
@@ -1270,7 +1141,7 @@ fn corrupt_epoch_record_fails_closed_for_gc_push_and_verify() {
     both_backends(|env, label| {
         let mut store = Store::origin(&format!("gc-corrupt-epoch-{label}"));
         env.push(&store).unwrap();
-        let _orphan = env.upload_orphan_pack(0x81, 1024);
+        let _orphan = env.upload_orphan_pack(&store.key, 0x81, 1024);
 
         let epochs_id = env.provider.reserve_ids(1).unwrap().remove(0);
         let epochs_folder = env
@@ -1319,7 +1190,7 @@ fn duplicate_google_drive_epochs_folders_are_unioned_and_converge_on_smallest_id
     let env = GcEnv::gdrive();
     let store = Store::origin("gc-dup-epochs-gd");
     env.push(&store).unwrap();
-    let _orphan = env.upload_orphan_pack(0x99, 2048);
+    let _orphan = env.upload_orphan_pack(&store.key, 0x99, 2048);
 
     // Create two duplicate `epochs` folders in FakeDrive.
     let Backend::GoogleDrive(fake) = &env.backend else {
@@ -1334,26 +1205,8 @@ fn duplicate_google_drive_epochs_folders_are_unioned_and_converge_on_smallest_id
     };
 
     // Put an authenticated epoch 5 record inside the LARGER-id duplicate folder.
-    let store_id = store.key.store_id;
-    let rec_id = [0x44u8; 16];
-    let rec = EpochRecord {
-        format: EPOCH_RECORD_FORMAT.to_string(),
-        version: EPOCH_RECORD_VERSION,
-        epoch: 5,
-        record_id: rec_id,
-        previous_epoch: 4,
-        store_id,
-        actor_id: [0x45u8; 16],
-        created_unix_seconds: lease::unix_now(),
-        head_number: Some(1),
-        head_generation: Some(store.head.generation),
-        retained_floor_number: Some(1),
-        retained_floor_generation: Some(store.head.generation),
-        planned_delete_packs: 0,
-        planned_delete_roots: 0,
-    };
-    let ct = encode_epoch_record(&derive_remote_epoch_key(&store.key), &rec).unwrap();
-    fake.insert(&larger, &epoch_record_name(5, &rec_id), None, &ct);
+    let (name, sealed) = epoch_record(&store.key, 5, [0x44; 16], 0);
+    fake.insert(&larger, &name, None, &sealed);
 
     // Verify reports duplicate epochs folders.
     let verify = env.verify(&store, false);
@@ -1383,43 +1236,25 @@ fn duplicate_google_drive_epochs_folders_are_unioned_and_converge_on_smallest_id
 #[test]
 fn optional_repack_compacts_partially_live_pack_and_recovers_from_faults() {
     both_backends(|env, label| {
-        // Pack 1 holds BOTH a large file (will be overwritten/dead) and a small
-        // surviving file (remains live), creating a >= 50% dead partially-live pack!
+        // One pack with a small save that stays in use and a large one that
+        // the next save replaces.
         let mut store = Store::create(
             &format!("gc-repack-{label}"),
-            &[
-                ("big.bin", content(1, 128 * 1024)),
-                ("keep.txt", content(2, 512)),
-            ],
+            &[("keep.txt", content(2, 512))],
         );
-        assert_eq!(env.push(&store).unwrap().number, 1);
-        let gen1_packs = env.list_packs();
-        assert_eq!(gen1_packs.len(), 1, "{label}: gen 1 should be 1 pack");
-        let gen1_pack_id = gen1_packs[0].id.clone();
-
-        // Overwrite `big.bin` with 8 KiB content at gen 2 (so gen 2's pack stays
-        // mostly live even after G_2 becomes dead at checkpoint 3), push, then compact!
-        store.write("big.bin", content(3, 8 * 1024));
+        store.write("big.bin", content(1, 128 * 1024));
         assert_eq!(env.push(&store).unwrap().number, 2);
-        let compact = crate::store::compact(
-            &store.base,
-            PASSPHRASE,
-            crate::store::CompactOptions {
-                keep_generations: 0,
-                evidence_only: false,
-                allow_behind_remote: true,
-            },
-        )
-        .unwrap();
-        assert!(compact.checkpoint_created);
-        store.reload();
+        let gen1_packs = env.list_packs();
+        assert_eq!(gen1_packs.len(), 1, "{label}: both saves share a pack");
+        let gen1_pack_id = gen1_packs[0].id.clone();
+        store.write("big.bin", content(3, 8 * 1024));
         assert_eq!(env.push(&store).unwrap().number, 3);
 
-        // Prune pre-checkpoint WITHOUT --repack: gen1 pack is PartiallyLive (holds keep.txt) so it stays!
-        let mut prune_no_repack = apply_opts();
-        prune_no_repack.prune_pre_checkpoint = true;
-        let pruned = env.run_gc(&store, false, prune_no_repack).unwrap();
-        assert!(pruned.partially_live_packs >= 1, "{label}: {pruned:?}");
+        // Without --repack the partially used pack stays.
+        let kept = env.run_gc(&store, false, apply_opts()).unwrap();
+        assert_eq!(kept.partially_live_packs, 1, "{label}: {kept:?}");
+        assert_eq!(kept.published_epoch, Some(1), "{label}: {kept:?}");
+        assert_eq!(kept.deleted_packs, 0, "{label}: {kept:?}");
         assert!(
             env.list_packs().iter().any(|p| p.id == gen1_pack_id),
             "{label}: partially-live pack must NOT be deleted without --repack"
@@ -1489,6 +1324,47 @@ fn optional_repack_compacts_partially_live_pack_and_recovers_from_faults() {
 }
 
 #[test]
+fn a_repack_reads_a_pack_once_and_stops_at_a_damaged_save() {
+    let env = GcEnv::gdrive();
+    let Backend::GoogleDrive(fake) = &env.backend else {
+        unreachable!("this environment uses Google Drive");
+    };
+    let mut store = Store::create("gc-repack-many", &[("big.bin", content(1, 128 * 1024))]);
+    for seed in 0..20 {
+        store.write(&format!("{seed}.txt"), content(seed, 1000));
+    }
+    env.push(&store).unwrap();
+    let [pack] = &env.list_packs()[..] else {
+        panic!("small saves share a pack");
+    };
+    let pack = pack.clone();
+    store.write("big.bin", content(2, 1000));
+    env.push(&store).unwrap();
+    let options = GcOptions {
+        repack: true,
+        ..apply_opts()
+    };
+
+    let good = fake.file(&pack.id).unwrap().content;
+    let mut bad = good.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    fake.overwrite(&pack.id, &bad);
+    let epochs = env.epochs_folders().len();
+    env.run_gc(&store, false, options).unwrap_err();
+    assert!(env.list_packs().iter().any(|file| file.id == pack.id));
+    assert_eq!(env.epochs_folders().len(), epochs, "nothing was announced");
+
+    fake.overwrite(&pack.id, &good);
+    fake.take_pack_reads();
+    let report = env.run_gc(&store, false, options).unwrap();
+    assert_eq!((report.repack_uploaded_packs, report.deleted_packs), (1, 1));
+    let mut reads = fake.take_pack_reads();
+    reads.retain(|(id, _)| *id == pack.id);
+    assert!(reads.len() <= 3, "20 saves took {} requests", reads.len());
+    env.assert_intact(&store, "after the repack");
+}
+
+#[test]
 fn mid_delete_faults_in_phase_6a_and_6b_preserve_integrity_and_recover() {
     both_backends(|env, label| {
         let mut store = Store::create(
@@ -1498,23 +1374,10 @@ fn mid_delete_faults_in_phase_6a_and_6b_preserve_integrity_and_recover() {
         env.push(&store).unwrap();
         store.write("f.txt", content(2, 2048));
         env.push(&store).unwrap();
-        let compact = crate::store::compact(
-            &store.base,
-            PASSPHRASE,
-            crate::store::CompactOptions {
-                keep_generations: 0,
-                evidence_only: false,
-                allow_behind_remote: true,
-            },
-        )
-        .unwrap();
-        assert!(compact.checkpoint_created);
-        store.reload();
-        env.push(&store).unwrap();
-        let orphan1 = env.upload_orphan_pack(0xa1, 2048);
-        let orphan2 = env.upload_orphan_pack(0xa2, 2048);
+        let orphan1 = env.upload_orphan_pack(&store.key, 0xa1, 2048);
+        let orphan2 = env.upload_orphan_pack(&store.key, 0xa2, 2048);
 
-        // Phase 6a fault: deny the first delete (a pre-checkpoint root record).
+        // Phase 6a fault: deny the first delete (an older root record).
         // Zero packs may be deleted when root deletion stops!
         let packs_before = env.list_packs().len();
         match &env.backend {
@@ -1528,9 +1391,7 @@ fn mid_delete_faults_in_phase_6a_and_6b_preserve_integrity_and_recover() {
                 );
             }
         }
-        let mut prune_opts = apply_opts();
-        prune_opts.prune_pre_checkpoint = true;
-        let err_6a = env.run_gc(&store, false, prune_opts).unwrap_err();
+        let err_6a = env.run_gc(&store, false, apply_opts()).unwrap_err();
         assert!(
             matches!(err_6a, RemoteError::Denied(_)),
             "{label}: {err_6a}"
@@ -1541,13 +1402,11 @@ fn mid_delete_faults_in_phase_6a_and_6b_preserve_integrity_and_recover() {
             "{label}: Phase 6a failure must delete ZERO packs"
         );
 
-        // Retry completes root deletions, then inject a failure on pack deletion (Phase 6b)
-        // by failing on the 3rd delete (roots 1 & 2 succeed, 1st pack fails or 2nd pack fails).
-        // First let's complete the prune cleanly, then test a mid-Phase 6b pack delete failure
-        // across two fresh orphans.
-        let ok_prune = env.run_gc(&store, false, prune_opts).unwrap();
-        assert_eq!(ok_prune.deleted_roots, 2);
-        assert!(ok_prune.deleted_packs >= 2);
+        // The next run finishes: the older root record, the replaced save
+        // and both orphans.
+        let finished = env.run_gc(&store, false, apply_opts()).unwrap();
+        assert_eq!(finished.deleted_roots, 1);
+        assert_eq!(finished.deleted_packs, 3);
         assert!(
             !env.list_packs()
                 .iter()
@@ -1555,8 +1414,8 @@ fn mid_delete_faults_in_phase_6a_and_6b_preserve_integrity_and_recover() {
         );
 
         // Now add 2 new orphans and fail the 2nd pack deletion.
-        let o3 = env.upload_orphan_pack(0xa3, 1024);
-        let o4 = env.upload_orphan_pack(0xa4, 1024);
+        let o3 = env.upload_orphan_pack(&store.key, 0xa3, 1024);
+        let o4 = env.upload_orphan_pack(&store.key, 0xa4, 1024);
         match &env.backend {
             Backend::GoogleDrive(fake) => {
                 // First Patch succeeds, second Patch fails with Denied.
@@ -1590,7 +1449,7 @@ fn mid_delete_faults_in_phase_6a_and_6b_preserve_integrity_and_recover() {
     });
 }
 
-/// Two generations on the remote; every listing omits the newest root.
+/// Two saves on the remote; every listing omits the newest root.
 fn with_newest_root_unlisted(env: &GcEnv, label: &str) -> Store {
     let mut store = Store::origin(label);
     env.push(&store).unwrap();
@@ -1606,12 +1465,12 @@ fn a_root_this_replica_synced_counts_when_the_listing_omits_it() {
         let mut store = with_newest_root_unlisted(&env, &format!("gc-lag-hint-{label}"));
         let packs = env.list_packs().len();
         let report = env.run_gc(&store, true, apply_opts()).unwrap();
-        assert_eq!(report.head_number, Some(store.head.number()), "{label}");
+        assert_eq!(report.head_number, Some(store.head.number), "{label}");
         assert_eq!(report.deleted_packs, 0, "{label}");
         assert_eq!(env.list_packs().len(), packs, "{label}");
 
         // Real garbage is still collected.
-        let orphan = env.upload_orphan_pack(0x21, 2048);
+        let orphan = env.upload_orphan_pack(&store.key, 0x21, 2048);
         let report = env.run_gc(&store, true, apply_opts()).unwrap();
         assert_eq!(report.deleted_packs, 1, "{label}");
         assert!(!env.list_packs().iter().any(|pack| pack.id == orphan.id));
@@ -1633,7 +1492,7 @@ fn a_root_another_local_replica_synced_counts_when_the_listing_omits_it() {
         let preview = env.run_gc(&store, false, GcOptions::default()).unwrap();
         assert_eq!(preview.zero_live_packs, 0, "{label}");
         let report = env.run_gc(&store, false, apply_opts()).unwrap();
-        assert_eq!(report.head_number, Some(store.head.number()), "{label}");
+        assert_eq!(report.head_number, Some(store.head.number), "{label}");
         assert_eq!(report.deleted_packs, 0, "{label}");
         assert_eq!(env.list_packs().len(), packs, "{label}");
         env.unlisted.clear();
@@ -1646,7 +1505,7 @@ fn a_root_synced_while_gc_fences_stops_it_when_the_listing_omits_it() {
     both_backends(|env, label| {
         let store = with_newest_root_unlisted(&env, &format!("gc-lag-fence-{label}"));
         let packs = env.list_packs().len();
-        let dir = env.remote_dir_root.path().join("v3-00112233aabbccdd");
+        let dir = env.remote_dir_root.path().join("v4-00112233aabbccdd");
         let folder = env.folder.clone();
         let record = store.state(&env.folder).record.clone();
         set_after_epoch_upload_hook(move || {
@@ -1674,7 +1533,7 @@ fn gc_refuses_a_listing_older_than_an_earlier_gc_saw() {
         env.push(&store).unwrap();
         store.write("newest.bin", content(9, 40_000));
         env.push(&store).unwrap();
-        env.upload_orphan_pack(0x31, 2048);
+        env.upload_orphan_pack(&store.key, 0x31, 2048);
         let first = env.run_gc(&store, false, apply_opts()).unwrap();
         assert_eq!(first.published_epoch, Some(1), "{label}");
 
@@ -1684,7 +1543,7 @@ fn gc_refuses_a_listing_older_than_an_earlier_gc_saw() {
         assert!(!preview.healthy, "{label}: {preview:?}");
         let error = env.run_gc(&store, false, apply_opts()).unwrap_err();
         assert!(
-            matches!(&error, RemoteError::Conflict(detail) if detail.contains("generation 2")),
+            matches!(&error, RemoteError::Conflict(detail) if detail.contains("save 2")),
             "{label}: {error}"
         );
         assert_eq!(env.list_packs().len(), packs, "{label}");
@@ -1824,10 +1683,10 @@ fn a_retracted_push_still_repairs_the_unconfirmed_root_below_it() {
     });
 }
 
-/// The computer that built on the unconfirmed root did not upload what the
-/// GC had deleted below it, so the one that still knows has to.
+/// The computer that built on the unconfirmed root uploads what the GC had
+/// deleted below it, and the one that lost the reply has nothing left to do.
 #[test]
-fn an_unconfirmed_root_is_repaired_below_another_computers_newer_root() {
+fn an_unconfirmed_root_is_repaired_by_another_computers_newer_save() {
     both_backends(|env, label| {
         let mut store = Store::origin(&format!("gc-below-other-{label}"));
         env.push(&store).unwrap();
@@ -1843,20 +1702,19 @@ fn an_unconfirmed_root_is_repaired_below_another_computers_newer_root() {
         assert!(!second.is_empty(), "{label}");
         env.gc_of_packs(&store, 1, second)();
         other.write("third.txt", content(14, 5_000));
-        env.push(&other).unwrap();
+        assert_eq!(env.push(&other).unwrap().saves, 2, "{label}");
+        env.assert_intact(&other, &format!("gc-below-other-{label}"));
 
         env.pull(&mut store).unwrap();
         assert_eq!(store.contents(), other.contents(), "{label}");
-        assert!(!env.verify(&store, true).problems.is_empty(), "{label}");
-        let repaired = env.push(&store).unwrap();
-        assert!(!repaired.up_to_date, "{label}");
-        env.assert_intact(&store, label);
+        env.push(&store).unwrap();
         assert!(env.push(&store).unwrap().up_to_date, "{label}");
+        env.assert_intact(&store, &format!("gc-below-other-again-{label}"));
     });
 }
 
 #[test]
-fn a_synced_generation_missing_from_the_remote_stops_gc_until_it_is_pushed_again() {
+fn a_synced_save_missing_from_the_remote_stops_gc_until_it_is_pushed_again() {
     both_backends(|env, label| {
         let mut store = Store::origin(&format!("gc-gone-{label}"));
         env.push(&store).unwrap();
@@ -1871,7 +1729,7 @@ fn a_synced_generation_missing_from_the_remote_stops_gc_until_it_is_pushed_again
         let error = env.run_gc(&store, false, apply_opts()).unwrap_err();
         assert!(
             matches!(&error, RemoteError::Conflict(detail)
-                if detail.contains("generation 2") && detail.contains(&state_dir)),
+                if detail.contains("save 2") && detail.contains(&state_dir)),
             "{label}: {error}"
         );
         assert_eq!(env.list_packs().len(), packs, "{label}");
@@ -1913,7 +1771,7 @@ fn only_readable_states_of_the_same_store_speak_for_the_remote() {
     let same_store = std::fs::read_to_string(&state_file).unwrap();
     let newer = |edit: &dyn Fn(&mut serde_json::Value)| {
         let mut state: serde_json::Value = serde_json::from_str(&same_store).unwrap();
-        state["synced"]["number"] = 99.into();
+        state["synced"]["save"] = SaveId::new(99).to_string().into();
         edit(&mut state);
         std::fs::write(&state_file, state.to_string()).unwrap();
     };
@@ -1921,7 +1779,7 @@ fn only_readable_states_of_the_same_store_speak_for_the_remote() {
     newer(&|_| {});
     let error = env.run_gc(&store, false, apply_opts()).unwrap_err();
     assert!(
-        matches!(&error, RemoteError::Conflict(detail) if detail.contains("generation 99")),
+        matches!(&error, RemoteError::Conflict(detail) if detail.contains("save 99")),
         "{error}"
     );
     newer(&|state| state["layout"]["store_id"] = "0".repeat(32).into());
@@ -1930,7 +1788,7 @@ fn only_readable_states_of_the_same_store_speak_for_the_remote() {
     assert!(env.run_gc(&store, false, apply_opts()).unwrap().healthy);
 
     std::fs::write(&state_file, "{").unwrap();
-    env.upload_orphan_pack(0x41, 2048);
+    env.upload_orphan_pack(&store.key, 0x41, 2048);
     let packs = env.list_packs().len();
     for with_local_hint in [false, true] {
         let preview = env

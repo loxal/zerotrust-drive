@@ -189,12 +189,14 @@ impl History {
             if level > 0
                 && let Page::Pages(children) = Page::read(objects, level, number, &page)?
             {
+                objects.will_need(&mut children.iter().map(|page| page.save))?;
                 for (child, page) in (number * PAGES_PER_PAGE..).zip(children) {
                     below(objects, level - 1, child, page, visit)?;
                 }
             }
             Ok(())
         }
+        objects.will_need(&mut self.pages.iter().flatten().map(|page| page.save))?;
         for (level, number, page) in self.top_pages(number) {
             below(objects, level, number, page, visit)?;
         }

@@ -9,7 +9,8 @@ use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use aws_lc_rs::digest::{Context, SHA256, digest};
 
@@ -23,6 +24,14 @@ const MAGIC: [u8; 8] = *b"ZDNOTE04";
 /// of this size cannot be torn.
 const LEN: usize = 64;
 const CHECKED: usize = 48;
+/// What the note names between creating a store and its first save, which has
+/// number 1.
+const NOTHING_SAVED: SaveId = SaveId {
+    number: 0,
+    id: [0; 16],
+};
+/// How long the note may stay behind on the disk.
+const SYNC_WITHIN: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub(crate) struct Note {
@@ -30,7 +39,8 @@ pub(crate) struct Note {
     /// `None` if this computer cannot remember anything.
     file: Option<File>,
     newest: Option<SaveId>,
-    unsynced: AtomicBool,
+    /// Since when something waits for [`Self::sync`].
+    unsynced: Mutex<Option<Instant>>,
 }
 
 impl Note {
@@ -53,7 +63,7 @@ impl Note {
             store_id: *store_id,
             file,
             newest,
-            unsynced: AtomicBool::new(false),
+            unsynced: Mutex::new(None),
         }
     }
 
@@ -89,6 +99,30 @@ impl Note {
         Ok((file, newest))
     }
 
+    /// Remembers that this computer is about to create the store. Comes before
+    /// the key file, so that [`Self::check_empty`] can tell an interrupted
+    /// creation from a store whose saves are missing.
+    pub(crate) fn start(&mut self) {
+        self.newest = Some(NOTHING_SAVED);
+        self.write(&NOTHING_SAVED);
+        self.sync();
+    }
+
+    /// Fails unless this computer created the store and never saved anything.
+    pub(crate) fn check_empty(&self) -> io::Result<()> {
+        Err(io_invalid(match self.newest {
+            Some(NOTHING_SAVED) => return Ok(()),
+            Some(newest) => format!(
+                "this drive has no saves any more, but this computer has seen save {newest}. \
+                 Restore the files of the drive"
+            ),
+            None => "this drive has a key file but no saves. Wait until your sync program has \
+                 finished, or restore the missing files. Only if nothing was ever saved in this \
+                 drive, delete its _kdf.json and create it again"
+                .to_string(),
+        }))
+    }
+
     /// Fails if the store lost saves that this computer has seen. `accept`
     /// permits that, except for a store that has no saves left at all.
     pub(super) fn check(
@@ -97,17 +131,15 @@ impl Note {
         state: Option<&State>,
         accept: bool,
     ) -> io::Result<()> {
+        let Some(state) = state else {
+            return self.check_empty();
+        };
         let Some(newest) = self.newest else {
             return Ok(());
         };
-        let Some(state) = state else {
-            return Err(io_invalid(format!(
-                "this drive has no saves any more, but this computer has seen save {newest}. \
-                 Restore the files of the drive"
-            )));
-        };
         let current = state.saved.save;
         let known = current == newest
+            || newest == NOTHING_SAVED
             || current.number > newest.number && state.saved.history(saves).includes(&newest)?;
         if known || accept {
             return Ok(());
@@ -130,12 +162,21 @@ impl Note {
             report(&error);
             return;
         }
-        self.unsynced.store(true, Ordering::Release);
+        self.unsynced().get_or_insert_with(Instant::now);
+    }
+
+    /// When [`Self::sync`] should be called next, if at all.
+    pub(crate) fn sync_due(&self) -> Option<Instant> {
+        self.unsynced().map(|since| since + SYNC_WITHIN)
+    }
+
+    fn unsynced(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
+        self.unsynced.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn sync(&self) {
         if let Some(file) = &self.file
-            && self.unsynced.swap(false, Ordering::AcqRel)
+            && self.unsynced().take().is_some()
             && let Err(error) = sync_file(file, Sync::Durable)
         {
             report(&error);

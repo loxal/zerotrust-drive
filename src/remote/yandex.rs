@@ -29,7 +29,7 @@ use super::gdrive::{
     http_agent_with_deadline_for, request_class, retry_after, token_status,
 };
 use super::provider::{
-    ProviderCapabilities, RemoteFile, RemoteProvider, RetryPolicy, UploadCheckpoint,
+    ProviderCapabilities, RemoteFile, RemoteProvider, RetryPolicy, UploadCheckpoint, check_range,
 };
 use super::tls::{self, TlsPolicy};
 use super::{RemoteError, form_encode, md5_bytes, md5_open, read_private_file, unhex};
@@ -52,6 +52,8 @@ const MAX_SECRET_LEN: usize = 4096;
 const MAX_REDIRECTS: usize = 5;
 const MAX_ASYNC_POLLS: u32 = 30;
 const TOKEN_TTL_FALLBACK: Duration = Duration::from_secs(3600);
+/// An access token is fetched again after this time even if it lives longer.
+const MAX_TOKEN_TTL: Duration = Duration::from_secs(86_400);
 
 fn is_token_text(text: &str) -> bool {
     !text.is_empty() && text.len() <= MAX_SECRET_LEN && text.bytes().all(|b| b.is_ascii_graphic())
@@ -743,32 +745,6 @@ fn open_source(local: &Path) -> Result<(File, SourceStamp, [u8; 16]), RemoteErro
     Ok((file, stamp, md5))
 }
 
-/// An ignored Range replaces the file. Only the exact requested suffix
-/// may be appended to bytes from a previous response.
-fn download_offset(response: &Response<Body>, have: u64, size: u64) -> Result<u64, RemoteError> {
-    match response.status().as_u16() {
-        200 => Ok(0),
-        206 if have > 0 && have < size => {
-            let expected = format!("bytes {have}-{}/{size}", size - 1);
-            let mut ranges = response.headers().get_all("content-range").iter();
-            if ranges
-                .next()
-                .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(expected.as_bytes()))
-                && ranges.next().is_none()
-            {
-                Ok(have)
-            } else {
-                Err(RemoteError::Protocol(format!(
-                    "download file: expected Content-Range {expected}"
-                )))
-            }
-        }
-        status => Err(RemoteError::Protocol(format!(
-            "download file: unexpected HTTP {status} at offset {have}"
-        ))),
-    }
-}
-
 /// Yandex Disk REST API v1 client.
 pub(crate) struct YandexDisk {
     agent: ureq::Agent,
@@ -892,30 +868,6 @@ impl YandexDisk {
         self.deadline().is_some_and(|limit| Instant::now() >= limit)
     }
 
-    fn check_download_deadline(&self) -> Result<(), RemoteError> {
-        if self.deadline_exceeded() {
-            return Err(RemoteError::Network(
-                "download file: operation deadline exceeded".to_string(),
-            ));
-        }
-        Ok(())
-    }
-
-    fn verify_download(
-        &self,
-        out: &mut File,
-        md5: [u8; 16],
-        size: u64,
-    ) -> Result<bool, RemoteError> {
-        let actual = super::md5_open_checked(out, || self.check_download_deadline())?;
-        if actual != (md5, size) {
-            return Ok(false);
-        }
-        out.sync_all()?;
-        self.check_download_deadline()?;
-        Ok(true)
-    }
-
     fn sleep_before_retry(
         &self,
         class: RequestClass,
@@ -963,7 +915,7 @@ impl YandexDisk {
                 "Yandex token source returned an invalid token".to_string(),
             ));
         }
-        *cached = Some((token.clone(), Instant::now() + lifetime));
+        *cached = Some((token.clone(), Instant::now() + lifetime.min(MAX_TOKEN_TTL)));
         Ok(format!("OAuth {token}"))
     }
 
@@ -1717,15 +1669,14 @@ impl RemoteProvider for YandexDisk {
         })
     }
 
-    fn download_range(&self, id: &str, offset: u64, len: u64) -> Result<Vec<u8>, RemoteError> {
+    fn open_range(
+        &self,
+        id: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Box<dyn Read + Send>, RemoteError> {
         let path = canonicalize_path(id)?;
-        if len == 0 {
-            return Ok(Vec::new());
-        }
-        let end = offset
-            .checked_add(len - 1)
-            .ok_or_else(|| RemoteError::Protocol("download range overflow".to_string()))?;
-        let range = format!("bytes={offset}-{end}");
+        let range = format!("bytes={offset}-{}", offset + len - 1);
         let class = RequestClass::Download;
         let mut last = None;
         for attempt in 0..self.policy.attempts {
@@ -1741,68 +1692,9 @@ impl RemoteProvider for YandexDisk {
             let status = result.as_ref().ok().map(|resp| resp.status().as_u16());
             telemetry::remote_request(class, status, elapsed, attempt + 1);
             match classify("download range", result) {
-                Outcome::Done(mut response) => {
-                    let status_code = response.status().as_u16();
-                    if status_code != 206 && !(status_code == 200 && offset == 0) {
-                        return Err(RemoteError::Protocol(format!(
-                            "download range: unexpected HTTP {status_code}"
-                        )));
-                    }
-                    if status_code == 206
-                        && let Some(content_range) = header(&response, "content-range")
-                    {
-                        let expected_prefix = format!("bytes {offset}-{end}/");
-                        if !content_range.starts_with(&expected_prefix) {
-                            return Err(RemoteError::Protocol(format!(
-                                "download range: unexpected Content-Range {content_range:?}"
-                            )));
-                        }
-                    }
-                    let bytes = match response
-                        .body_mut()
-                        .with_config()
-                        .limit(len + 1)
-                        .read_to_vec()
-                    {
-                        Ok(bytes) => bytes,
-                        Err(ureq::Error::Timeout(ureq::Timeout::Global)) => {
-                            return Err(RemoteError::Network(
-                                "download range: operation deadline exceeded".to_string(),
-                            ));
-                        }
-                        Err(error) => {
-                            last = Some(format!("download range: read body: {error}"));
-                            if attempt + 1 < self.policy.attempts {
-                                let delay = self.policy.delay(attempt);
-                                if !self.sleep_before_retry(class, "body", delay) {
-                                    return Err(RemoteError::Network(
-                                        "download range: operation deadline exceeded".to_string(),
-                                    ));
-                                }
-                            }
-                            continue;
-                        }
-                    };
-                    if bytes.len() as u64 == len {
-                        return Ok(bytes);
-                    }
-                    if (bytes.len() as u64) > len {
-                        return Err(RemoteError::Protocol(
-                            "download range returned more bytes than requested".to_string(),
-                        ));
-                    }
-                    last = Some(format!(
-                        "download range truncated: got {} of {len} bytes",
-                        bytes.len()
-                    ));
-                    if attempt + 1 < self.policy.attempts {
-                        let delay = self.policy.delay(attempt);
-                        if !self.sleep_before_retry(class, "truncated", delay) {
-                            return Err(RemoteError::Network(
-                                "download range: operation deadline exceeded".to_string(),
-                            ));
-                        }
-                    }
+                Outcome::Done(response) => {
+                    check_range(&response, offset, len)?;
+                    return Ok(Box::new(response.into_body().into_reader()));
                 }
                 Outcome::Unauthorized(detail) => return Err(RemoteError::Auth(detail)),
                 Outcome::Conflict { detail, .. } => return Err(RemoteError::Conflict(detail)),
@@ -1937,149 +1829,6 @@ impl RemoteProvider for YandexDisk {
         })))
     }
 
-    fn download_to(&self, file: &RemoteFile, dest: &Path) -> Result<(), RemoteError> {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-
-        let path = canonicalize_path(&file.id)?;
-        let (Some(size), Some(md5)) = (file.size, file.md5) else {
-            return Err(RemoteError::Protocol(format!(
-                "{} lacks a size or md5 for download",
-                file.name
-            )));
-        };
-        self.check_download_deadline()?;
-        let class = RequestClass::Download;
-        let mut out = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .read(true)
-            .write(true)
-            .open(dest)?;
-        let meta = out.metadata()?;
-        if !meta.is_file() || meta.nlink() != 1 || meta.uid() != super::current_uid() {
-            return Err(RemoteError::Local(format!(
-                "{} is not a regular, unshared download file",
-                dest.display()
-            )));
-        }
-        let mut written = meta.len();
-        let mut restarted = false;
-        if written >= size {
-            if written == size && self.verify_download(&mut out, md5, size)? {
-                return Ok(());
-            }
-            out.set_len(0)?;
-            written = 0;
-            restarted = true;
-        }
-        let mut last = None;
-        for attempt in 0..self.policy.attempts {
-            let href = self.request_download_ticket(&path)?;
-            if !self.pacer.wait(&self.policy, false, self.deadline()) {
-                return Err(RemoteError::Network(
-                    "download file: operation deadline exceeded".to_string(),
-                ));
-            }
-            let range = (written > 0).then(|| format!("bytes={written}-"));
-            let started = Instant::now();
-            let result = self.get_download_response(&href, range.as_deref())?;
-            let elapsed = started.elapsed();
-            let status = result.as_ref().ok().map(|resp| resp.status().as_u16());
-            telemetry::remote_request(class, status, elapsed, attempt + 1);
-            let (reason, delay) = match classify("download file", result) {
-                Outcome::Done(mut response) => {
-                    let start = download_offset(&response, written, size)?;
-                    if start != written {
-                        out.set_len(start)?;
-                        written = start;
-                    }
-                    out.seek(SeekFrom::Start(start))?;
-                    let mut reader = response
-                        .body_mut()
-                        .as_reader()
-                        .take((size - start).saturating_add(1));
-                    let mut buffer = vec![0u8; 256 << 10];
-                    let mut stream_err = None;
-                    loop {
-                        match reader.read(&mut buffer) {
-                            Ok(0) => break,
-                            Ok(read) if read as u64 > size - written => {
-                                out.set_len(start)?;
-                                return Err(RemoteError::Integrity(format!(
-                                    "{} exceeds its declared size of {size} bytes",
-                                    file.name
-                                )));
-                            }
-                            Ok(read) => {
-                                out.write_all(&buffer[..read])?;
-                                written += read as u64;
-                            }
-                            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
-                                continue;
-                            }
-                            Err(error) => {
-                                stream_err = Some(error);
-                                break;
-                            }
-                        }
-                    }
-                    if let Some(error) = stream_err {
-                        if written == size {
-                            // No clean EOF: do not issue an unsatisfiable Range at EOF.
-                            out.set_len(start)?;
-                            written = start;
-                        }
-                        self.check_download_deadline()?;
-                        last = Some(format!("download file: read stream: {error}"));
-                        ("body", self.policy.delay(attempt))
-                    } else if written < size {
-                        if attempt + 1 == self.policy.attempts {
-                            return Err(RemoteError::Integrity(format!(
-                                "{} size mismatch: got {written} of {size} bytes",
-                                file.name
-                            )));
-                        }
-                        ("truncated", self.policy.delay(attempt))
-                    } else if self.verify_download(&mut out, md5, size)? {
-                        return Ok(());
-                    } else {
-                        out.set_len(0)?;
-                        if start == 0 || restarted || attempt + 1 == self.policy.attempts {
-                            return Err(RemoteError::Integrity(format!(
-                                "{} md5 mismatch",
-                                file.name
-                            )));
-                        }
-                        written = 0;
-                        restarted = true;
-                        ("checksum", self.policy.delay(attempt))
-                    }
-                }
-                Outcome::Unauthorized(detail) => return Err(RemoteError::Auth(detail)),
-                Outcome::Conflict { detail, .. } => return Err(RemoteError::Conflict(detail)),
-                Outcome::Fail(error) => return Err(error),
-                Outcome::Retry(detail, after, reason) => {
-                    last = Some(detail);
-                    let delay = after
-                        .map(|server| server.min(self.policy.cap))
-                        .unwrap_or_else(|| self.policy.delay(attempt));
-                    (reason, delay)
-                }
-            };
-            if attempt + 1 < self.policy.attempts && !self.sleep_before_retry(class, reason, delay)
-            {
-                return Err(RemoteError::Network(
-                    "download file: operation deadline exceeded".to_string(),
-                ));
-            }
-        }
-        Err(RemoteError::Network(last.unwrap_or_else(|| {
-            "download file: retries exhausted".to_string()
-        })))
-    }
-
     fn delete(&self, id: &str) -> Result<(), RemoteError> {
         let path = canonicalize_path(id)?;
         let url = self.url(&format!(
@@ -2140,7 +1889,6 @@ impl RemoteProvider for YandexDisk {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::TestDir;
     use crate::remote::yandex_fake::{FakeYandexDisk, YANDEX_OAUTH_TOKEN, YandexFault, YandexOp};
 
     #[test]
@@ -2206,6 +1954,24 @@ mod tests {
         );
         let err = bad.about().unwrap_err().to_string();
         assert!(!err.contains("y0_bad_secret_token"), "{err}");
+    }
+
+    #[test]
+    fn a_token_that_claims_to_live_forever_is_accepted() {
+        struct Forever;
+        impl TokenSource for Forever {
+            fn fetch(&self, _: &ureq::Agent) -> Result<(String, Duration), RemoteError> {
+                Ok((
+                    YANDEX_OAUTH_TOKEN.to_string(),
+                    Duration::from_secs(u64::MAX),
+                ))
+            }
+        }
+        let fake = FakeYandexDisk::start();
+        let endpoint = fake.base_url();
+        YandexDisk::with_endpoint(endpoint, Box::new(Forever), fake.fast_policy())
+            .about()
+            .unwrap();
     }
 
     #[test]
@@ -2309,12 +2075,42 @@ mod tests {
         assert_eq!(slice, b"pack");
         assert!(!fake.transfer_received_auth());
 
-        // download_to with transient truncation resumes via Range and verifies MD5.
+        // A stream that breaks off goes on where it stopped.
+        fake.take_downloads(&async_file.id);
         fake.inject(YandexOp::DownloadGet, YandexFault::TruncateBody(5));
-        let scratch = TestDir::new("yandex-dl");
-        let dest = scratch.path().join("delayed.bin");
-        client.download_to(&async_file, &dest).unwrap();
-        assert_eq!(std::fs::read(&dest).unwrap(), b"async-pack-bytes");
+        let whole = client.download_range(&async_file.id, 0, 16).unwrap();
+        assert_eq!(whole, b"async-pack-bytes");
+        assert_eq!(
+            fake.take_downloads(&async_file.id),
+            [
+                (Some("bytes=0-15".into()), 5),
+                (Some("bytes=5-15".into()), 11)
+            ]
+        );
+        for range in [
+            None,
+            Some("bad"),
+            Some("bytes 5-9/16"),
+            Some("bytes 6-8/16"),
+        ] {
+            fake.inject(YandexOp::DownloadGet, YandexFault::ContentRange(range));
+            let result = client.download_range(&async_file.id, 6, 4);
+            assert!(
+                matches!(result, Err(RemoteError::Protocol(_))),
+                "{result:?}"
+            );
+        }
+        fake.inject(YandexOp::DownloadGet, YandexFault::IgnoreRange);
+        let result = client.download_range(&async_file.id, 6, 4);
+        assert!(
+            matches!(result, Err(RemoteError::Protocol(_))),
+            "{result:?}"
+        );
+        fake.inject(YandexOp::DownloadGet, YandexFault::IgnoreRange);
+        assert_eq!(
+            client.download_range(&async_file.id, 0, 5).unwrap(),
+            b"async"
+        );
 
         // Corrupt download is rejected with Integrity error.
         fake.inject(YandexOp::DownloadGet, YandexFault::CorruptBody);
@@ -2331,192 +2127,6 @@ mod tests {
         fake.enable_async_delete(2);
         client.delete(&format!("{root}/item-4.bin")).unwrap();
         assert_eq!(client.list(root).unwrap().len(), 4);
-    }
-
-    #[test]
-    #[ignore = "benchmark; run with --ignored --nocapture"]
-    fn bench_yandex_pack_restart() {
-        let fake = FakeYandexDisk::start();
-        let client = fake.client();
-        let bytes = crate::remote::sync::tests::content(73, 8 << 20);
-        let id = "disk:/bench.zpk";
-        fake.put_raw(id, &bytes);
-        let file = client.get(id).unwrap();
-        let dir = TestDir::new("yandex-bench");
-        let dest = dir.path().join("pack");
-        for percent in [0, 50, 90, 100] {
-            let prefix = bytes.len() * percent / 100;
-            std::fs::write(&dest, &bytes[..prefix]).unwrap();
-            let started = Instant::now();
-            client.download_to(&file, &dest).unwrap();
-            let elapsed = started.elapsed();
-            assert_eq!(std::fs::read(&dest).unwrap(), bytes);
-            let transfers = fake.take_downloads(id);
-            let sent = transfers.iter().map(|(_, len)| len).sum::<usize>();
-            eprintln!(
-                "prefix={prefix} gets={} bytes={sent} elapsed_us={}",
-                transfers.len(),
-                elapsed.as_micros()
-            );
-        }
-    }
-
-    #[test]
-    fn yandex_pack_restart_resumes_after_exhaustion_and_rechecks_complete_files() {
-        let fake = FakeYandexDisk::start();
-        let mut client = fake.client();
-        let id = "disk:/restart.zpk";
-        let bytes = b"0123456789";
-        fake.put_raw(id, bytes);
-        let file = client.get(id).unwrap();
-        let dir = TestDir::new("yandex-restart");
-        let dest = dir.path().join("pack");
-        client.set_retry_policy(RetryPolicy {
-            attempts: 1,
-            ..fake.fast_policy()
-        });
-        fake.inject(YandexOp::DownloadGet, YandexFault::TruncateBody(4));
-        assert!(client.download_to(&file, &dest).is_err());
-        assert_eq!(std::fs::read(&dest).unwrap(), &bytes[..4]);
-        let client = fake.client();
-        fake.enable_download_redirect(true);
-        client.download_to(&file, &dest).unwrap();
-        client.download_to(&file, &dest).unwrap();
-        assert_eq!(std::fs::read(&dest).unwrap(), bytes);
-        assert_eq!(
-            fake.take_downloads(id),
-            [(None, 4), (Some("bytes=4-".into()), 6)]
-        );
-        assert!(!fake.transfer_received_auth());
-        for stale in [&b"XXXXXXXXXX"[..], b"too many bytes", b""] {
-            std::fs::write(&dest, stale).unwrap();
-            client.download_to(&file, &dest).unwrap();
-            assert_eq!(std::fs::read(&dest).unwrap(), bytes);
-            assert_eq!(fake.take_downloads(id), [(None, 10)]);
-        }
-    }
-
-    #[test]
-    fn yandex_pack_restart_validates_ranges_and_limits_writes() {
-        let fake = FakeYandexDisk::start();
-        let client = fake.client();
-        let id = "disk:/range.zpk";
-        let bytes = b"0123456789";
-        fake.put_raw(id, bytes);
-        let file = client.get(id).unwrap();
-        let dir = TestDir::new("yandex-range");
-        let dest = dir.path().join("pack");
-        std::fs::write(&dest, &bytes[..4]).unwrap();
-        for range in [
-            None,
-            Some("bad"),
-            Some("bytes 3-8/10"),
-            Some("bytes 4-8/10"),
-            Some("bytes 4-9/11"),
-        ] {
-            fake.inject(YandexOp::DownloadGet, YandexFault::ContentRange(range));
-            let result = client.download_to(&file, &dest);
-            assert!(
-                matches!(result, Err(RemoteError::Protocol(_))),
-                "{result:?}"
-            );
-            assert_eq!(std::fs::read(&dest).unwrap(), &bytes[..4]);
-        }
-        fake.inject(YandexOp::DownloadGet, YandexFault::IgnoreRange);
-        client.download_to(&file, &dest).unwrap();
-        assert_eq!(std::fs::read(&dest).unwrap(), bytes);
-        for prefix in [0, 4] {
-            std::fs::write(&dest, &bytes[..prefix]).unwrap();
-            fake.inject(YandexOp::DownloadGet, YandexFault::ExtraByte);
-            let result = client.download_to(&file, &dest);
-            assert!(
-                matches!(result, Err(RemoteError::Integrity(_))),
-                "{result:?}"
-            );
-            assert!(dest.metadata().unwrap().len() < bytes.len() as u64);
-        }
-    }
-
-    #[test]
-    fn yandex_pack_restart_refuses_links_and_missing_metadata_before_writing() {
-        let fake = FakeYandexDisk::start();
-        let client = fake.client();
-        let id = "disk:/links.zpk";
-        fake.put_raw(id, b"0123456789");
-        let mut file = client.get(id).unwrap();
-        let dir = TestDir::new("yandex-links");
-        let original = dir.path().join("original");
-        let dest = dir.path().join("pack");
-        std::fs::write(&original, b"keep").unwrap();
-        std::os::unix::fs::symlink(&original, &dest).unwrap();
-        assert!(matches!(
-            client.download_to(&file, &dest),
-            Err(RemoteError::Local(_))
-        ));
-        std::fs::remove_file(&dest).unwrap();
-        std::fs::hard_link(&original, &dest).unwrap();
-        assert!(matches!(
-            client.download_to(&file, &dest),
-            Err(RemoteError::Local(_))
-        ));
-        std::fs::remove_file(&dest).unwrap();
-        file.md5 = None;
-        assert!(matches!(
-            client.download_to(&file, &original),
-            Err(RemoteError::Protocol(_))
-        ));
-        assert_eq!(std::fs::read(&original).unwrap(), b"keep");
-        assert_eq!(fake.count(YandexOp::DownloadTicket), 0);
-    }
-
-    #[test]
-    fn yandex_pack_restart_retries_a_stale_prefix_only_once_within_budget() {
-        let fake = FakeYandexDisk::start();
-        let mut client = fake.client();
-        let id = "disk:/stale.zpk";
-        let bytes = b"0123456789";
-        fake.put_raw(id, bytes);
-        let file = client.get(id).unwrap();
-        let dir = TestDir::new("yandex-stale");
-        let dest = dir.path().join("pack");
-        std::fs::write(&dest, b"old").unwrap();
-        client.download_to(&file, &dest).unwrap();
-        assert_eq!(std::fs::read(&dest).unwrap(), bytes);
-        assert_eq!(
-            fake.take_downloads(id),
-            [(Some("bytes=3-".into()), 7), (None, 10)]
-        );
-        for attempts in [6, 1] {
-            std::fs::write(&dest, b"old").unwrap();
-            client.set_retry_policy(RetryPolicy {
-                attempts,
-                ..fake.fast_policy()
-            });
-            for _ in 0..attempts.min(2) {
-                fake.inject(YandexOp::DownloadGet, YandexFault::CorruptBody);
-            }
-            let result = client.download_to(&file, &dest);
-            assert!(
-                matches!(result, Err(RemoteError::Integrity(_))),
-                "{result:?}"
-            );
-            assert_eq!(fake.take_downloads(id).len(), attempts.min(2) as usize);
-            assert_eq!(dest.metadata().unwrap().len(), 0);
-        }
-        std::fs::write(&dest, b"old").unwrap();
-        client.set_deadline(Some(Instant::now()));
-        assert!(matches!(
-            client.download_to(&file, &dest),
-            Err(RemoteError::Network(_))
-        ));
-        assert!(fake.take_downloads(id).is_empty());
-        assert_eq!(std::fs::read(&dest).unwrap(), b"old");
-        std::fs::write(&dest, bytes).unwrap();
-        assert!(matches!(
-            client.download_to(&file, &dest),
-            Err(RemoteError::Network(_))
-        ));
-        assert_eq!(std::fs::read(&dest).unwrap(), bytes);
     }
 
     #[test]

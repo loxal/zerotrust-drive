@@ -4,8 +4,9 @@ use std::fs;
 
 use super::super::CHUNK_SIZE;
 use super::super::index::{InodeEntry, InodeKind};
-use super::super::testing::{TestStore, file_entry, pattern, test_key};
+use super::super::testing::{TestStore, file_entry, pattern, test_key, write_key_file};
 use super::*;
+use crate::crypto::StoreKey;
 use crate::sealed::SEALED_PAGE_LEN;
 
 fn check_of(store: &TestStore) -> DataCheck {
@@ -55,7 +56,7 @@ fn damage_is_reported_with_the_files_that_need_it() {
         (record.damaged(), &affected),
         (&[][..], &Affected::default())
     );
-    assert_eq!(record.finished(), Some(1000));
+    assert_eq!(record.health().checked_at, Some(1000));
 
     damage(&store, &first, 7);
     let (record, affected) = check(&store);
@@ -166,4 +167,47 @@ fn repaired_and_unused_files_are_forgotten() {
         (record.damaged(), affected),
         (&[] as &[DamagedSave], Affected::default())
     );
+}
+
+#[test]
+fn doctor_and_status_learn_what_the_last_check_found() {
+    let mut store = TestStore::new("check-known");
+    let state_dir = store.base().parent().unwrap().to_path_buf();
+    write_key_file(&store.base(), &test_key());
+    store.add_file("a", &pattern(PAGE_LEN, 1));
+    assert_eq!(known(&state_dir), []);
+    let mut interrupted = check_of(&store);
+    let used = store.state().usage.saves();
+    let pause = &mut |_| false;
+    assert!(
+        !interrupted
+            .run(store.store.saves(), &used, || 0, pause)
+            .unwrap()
+    );
+    let summary = known(&state_dir)[0].summary();
+    assert_eq!(summary, "no known damage, not checked completely yet");
+
+    damage(&store, &store.head(), 0);
+    let (check, _) = check(&store);
+    let found = known(&state_dir);
+    assert_eq!(found, [check.health()]);
+    let summary = found[0].summary();
+    let expected = "1 damaged encrypted file(s), last checked completely on 1970-01-01";
+    assert!(summary.starts_with(expected), "{summary}");
+    let problem = found[0].problem().unwrap();
+    let base = store.base().canonicalize().unwrap();
+    let command = format!("zdrive verify --encrypted-dir {}", base.display());
+    assert!(problem.ends_with(&command), "{problem}");
+
+    // Another store took its place, or none.
+    let remove = || fs::remove_file(store.base().join("_kdf.json")).unwrap();
+    remove();
+    let other = StoreKey {
+        store_id: [9; 16],
+        ..test_key()
+    };
+    write_key_file(&store.base(), &other);
+    assert_eq!(known(&state_dir), []);
+    remove();
+    assert_eq!(known(&state_dir), []);
 }

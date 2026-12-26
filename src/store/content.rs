@@ -1,17 +1,14 @@
 // SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
 
 //! File contents: inline bytes, one data chunk, or a copy-on-write tree of
-//! chunks. See `docs/store-format-v3.md`.
+//! chunks. See `docs/store-format-v4.md`.
 
+use super::saves::{ObjectRef, SaveId, SaveWriter, Saves};
 use super::wire::{Reader, Wire, wire_struct};
-use super::{
-    CHUNK_SIZE, FORMAT_VERSION, MAX_FUSE_READ_SIZE, MAX_VALIDATED_OBJECT_CACHE_ENTRIES,
-    ObjectDurability, ObjectKind, ObjectRef, Objects, READ_CACHE_DATA_CHUNKS,
-    READ_CACHE_TREE_NODES, canonical_chunk_slice, digest_bytes, io_invalid,
-};
+use super::{CHUNK_SIZE, FORMAT_VERSION, MAX_READ, Objects, io_invalid};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::io;
 
 const CHUNK: u64 = CHUNK_SIZE as u64;
 
@@ -49,7 +46,7 @@ impl Wire for FileContent {
             }
         }
     }
-    fn decode(input: &mut Reader<'_>) -> std::io::Result<Self> {
+    fn decode(input: &mut Reader<'_>) -> io::Result<Self> {
         Ok(match u8::decode(input)? {
             0 => Self::Zeros,
             1 => {
@@ -67,7 +64,7 @@ impl Wire for FileContent {
 
 impl FileContent {
     /// Checks everything a record can show without reading an object.
-    pub(crate) fn check(&self, size: u64) -> std::io::Result<()> {
+    pub(crate) fn check(&self, size: u64) -> io::Result<()> {
         let valid = match self {
             Self::Zeros => true,
             Self::Inline(bytes) => {
@@ -106,7 +103,7 @@ wire_struct!(Slot {
 });
 
 /// Slots are sorted, unique and not empty.
-pub(super) fn check_slots(slots: &[Slot]) -> std::io::Result<()> {
+pub(super) fn check_slots(slots: &[Slot]) -> io::Result<()> {
     if slots.is_empty() || !slots.is_sorted_by(|left, right| left.slot < right.slot) {
         return Err(io_invalid("slots are empty or not strictly ordered"));
     }
@@ -114,7 +111,7 @@ pub(super) fn check_slots(slots: &[Slot]) -> std::io::Result<()> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct TreeNode {
+pub(crate) struct TreeNode {
     version: u32,
     level: u8,
     pub(super) slots: Vec<Slot>,
@@ -127,22 +124,17 @@ wire_struct!(TreeNode {
 });
 
 impl TreeNode {
-    /// The level that a node without a known parent claims to have.
-    pub(super) fn claimed_level(bytes: &[u8]) -> std::io::Result<u8> {
-        let node: Self = super::wire::from_bytes(bytes)?;
-        if node.level == 0 || node.level > levels_for(u64::MAX / CHUNK) {
-            return Err(io_invalid("tree node has an impossible level"));
-        }
-        Ok(node.level)
-    }
-
-    pub(super) fn parse(level: u8, bytes: &[u8]) -> std::io::Result<Self> {
+    pub(super) fn parse(level: u8, bytes: &[u8]) -> io::Result<Self> {
         let node: Self = super::wire::from_bytes(bytes)?;
         if node.version != FORMAT_VERSION || node.level != level {
             return Err(io_invalid("tree node has the wrong version or level"));
         }
         check_slots(&node.slots)?;
         Ok(node)
+    }
+
+    pub(super) fn level(&self) -> u8 {
+        self.level
     }
 
     fn child(&self, slot: u8) -> Option<ObjectRef> {
@@ -175,119 +167,116 @@ fn span(level: u8) -> u64 {
     1 << (u32::from(level) * 8)
 }
 
-fn read_tree(
-    objects: Objects<'_>,
-    reference: &ObjectRef,
-    level: u8,
-    cache: Option<&ReadCache>,
-) -> std::io::Result<Arc<TreeNode>> {
-    if let Some(node) = cache.and_then(|cache| cache.trees.lock().unwrap().get(reference)) {
-        if node.level != level {
-            return Err(io_invalid("tree node has the wrong version or level"));
-        }
-        return Ok(node);
-    }
-    let bytes = objects.read(ObjectKind::Tree, reference)?;
-    let node = Arc::new(TreeNode::parse(level, &bytes)?);
-    if let Some(cache) = cache {
-        cache
-            .trees
-            .lock()
-            .unwrap()
-            .insert(*reference, Arc::clone(&node));
-    }
-    Ok(node)
-}
-
-fn load_chunk(
-    objects: Objects<'_>,
-    content: &FileContent,
+/// Finds chunk number `chunk`. `None` if nothing is stored there.
+fn find_chunk(
+    objects: &dyn Objects,
+    levels: u8,
+    top: ObjectRef,
     chunk: u64,
-    cache: Option<&ReadCache>,
-) -> std::io::Result<Option<Arc<Vec<u8>>>> {
-    let (levels, mut reference) = match content {
-        FileContent::Zeros => return Ok(None),
-        FileContent::Inline(bytes) => {
-            return Ok((chunk == 0).then(|| Arc::new(bytes.to_vec())));
-        }
-        FileContent::Stored { levels, reference } => (*levels, *reference),
-    };
+) -> io::Result<Option<ObjectRef>> {
     // A low tree addresses fewer chunks than the file may have. Without this
     // check a far sparse read would wrap around to a low chunk.
     if levels_for(chunk) > levels {
         return Ok(None);
     }
+    let mut reference = top;
     for level in (1..=levels).rev() {
-        match read_tree(objects, &reference, level, cache)?.child(digit(chunk, level)) {
+        match objects
+            .read_tree(&reference, level)?
+            .child(digit(chunk, level))
+        {
             Some(child) => reference = child,
             None => return Ok(None),
         }
     }
-    if let Some(bytes) = cache.and_then(|cache| cache.chunks.lock().unwrap().get(&reference)) {
-        return Ok(Some(bytes));
+    if reference.len as usize > CHUNK_SIZE {
+        return Err(io_invalid("a data chunk is too long"));
     }
-    let bytes = Arc::new(objects.read(ObjectKind::Data, &reference)?);
-    if let Some(cache) = cache {
-        cache
-            .chunks
-            .lock()
-            .unwrap()
-            .insert(reference, Arc::clone(&bytes));
+    Ok(Some(reference))
+}
+
+/// Reads the tree nodes that a later [`write_chunks`] needs to change `chunk`
+/// or to make it the last one. A change of a file is accepted only after this:
+/// otherwise a damaged node would fail every later save of the whole drive.
+pub(crate) fn check_change(saves: &Saves, content: &FileContent, chunk: u64) -> io::Result<()> {
+    if let Some((levels, reference)) = content.object() {
+        find_chunk(saves, levels, reference, chunk)?;
+        // The tree may get lower, and then the nodes on this side matter.
+        find_chunk(saves, levels, reference, 0)?;
     }
-    Ok(Some(bytes))
+    Ok(())
 }
 
 /// Reads up to `requested` bytes at `offset`. The result is shorter only at
 /// the end of the file: a cached FUSE read that ends early would make the
 /// kernel fill the rest with zeros.
 pub(crate) fn read_range(
-    objects: Objects<'_>,
+    saves: &Saves,
     content: &FileContent,
     size: u64,
     offset: u64,
     requested: usize,
-    cache: Option<&ReadCache>,
-) -> std::io::Result<Vec<u8>> {
+) -> io::Result<Vec<u8>> {
     let len = size.saturating_sub(offset).min(requested as u64);
     let len = usize::try_from(len)
         .ok()
-        .filter(|&len| len <= MAX_FUSE_READ_SIZE)
-        .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EFBIG))?;
+        .filter(|&len| len <= MAX_READ)
+        .ok_or_else(|| io::Error::from_raw_os_error(libc::EFBIG))?;
     let mut result = Vec::new();
     result
         .try_reserve_exact(len)
-        .map_err(|_| std::io::Error::from_raw_os_error(libc::ENOMEM))?;
+        .map_err(|_| io::Error::from_raw_os_error(libc::ENOMEM))?;
+    result.resize(len, 0);
 
     let mut done = 0;
     while done < len {
         let position = offset + done as u64;
         let within = (position % CHUNK) as usize;
         let take = (CHUNK_SIZE - within).min(len - done);
-        let mut copied = 0;
-        if let Some(bytes) = load_chunk(objects, content, position / CHUNK, cache)?
-            && let Some(stored) = bytes.get(within..)
-        {
-            let stored = &stored[..stored.len().min(take)];
-            result.extend_from_slice(stored);
-            copied = stored.len();
-        }
-        if copied < take {
-            result.resize(result.len() + (take - copied), 0);
+        let out = &mut result[done..done + take];
+        match content {
+            FileContent::Zeros => {}
+            FileContent::Inline(bytes) => {
+                if position < CHUNK
+                    && let Some(bytes) = bytes.get(within..)
+                {
+                    let stored = bytes.len().min(take);
+                    out[..stored].copy_from_slice(&bytes[..stored]);
+                }
+            }
+            FileContent::Stored { levels, reference } => {
+                if let Some(chunk) = find_chunk(saves, *levels, *reference, position / CHUNK)? {
+                    let stored = (chunk.len as usize).saturating_sub(within).min(take);
+                    if stored > 0 {
+                        saves.read_into(&chunk, within as u32, &mut out[..stored])?;
+                    }
+                }
+            }
         }
         done += take;
     }
     Ok(result)
 }
 
+/// Bytes after the last one that is not zero are not stored.
+fn without_trailing_zeros(bytes: &[u8]) -> &[u8] {
+    // Whole words first: most chunks end in data, but a sparse one can hold
+    // megabytes of zeros.
+    let mut end = bytes.len();
+    while end >= 16 && bytes[end - 16..end] == [0; 16] {
+        end -= 16;
+    }
+    while end > 0 && bytes[end - 1] == 0 {
+        end -= 1;
+    }
+    &bytes[..end]
+}
+
 /// All visible bytes of one changed chunk.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct DirtyChunkUpdate<'a> {
-    pub(crate) chunk_index: u64,
+pub(crate) struct ChunkUpdate<'a> {
+    pub(crate) chunk: u64,
     pub(crate) bytes: &'a [u8],
-    /// Digest of the stored chunk without its trailing zeros. An update with
-    /// the same digest writes nothing. Ignored for chunks that a truncation
-    /// has reached.
-    pub(crate) base_canonical_digest: Option<[u8; 32]>,
 }
 
 /// A subtree that is stored already or still being built. New nodes are
@@ -297,22 +286,21 @@ enum Branch {
     New(BTreeMap<u8, Branch>),
 }
 
-struct Rewrite<'a> {
-    objects: Objects<'a>,
-    durability: ObjectDurability,
+struct Rewrite<'w, 's> {
+    writer: &'w mut SaveWriter<'s>,
 }
 
-impl Rewrite<'_> {
+impl Rewrite<'_, '_> {
     /// Applies sorted `updates` to the subtree at `level` and keeps only the
     /// first `keep` chunks of `base`. `base` may have fewer levels than its
     /// position; it then belongs under slot 0 of every missing level.
     fn apply(
-        &self,
+        &mut self,
         base: Option<(u8, ObjectRef)>,
         level: u8,
         keep: u64,
         updates: &[(u64, Option<ObjectRef>)],
-    ) -> std::io::Result<Option<Branch>> {
+    ) -> io::Result<Option<Branch>> {
         let base = base.filter(|_| keep > 0);
         if level == 0 {
             return Ok(match updates.last() {
@@ -328,7 +316,7 @@ impl Rewrite<'_> {
         let mut old = BTreeMap::new();
         match base {
             Some((_, reference)) if full_height => {
-                let node = read_tree(self.objects, &reference, level, None)?;
+                let node = self.writer.saves().read_tree(&reference, level)?;
                 old.extend(
                     node.slots
                         .iter()
@@ -370,13 +358,13 @@ impl Rewrite<'_> {
 
     /// Removes every top level that holds only slot 0, so that the tree has
     /// as few levels as its last chunk needs.
-    fn lower(&self, mut top: Branch, mut level: u8) -> std::io::Result<(Branch, u8)> {
+    fn lower(&mut self, mut top: Branch, mut level: u8) -> io::Result<(Branch, u8)> {
         while level > 0 {
             let only_child = match &mut top {
                 Branch::New(children) if children.len() == 1 => children.remove(&0),
                 Branch::New(_) => None,
                 Branch::Stored(reference) => {
-                    let node = read_tree(self.objects, reference, level, None)?;
+                    let node = self.writer.saves().read_tree(reference, level)?;
                     match node.slots[..] {
                         [Slot { slot: 0, child }] => Some(Branch::Stored(child)),
                         _ => None,
@@ -390,7 +378,7 @@ impl Rewrite<'_> {
         Ok((top, level))
     }
 
-    fn save(&self, branch: Branch, level: u8) -> std::io::Result<ObjectRef> {
+    fn save(&mut self, branch: Branch, level: u8) -> io::Result<ObjectRef> {
         let children = match branch {
             Branch::Stored(reference) => return Ok(reference),
             Branch::New(children) => children,
@@ -407,11 +395,52 @@ impl Rewrite<'_> {
             level,
             slots,
         };
-        self.objects.write(
-            ObjectKind::Tree,
-            &super::wire::to_bytes(&node),
-            self.durability,
-        )
+        self.writer.append(&super::wire::to_bytes(&node))
+    }
+}
+
+/// Whether chunk number `chunk` of `base` has exactly these stored bytes. A
+/// chunk that cannot be read counts as different: writing it again is always
+/// right, and it replaces damaged data.
+fn is_stored(saves: &Saves, base: &FileContent, chunk: u64, bytes: &[u8]) -> bool {
+    let compare = || {
+        Ok::<_, io::Error>(match base {
+            FileContent::Zeros => bytes.is_empty(),
+            FileContent::Inline(stored) if chunk == 0 => **stored == *bytes,
+            FileContent::Inline(_) => bytes.is_empty(),
+            FileContent::Stored { levels, reference } => {
+                match find_chunk(saves, *levels, *reference, chunk)? {
+                    Some(reference) => saves.equals(&reference, bytes)?,
+                    None => bytes.is_empty(),
+                }
+            }
+        })
+    };
+    compare().unwrap_or(false)
+}
+
+/// The first `len` bytes of a chunk that has more than that.
+fn first_bytes_beyond(
+    saves: &Saves,
+    base: &FileContent,
+    chunk: u64,
+    len: usize,
+) -> io::Result<Option<Vec<u8>>> {
+    match base {
+        FileContent::Inline(bytes) if chunk == 0 && bytes.len() > len => {
+            Ok(Some(bytes[..len].to_vec()))
+        }
+        FileContent::Zeros | FileContent::Inline(_) => Ok(None),
+        FileContent::Stored { levels, reference } => {
+            let Some(reference) = find_chunk(saves, *levels, *reference, chunk)?
+                .filter(|reference| reference.len as usize > len)
+            else {
+                return Ok(None);
+            };
+            let mut bytes = vec![0; len];
+            saves.read_into(&reference, 0, &mut bytes)?;
+            Ok(Some(bytes))
+        }
     }
 }
 
@@ -421,18 +450,14 @@ impl Rewrite<'_> {
 ///
 /// `discard_from` is the lowest size the file had since `base`; base bytes
 /// from there on read as zeros even if the file has grown again.
-///
-/// With [`ObjectDurability::Deferred`] the commit that publishes the result
-/// first makes the objects durable.
 pub(crate) fn write_chunks<'a>(
-    objects: Objects<'_>,
+    writer: &mut SaveWriter<'_>,
     base: &FileContent,
     base_size: u64,
     logical_size: u64,
     discard_from: Option<u64>,
-    chunks: impl IntoIterator<Item = DirtyChunkUpdate<'a>>,
-    durability: ObjectDurability,
-) -> std::io::Result<FileContent> {
+    chunks: impl IntoIterator<Item = ChunkUpdate<'a>>,
+) -> io::Result<FileContent> {
     let kept = base_size
         .min(logical_size)
         .min(discard_from.unwrap_or(u64::MAX));
@@ -441,21 +466,18 @@ pub(crate) fn write_chunks<'a>(
     let mut pending: BTreeMap<u64, Option<Cow<'_, [u8]>>> = BTreeMap::new();
     for update in chunks {
         let offset = update
-            .chunk_index
+            .chunk
             .checked_mul(CHUNK)
-            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EFBIG))?;
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EFBIG))?;
         if offset >= logical_size {
             continue;
         }
         let visible = (logical_size - offset).min(CHUNK) as usize;
-        let bytes = canonical_chunk_slice(&update.bytes[..update.bytes.len().min(visible)]);
-        let same_as_base = update
-            .base_canonical_digest
-            .is_some_and(|digest| digest == digest_bytes(bytes))
-            && !(shrunk && update.chunk_index >= kept / CHUNK);
-        if !same_as_base {
+        let bytes = without_trailing_zeros(&update.bytes[..update.bytes.len().min(visible)]);
+        let truncated = shrunk && update.chunk >= kept / CHUNK;
+        if truncated || !is_stored(writer.saves(), base, update.chunk, bytes) {
             pending.insert(
-                update.chunk_index,
+                update.chunk,
                 (!bytes.is_empty()).then_some(Cow::Borrowed(bytes)),
             );
         }
@@ -469,10 +491,9 @@ pub(crate) fn write_chunks<'a>(
     if shrunk
         && tail != 0
         && !pending.contains_key(&(kept_chunks - 1))
-        && let Some(bytes) = load_chunk(objects, base, kept_chunks - 1, None)?
-        && bytes.len() > tail
+        && let Some(bytes) = first_bytes_beyond(writer.saves(), base, kept_chunks - 1, tail)?
     {
-        let bytes = canonical_chunk_slice(&bytes[..tail]);
+        let bytes = without_trailing_zeros(&bytes);
         pending.insert(
             kept_chunks - 1,
             (!bytes.is_empty()).then(|| Cow::Owned(bytes.to_vec())),
@@ -514,9 +535,7 @@ pub(crate) fn write_chunks<'a>(
     let level = written_levels.max(base.map_or(0, |(levels, _)| levels));
     let mut updates = Vec::with_capacity(pending.len());
     for (chunk, entry) in pending {
-        let data = entry
-            .map(|bytes| objects.write(ObjectKind::Data, &bytes, durability))
-            .transpose()?;
+        let data = entry.map(|bytes| writer.append(&bytes)).transpose()?;
         // Clearing a chunk above the tree does nothing, and its slot number
         // would match a low chunk.
         if data.is_some() || levels_for(chunk) <= level {
@@ -524,10 +543,7 @@ pub(crate) fn write_chunks<'a>(
         }
     }
 
-    let rewrite = Rewrite {
-        objects,
-        durability,
-    };
+    let mut rewrite = Rewrite { writer };
     let keep = if shrunk { kept_chunks } else { u64::MAX };
     let Some(top) = rewrite.apply(base, level, keep, &updates)? else {
         return Ok(FileContent::Zeros);
@@ -539,191 +555,96 @@ pub(crate) fn write_chunks<'a>(
     })
 }
 
-/// What a complete check of a subtree found, relative to its first chunk.
-#[derive(Clone, Copy, Debug)]
-struct SubtreeSummary {
-    last_chunk: u64,
-    last_chunk_len: u32,
-}
-
-/// Trees and chunks that one mount, recovery or cleanup has completely
-/// checked. When it is full, further objects are checked again when they are
-/// reached again.
-#[derive(Debug)]
-pub(crate) struct ValidatedObjectCache {
-    trees: HashMap<(ObjectRef, u8), SubtreeSummary>,
-    chunks: HashMap<ObjectRef, u32>,
-    max_entries: usize,
-}
-
-impl Default for ValidatedObjectCache {
-    fn default() -> Self {
-        Self::with_max_entries(MAX_VALIDATED_OBJECT_CACHE_ENTRIES)
-    }
-}
-
-impl ValidatedObjectCache {
-    pub(crate) fn with_max_entries(max_entries: usize) -> Self {
-        Self {
-            trees: HashMap::new(),
-            chunks: HashMap::new(),
-            max_entries,
-        }
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.trees.len() + self.chunks.len()
-    }
-}
-
-/// Reads everything `content` reaches and checks that it is canonical: no
-/// data beyond the end of the file, no empty or all-zero chunk, and no more
-/// tree levels than needed.
-pub(crate) fn validate(
-    objects: Objects<'_>,
+/// Calls `visit` for every object `content` needs, and checks everything the
+/// tree nodes and references show: no data beyond the end of the file and no
+/// more tree levels than needed. Data itself is not read.
+pub(crate) fn visit(
+    objects: &dyn Objects,
     content: &FileContent,
     size: u64,
-    cache: &mut ValidatedObjectCache,
-) -> std::io::Result<()> {
+    visit: &mut dyn FnMut(ObjectRef) -> io::Result<()>,
+) -> io::Result<()> {
     content.check(size)?;
     let Some((levels, reference)) = content.object() else {
         return Ok(());
     };
-    let summary = validate_subtree(objects, reference, levels, cache)?;
-    let last_chunk = (size - 1) / CHUNK;
-    let tail_len = (size - 1) % CHUNK + 1;
-    if summary.last_chunk > last_chunk
-        || (summary.last_chunk == last_chunk && u64::from(summary.last_chunk_len) > tail_len)
-    {
+    let (chunk, len) = visit_subtree(objects, levels, reference, visit)?;
+    if chunk * CHUNK + u64::from(len) > size {
         return Err(io_invalid("file content reaches beyond the end of file"));
     }
-    if levels_for(summary.last_chunk) != levels {
+    if levels_for(chunk) != levels {
         return Err(io_invalid("file content has unneeded tree levels"));
     }
     Ok(())
 }
 
-fn validate_subtree(
-    objects: Objects<'_>,
-    reference: ObjectRef,
+/// Returns the last chunk of the subtree, counted from its first one, and the
+/// length of that chunk.
+fn visit_subtree(
+    objects: &dyn Objects,
     level: u8,
-    cache: &mut ValidatedObjectCache,
-) -> std::io::Result<SubtreeSummary> {
+    reference: ObjectRef,
+    visit: &mut dyn FnMut(ObjectRef) -> io::Result<()>,
+) -> io::Result<(u64, u32)> {
+    visit(reference)?;
     if level == 0 {
-        let last_chunk_len = match cache.chunks.get(&reference) {
-            Some(&len) => len,
-            None => {
-                let bytes = objects.read(ObjectKind::Data, &reference)?;
-                if bytes.iter().all(|&byte| byte == 0) {
-                    return Err(io_invalid("a data chunk is empty or holds only zeros"));
-                }
-                let len = bytes.len() as u32;
-                if cache.len() < cache.max_entries && cache.chunks.try_reserve(1).is_ok() {
-                    cache.chunks.insert(reference, len);
-                }
-                len
-            }
-        };
-        return Ok(SubtreeSummary {
-            last_chunk: 0,
-            last_chunk_len,
-        });
+        if reference.len as usize > CHUNK_SIZE {
+            return Err(io_invalid("a data chunk is too long"));
+        }
+        return Ok((0, reference.len));
     }
-    if let Some(summary) = cache.trees.get(&(reference, level)) {
-        return Ok(*summary);
+    let mut last = (0, 0);
+    for entry in &objects.read_tree(&reference, level)?.slots {
+        let (chunk, len) = visit_subtree(objects, level - 1, entry.child, visit)?;
+        last = (u64::from(entry.slot) * span(level - 1) + chunk, len);
     }
-    let node = read_tree(objects, &reference, level, None)?;
-    let mut summary = None;
-    for entry in &node.slots {
-        let child = validate_subtree(objects, entry.child, level - 1, cache)?;
-        summary = Some(SubtreeSummary {
-            last_chunk: u64::from(entry.slot) * span(level - 1) + child.last_chunk,
-            last_chunk_len: child.last_chunk_len,
-        });
-    }
-    let summary = summary.ok_or_else(|| io_invalid("tree node is empty"))?;
-    if cache.len() < cache.max_entries && cache.trees.try_reserve(1).is_ok() {
-        cache.trees.insert((reference, level), summary);
-    }
-    Ok(summary)
+    Ok(last)
 }
 
-#[derive(Debug)]
-struct LruCache<V> {
-    entries: HashMap<ObjectRef, (V, u64)>,
-    capacity: usize,
-    clock: u64,
+/// Copies objects of `content` out of `victims` until `budget` bytes of data
+/// were copied. `None` if nothing had to move.
+pub(super) fn relocate(
+    content: &FileContent,
+    victims: &HashSet<SaveId>,
+    budget: &mut u64,
+    writer: &mut SaveWriter<'_>,
+) -> io::Result<Option<FileContent>> {
+    let Some((levels, reference)) = content.object() else {
+        return Ok(None);
+    };
+    let moved = relocate_subtree(levels, reference, victims, budget, writer)?;
+    Ok((moved != reference).then_some(FileContent::Stored {
+        levels,
+        reference: moved,
+    }))
 }
 
-impl<V: Clone> LruCache<V> {
-    fn new(capacity: usize) -> Self {
-        Self {
-            entries: HashMap::new(),
-            capacity,
-            clock: 0,
+fn relocate_subtree(
+    level: u8,
+    reference: ObjectRef,
+    victims: &HashSet<SaveId>,
+    budget: &mut u64,
+    writer: &mut SaveWriter<'_>,
+) -> io::Result<ObjectRef> {
+    let mut changed = *budget > 0 && victims.contains(&reference.save);
+    if level == 0 {
+        if !changed {
+            return Ok(reference);
         }
+        *budget = budget.saturating_sub(reference.len.into());
+        let bytes = writer.saves().read(&reference)?;
+        return writer.append(&bytes);
     }
-
-    fn get(&mut self, key: &ObjectRef) -> Option<V> {
-        self.clock += 1;
-        let (value, last_used) = self.entries.get_mut(key)?;
-        *last_used = self.clock;
-        Some(value.clone())
+    let mut node = TreeNode::clone(&*writer.saves().read_tree(&reference, level)?);
+    for entry in &mut node.slots {
+        let moved = relocate_subtree(level - 1, entry.child, victims, budget, writer)?;
+        changed |= moved != entry.child;
+        entry.child = moved;
     }
-
-    fn insert(&mut self, key: ObjectRef, value: V) {
-        self.clock += 1;
-        if self.capacity == 0 {
-            return;
-        }
-        if self.entries.len() >= self.capacity
-            && !self.entries.contains_key(&key)
-            && let Some(&oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (_, last_used))| *last_used)
-                .map(|(key, _)| key)
-        {
-            self.entries.remove(&oldest);
-        }
-        if self.entries.try_reserve(1).is_ok() {
-            self.entries.insert(key, (value, self.clock));
-        }
+    if !changed {
+        return Ok(reference);
     }
-}
-
-/// The most recently read chunks and tree nodes of one mount.
-///
-/// Entries are inserted only after their digest, encryption and structure were
-/// checked. Objects never change, so an entry stays valid for as long as the
-/// mount uses the same key.
-#[derive(Debug)]
-pub(crate) struct ReadCache {
-    chunks: Mutex<LruCache<Arc<Vec<u8>>>>,
-    trees: Mutex<LruCache<Arc<TreeNode>>>,
-}
-
-impl Default for ReadCache {
-    fn default() -> Self {
-        Self::with_capacities(READ_CACHE_DATA_CHUNKS, READ_CACHE_TREE_NODES)
-    }
-}
-
-impl ReadCache {
-    pub(crate) fn with_capacities(chunks: usize, trees: usize) -> Self {
-        Self {
-            chunks: Mutex::new(LruCache::new(chunks)),
-            trees: Mutex::new(LruCache::new(trees)),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn counts(&self) -> (usize, usize) {
-        (
-            self.chunks.lock().unwrap().entries.len(),
-            self.trees.lock().unwrap().entries.len(),
-        )
-    }
+    writer.append(&super::wire::to_bytes(&node))
 }
 
 #[cfg(test)]

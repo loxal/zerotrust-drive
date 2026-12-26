@@ -10,6 +10,7 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -285,20 +286,39 @@ fn serve(
         matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
     };
     loop {
-        match tls.read(&mut buffer) {
-            Ok(0) => return Ok(()),
-            Ok(count) => plain.write_all(&buffer[..count])?,
-            Err(error) if waiting(&error) => {}
-            Err(error) => return Err(error),
+        let decrypted = tls
+            .conn
+            .process_new_packets()
+            .map_or(0, |state| state.plaintext_bytes_to_read());
+        let mut sockets = [tls.sock.as_raw_fd(), plain.as_raw_fd()].map(|fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        let limit = if decrypted > 0 { 0 } else { -1 };
+        // SAFETY: `sockets` holds two valid entries for the whole call.
+        if unsafe { libc::poll(sockets.as_mut_ptr(), 2, limit) } < 0 {
+            return Err(std::io::Error::last_os_error());
         }
-        match plain.read(&mut buffer) {
-            Ok(0) => {
-                tls.conn.send_close_notify();
-                return tls.flush();
+        let [from_client, from_upstream] = sockets.map(|socket| socket.revents != 0);
+        if decrypted > 0 || from_client {
+            match tls.read(&mut buffer) {
+                Ok(0) => return Ok(()),
+                Ok(count) => plain.write_all(&buffer[..count])?,
+                Err(error) if waiting(&error) => {}
+                Err(error) => return Err(error),
             }
-            Ok(count) => tls.write_all(&buffer[..count])?,
-            Err(error) if waiting(&error) => {}
-            Err(error) => return Err(error),
+        }
+        if from_upstream {
+            match plain.read(&mut buffer) {
+                Ok(0) => {
+                    tls.conn.send_close_notify();
+                    return tls.flush();
+                }
+                Ok(count) => tls.write_all(&buffer[..count])?,
+                Err(error) if waiting(&error) => {}
+                Err(error) => return Err(error),
+            }
         }
     }
 }
@@ -739,6 +759,120 @@ fn handshake_cost() {
         let difference: Vec<f64> = column(0, metric)
             .into_iter()
             .zip(column(1, metric))
+            .map(|(hybrid, classical)| hybrid - classical)
+            .collect();
+        println!("{label:14} {:14} {}", "paired diff", spread(difference));
+    }
+}
+
+/// A complete push and first pull through a local TLS server, with
+/// X25519MLKEM768 and X25519 in turn. `ZDRIVE_TRANSFERS` sets how many of
+/// each (default 20) and `ZDRIVE_TRANSFER_MIB` the amount of data (default 64).
+#[test]
+#[ignore = "benchmark; run explicitly with --ignored in a release build"]
+fn transfer_cost() {
+    use super::sync::tests::{Store, quiet};
+    use super::sync::{Remote, bootstrap, push, remote_key};
+
+    let setting = |name: &str, default: usize| {
+        std::env::var(name).map_or(default, |text| text.parse().expect("a number"))
+    };
+    let rounds = setting("ZDRIVE_TRANSFERS", 20);
+    let mib = setting("ZDRIVE_TRANSFER_MIB", 64);
+    let files: Vec<(String, Vec<u8>)> = (0..mib)
+        .map(|number| {
+            let mut bytes = vec![0; 1 << 20];
+            crate::crypto::fill_random(&mut bytes);
+            (format!("f{number:04}.bin"), bytes)
+        })
+        .collect();
+    let named: Vec<(&str, Vec<u8>)> = files
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.clone()))
+        .collect();
+    let origin = Store::create("transfer-origin", &named);
+    let modes = [
+        (Supports::PostQuantum, false, HYBRID),
+        (Supports::ClassicalGroups, true, NamedGroup::X25519),
+    ];
+    let run = |mode: usize| -> [f64; 5] {
+        let (supports, allow_classical, group) = modes[mode];
+        let fake = FakeDrive::start();
+        let folder = fake.insert(
+            fake::ROOT_ID,
+            "transfer",
+            Some(super::gdrive::FOLDER_MIME),
+            b"",
+        );
+        let server = TlsServer::start(supports, Some(fake.base_url()));
+        fake.set_front(server.url());
+        let dir = TestDir::new("transfer");
+        let policy = policy(&test_paths(&dir), &server, allow_classical);
+        let drive = server.drive(&fake, &policy);
+        let remote = Remote {
+            provider: &drive,
+            folder_id: &folder,
+            log: &quiet,
+        };
+        let mut state =
+            super::state::RemoteState::open(&dir.path().join("origin-state"), &folder).unwrap();
+        // The process also runs the server, so its CPU time holds both ends.
+        let cpu = || {
+            let usage = crate::telemetry::system::usage().expect("resource usage");
+            (usage.user_ms + usage.sys_ms) as f64
+        };
+        let (wall, before) = (Instant::now(), cpu());
+        push(&remote, &origin.local(), &mut state).unwrap();
+        let pushed = [wall.elapsed().as_secs_f64() * 1e3, cpu() - before];
+        let base = dir.path().join("store");
+        std::fs::create_dir_all(&base).unwrap();
+        let mut state =
+            super::state::RemoteState::open(&dir.path().join("state"), &folder).unwrap();
+        let (wall, before) = (Instant::now(), cpu());
+        let found = remote_key(&remote).unwrap();
+        bootstrap(&remote, &base, "replica", &origin.key, &found, &mut state).unwrap();
+        let pulled = [wall.elapsed().as_secs_f64() * 1e3, cpu() - before];
+        let negotiated = server.negotiated();
+        assert!(negotiated.iter().all(|(used, _)| *used == group));
+        [
+            pushed[0],
+            pulled[0],
+            pushed[1],
+            pulled[1],
+            negotiated.len() as f64,
+        ]
+    };
+    let mut samples: [Vec<[f64; 5]>; 2] = Default::default();
+    run(0);
+    for round in 0..rounds {
+        for mode in [round % 2, 1 - round % 2] {
+            samples[mode].push(run(mode));
+        }
+    }
+    println!("{rounds} transfers each of {mib} MiB");
+    for (metric, label) in [
+        "push wall ms",
+        "pull wall ms",
+        "push CPU ms",
+        "pull CPU ms",
+        "connections",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let column = |mode: usize| -> Vec<f64> {
+            samples[mode].iter().map(|sample| sample[metric]).collect()
+        };
+        for (mode, (_, _, group)) in modes.iter().enumerate() {
+            println!(
+                "{label:14} {:14} {}",
+                group.as_str().unwrap_or("?"),
+                spread(column(mode))
+            );
+        }
+        let difference = column(0)
+            .into_iter()
+            .zip(column(1))
             .map(|(hybrid, classical)| hybrid - classical)
             .collect();
         println!("{label:14} {:14} {}", "paired diff", spread(difference));

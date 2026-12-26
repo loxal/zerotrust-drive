@@ -4,9 +4,9 @@
 //!
 //! Configuration lives outside every store and every synced folder:
 //! `$XDG_CONFIG_HOME/zerotrust-drive/remotes/<name>.json` (0600, in a 0700
-//! directory). The refresh token of an encrypted remote is sealed with
-//! XChaCha20-Poly1305 under an Argon2id key derived from the store
-//! passphrase, so neither the file nor a backup of it grants Drive access on
+//! directory). The refresh token of an encrypted remote is encrypted with
+//! AES-256-GCM under a key that Argon2id derives from the store passphrase
+//! (`docs/store-format-v4.md`, "Key derivation"), so neither the file nor a backup of it grants Drive access on
 //! its own. A plain remote has no passphrase; its token sits unsealed in a
 //! private `remotes/<name>.token` file, as rclone keeps its own.
 
@@ -20,7 +20,8 @@ use super::tls::TlsPolicy;
 use super::{
     RemoteError, ensure_private_dir, hex, read_private_file, unhex_vec, write_private_file,
 };
-use crate::crypto::{KdfParams, decrypt_bytes_owned, encrypt_bytes, try_derive_key};
+use crate::crypto::{FORMAT_VERSION, KdfParams, SALT_LEN, try_derive_key};
+use crate::sealed::KeySource;
 
 const APP_DIR: &str = "zerotrust-drive";
 pub(crate) const CLIENT_FILE_NAME: &str = "google-oauth-client.json";
@@ -39,7 +40,7 @@ pub(crate) const SCOPE_YANDEX_DISK: &str =
 /// Yandex Disk application-folder-only REST API access (`app:/...`).
 pub(crate) const SCOPE_YANDEX_APP_FOLDER: &str = "cloud_api:disk.app_folder";
 const MAX_CONFIG_FILE: u64 = 64 << 10;
-const TOKEN_AAD_DOMAIN: &[u8] = b"zerotrust-drive token vault v1\0";
+const SIGN_IN_INFO: &[u8] = b"zerotrust-drive v4 sign-in ";
 const MAX_REFRESH_TOKEN: usize = 4096;
 
 /// Which cloud storage backend a configured remote speaks to.
@@ -113,7 +114,7 @@ fn default_scope() -> String {
     SCOPE_DRIVE.to_string()
 }
 
-const REPLICA_PREFIX: &str = "v3-";
+const REPLICA_PREFIX: &str = "v4-";
 
 /// Whether `name` is a directory [`Paths::replica_state`] names.
 pub(crate) fn is_replica_dir_name(name: &str) -> bool {
@@ -273,9 +274,9 @@ impl std::fmt::Display for RemoteName {
     }
 }
 
-/// A refresh token encrypted under a passphrase-derived key. The remote
-/// name is authenticated as associated data, so a sealed token cannot be
-/// moved to another remote's configuration.
+/// A refresh token encrypted under a passphrase-derived key. The remote's name
+/// is part of that key, so a sealed token cannot be moved to another remote's
+/// configuration.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SealedToken {
@@ -289,10 +290,10 @@ impl std::fmt::Debug for SealedToken {
     }
 }
 
-fn token_aad(name: &RemoteName) -> Vec<u8> {
-    let mut aad = TOKEN_AAD_DOMAIN.to_vec();
-    aad.extend_from_slice(name.as_str().as_bytes());
-    aad
+fn token_key(passphrase: &str, kdf: &KdfParams) -> Result<KeySource, String> {
+    let secret = try_derive_key(passphrase, kdf)?;
+    let salt: &[u8; SALT_LEN] = kdf.salt.as_slice().try_into().expect("a checked salt");
+    Ok(KeySource::from_secret(&secret, salt))
 }
 
 impl SealedToken {
@@ -304,12 +305,18 @@ impl SealedToken {
         refresh_token: &str,
         kdf: KdfParams,
     ) -> Result<Self, RemoteError> {
-        let key = try_derive_key(passphrase, &kdf).map_err(RemoteError::Local)?;
-        let ciphertext = encrypt_bytes(&key, refresh_token.as_bytes(), &token_aad(name))
-            .map_err(RemoteError::Local)?;
+        if refresh_token.is_empty() {
+            return Err(RemoteError::Local("the sign-in is empty".to_string()));
+        }
+        let sealed = token_key(passphrase, &kdf)
+            .map_err(RemoteError::Local)?
+            .seal_message(
+                &[SIGN_IN_INFO, name.as_str().as_bytes()],
+                refresh_token.as_bytes(),
+            );
         Ok(Self {
             kdf,
-            ciphertext: hex(&ciphertext),
+            ciphertext: hex(&sealed),
         })
     }
 
@@ -318,20 +325,27 @@ impl SealedToken {
         name: &RemoteName,
         passphrase: &str,
     ) -> Result<String, RemoteError> {
-        let key = try_derive_key(passphrase, &self.kdf).map_err(|error| {
+        if self.kdf.format_version < FORMAT_VERSION {
+            return Err(RemoteError::Auth(format!(
+                "the sign-in of remote {name} was saved by an older version of zdrive. Sign in again with `zdrive remote auth --remote {name}`"
+            )));
+        }
+        let key = token_key(passphrase, &self.kdf).map_err(|error| {
             RemoteError::Local(format!("remote {name} credential parameters: {error}"))
         })?;
-        let ciphertext = unhex_vec(&self.ciphertext).ok_or_else(|| {
+        let sealed = unhex_vec(&self.ciphertext).ok_or_else(|| {
             RemoteError::Local(format!("remote {name} has a malformed sealed credential"))
         })?;
-        let plaintext = decrypt_bytes_owned(&key, ciphertext, &token_aad(name)).map_err(|_| {
+        let plaintext = key
+            .open_message(&[SIGN_IN_INFO, name.as_str().as_bytes()], &sealed)
+            .map_err(|_| {
             RemoteError::Auth(format!(
                 "cannot open the credential of remote {name} with this passphrase. If you just changed it, run `zdrive change-passphrase` again with the same two passphrases; otherwise sign in again with `zdrive remote auth --remote {name}`"
             ))
         })?;
         let token = String::from_utf8(plaintext)
             .map_err(|_| RemoteError::Local(format!("remote {name} credential is not text")))?;
-        if token.is_empty() || token.len() > MAX_REFRESH_TOKEN {
+        if token.len() > MAX_REFRESH_TOKEN {
             return Err(RemoteError::Local(format!(
                 "remote {name} credential has an implausible length"
             )));
@@ -872,7 +886,8 @@ mod tests {
         let name_of_first = first.file_name().unwrap().to_str().unwrap();
         assert!(is_replica_dir_name(name_of_first), "{name_of_first}");
         // State of the previous store format is never read.
-        assert!(!is_replica_dir_name(&name_of_first["v3-".len()..]));
+        let previous = name_of_first.replacen("v4-", "v3-", 1);
+        assert!(!is_replica_dir_name(&previous));
         assert_eq!(first, paths.replica_state(&name, Path::new("/stores/one")));
         assert_ne!(first, paths.replica_state(&name, Path::new("/stores/two")));
     }
