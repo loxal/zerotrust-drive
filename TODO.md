@@ -4,10 +4,13 @@
   (`src/remote/live_tests.rs` and the live mount test in `src/remote/mount_tests.rs`), a passphrase
   change seen by a second computer, an upgraded store pushed to a new folder, and 0.27.0 and 0.28.0
   against such a folder, which they must refuse. They need one Google sign-in.
-* Before 0.30.0 is released: mount on macOS 27 with macFUSE 5.5.0 and its FSKit module enabled. The
-  test Mac had 5.4.0, so only the refusal was tested. Check a write and read back, an unmount with
-  an open file by signal and by `umount`, a killed drive restarted as a service, and a first mount
-  while the module is disabled.
+* Before 0.30.0 becomes the Latest release: mount on macOS 27 with macFUSE 5.5.0 and its FSKit
+  module enabled. The test Mac had 5.4.0, so only the refusal was tested. Check a write and read
+  back, an unmount with an open file by signal and by `umount`, a killed drive restarted as a
+  service, and a first mount while the module is disabled.
+* When 0.30.0 becomes the Latest release: change the product page in Lifub
+  (`sites/www/zerotrust-drive.html` and its contract test) to describe only 0.30. Until then it
+  recommends 0.27.0 and has a separate section for the prerelease.
 * Google brand verification of the bundled "ZeroTrust Drive" OAuth client: unverified, the consent
   screen may show a generic name and the privacy link stays hidden. Needs a domain-verified
   homepage and privacy page (github.com cannot be verified by us). Since 0.19.0 a mirror requests
