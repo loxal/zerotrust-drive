@@ -875,7 +875,7 @@ checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 
 [[package]]
 name = "zerotrust-drive"
-version = "0.30.1"
+version = "0.31.0"
 dependencies = [
  "argon2",
  "aws-lc-rs",

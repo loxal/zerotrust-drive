@@ -629,7 +629,19 @@ pub(crate) fn http_agent_with_deadline_for(
     deadline: Arc<Mutex<Option<Instant>>>,
     tls: &TlsPolicy,
 ) -> ureq::Agent {
-    tls.agent(http_agent_config().middleware(DeadlineMiddleware(deadline)))
+    http_agent_with_deadline_for_https(deadline, tls, false)
+}
+
+fn http_agent_with_deadline_for_https(
+    deadline: Arc<Mutex<Option<Instant>>>,
+    tls: &TlsPolicy,
+    https_only: bool,
+) -> ureq::Agent {
+    tls.agent(
+        http_agent_config()
+            .https_only(https_only)
+            .middleware(DeadlineMiddleware(deadline)),
+    )
 }
 
 fn origin(url: &str) -> Option<&str> {
@@ -821,7 +833,11 @@ impl GoogleDrive {
 
     /// Replaces the default, which requires the post-quantum key exchange.
     pub(crate) fn with_tls(mut self, tls: &TlsPolicy) -> Self {
-        self.agent = http_agent_with_deadline_for(Arc::clone(&self.deadline), tls);
+        self.agent = http_agent_with_deadline_for_https(
+            Arc::clone(&self.deadline),
+            tls,
+            self.api_base.starts_with("https://"),
+        );
         self
     }
 
@@ -831,9 +847,15 @@ impl GoogleDrive {
         policy: RetryPolicy,
     ) -> Self {
         let deadline = Arc::new(Mutex::new(None));
+        let api_base = api_base.trim_end_matches('/').to_string();
+        let https_only = api_base.starts_with("https://");
         Self {
-            agent: http_agent_with_deadline(Arc::clone(&deadline)),
-            api_base: api_base.trim_end_matches('/').to_string(),
+            agent: http_agent_with_deadline_for_https(
+                Arc::clone(&deadline),
+                &TlsPolicy::required(),
+                https_only,
+            ),
+            api_base,
             tokens,
             cached: Mutex::new(None),
             policy,
@@ -1571,6 +1593,14 @@ impl GoogleDrive {
         require_id(parent)?;
         require_id(&checkpoint.file_id)?;
         let (md5, size) = md5_file(source)?;
+        if checkpoint
+            .session_uri
+            .as_deref()
+            .is_some_and(|uri| !self.same_origin(uri))
+        {
+            checkpoint.session_uri = None;
+            persist(checkpoint)?;
+        }
         if size <= self.multipart_limit {
             let bytes = std::fs::read(source)?;
             if bytes.len() as u64 != size {
@@ -1814,14 +1844,15 @@ impl GoogleDrive {
                     Step::Done(SessionStatus::Offset(next)) if next > offset && next <= size => {
                         offset = next;
                         failures = 0;
+                        refreshed = false;
                         tries = 0;
                         continue;
                     }
                     Step::Done(SessionStatus::Offset(_)) => {
-                        ("upload chunk made no progress".to_string(), "stalled")
+                        ("upload chunk made no progress".to_string(), None, "stalled")
                     }
                     Step::Done(terminal) => return Ok(terminal),
-                    Step::Retry(detail) => (detail, "body"),
+                    Step::Retry(detail) => (detail, None, "body"),
                     Step::Fail(error) => return Err(error),
                 },
                 Outcome::Unauthorized(detail) => {
@@ -1830,9 +1861,18 @@ impl GoogleDrive {
                     }
                     refreshed = true;
                     self.invalidate(&bearer);
-                    (detail, "auth")
+                    offset = match self.query_session(session, size)? {
+                        SessionStatus::Offset(confirmed) if confirmed <= size => confirmed,
+                        SessionStatus::Offset(_) => {
+                            return Err(RemoteError::Protocol(
+                                "resumable upload offset exceeds the file".to_string(),
+                            ));
+                        }
+                        terminal => return Ok(terminal),
+                    };
+                    continue;
                 }
-                Outcome::Retry(detail, _, reason) => (detail, reason),
+                Outcome::Retry(detail, after, reason) => (detail, after, reason),
                 Outcome::Fail(RemoteError::NotFound(_)) => return Ok(SessionStatus::Expired),
                 Outcome::Fail(error) => return Err(error),
             };
@@ -1849,8 +1889,11 @@ impl GoogleDrive {
                     detail.0
                 )));
             }
-            let delay = self.policy.delay(failures);
-            if !self.sleep_before_retry(RequestClass::Upload, detail.1, delay) {
+            let delay = detail
+                .1
+                .map(|after| after.min(self.policy.cap))
+                .unwrap_or_else(|| self.policy.delay(failures));
+            if !self.sleep_before_retry(RequestClass::Upload, detail.2, delay) {
                 return Err(RemoteError::Network(format!(
                     "{} (operation deadline exceeded)",
                     detail.0
@@ -2522,7 +2565,10 @@ impl RemoteProvider for GoogleDrive {
                 };
                 persist(checkpoint)?;
             }
-            let resumed = checkpoint.session_uri.is_some();
+            let resumed = checkpoint
+                .session_uri
+                .as_deref()
+                .is_some_and(|uri| self.same_origin(uri));
             let file = GoogleDrive::upload_file(self, parent, name, source, checkpoint, persist)?;
             // A session that had finished earlier may answer with what it
             // created then, not with where the file is now.
@@ -3679,5 +3725,591 @@ mod tests {
         );
         let _agent = http_agent_config().build().new_agent();
         let _deadline_agent = http_agent_with_deadline(Arc::new(Mutex::new(None)));
+    }
+
+    struct RecordingListener {
+        addr: std::net::SocketAddr,
+        hits: Arc<std::sync::atomic::AtomicUsize>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl RecordingListener {
+        fn start() -> Self {
+            let listener =
+                std::net::TcpListener::bind("127.0.0.1:0").expect("bind recording listener");
+            let addr = listener.local_addr().expect("recording listener addr");
+            let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (thread_hits, thread_stop) = (Arc::clone(&hits), Arc::clone(&stop));
+            let handle = std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if thread_stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(stream) = stream else { continue };
+                    thread_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                }
+            });
+            Self {
+                addr,
+                hits,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn url(&self) -> String {
+            format!("http://{}", self.addr)
+        }
+
+        fn hits(&self) -> usize {
+            self.hits.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for RecordingListener {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect(self.addr);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    type ChunkInterceptor = Arc<dyn Fn(&str, &str, Option<&str>) -> Option<Vec<u8>> + Send + Sync>;
+
+    struct ChunkInterceptProxy {
+        addr: std::net::SocketAddr,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl ChunkInterceptProxy {
+        fn start(upstream_url: &str, intercept: ChunkInterceptor) -> Self {
+            let upstream = upstream_url
+                .strip_prefix("http://")
+                .expect("http upstream")
+                .to_string();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind proxy");
+            let addr = listener.local_addr().expect("proxy addr");
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let thread_stop = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if thread_stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(stream) = stream else { continue };
+                    let upstream = upstream.clone();
+                    let intercept = Arc::clone(&intercept);
+                    std::thread::spawn(move || {
+                        Self::serve(stream, &upstream, &intercept);
+                    });
+                }
+            });
+            Self {
+                addr,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn url(&self) -> String {
+            format!("http://{}", self.addr)
+        }
+
+        fn serve(
+            mut client: std::net::TcpStream,
+            upstream_addr: &str,
+            intercept: &ChunkInterceptor,
+        ) {
+            use std::io::BufRead;
+
+            let _ = client.set_read_timeout(Some(Duration::from_secs(30)));
+            let Ok(cloned) = client.try_clone() else {
+                return;
+            };
+            let mut reader = std::io::BufReader::new(cloned);
+            let mut raw_head = Vec::new();
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                return;
+            }
+            raw_head.extend_from_slice(request_line.as_bytes());
+            let mut parts = request_line.split_whitespace();
+            let method = parts.next().unwrap_or_default().to_string();
+            let target = parts.next().unwrap_or_default().to_string();
+            let mut content_length = 0usize;
+            let mut content_range = None;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                raw_head.extend_from_slice(line.as_bytes());
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    let name = name.trim();
+                    let value = value.trim();
+                    if name.eq_ignore_ascii_case("content-length") {
+                        content_length = value.parse().unwrap_or(0);
+                    } else if name.eq_ignore_ascii_case("content-range") {
+                        content_range = Some(value.to_string());
+                    }
+                }
+            }
+            let mut body = vec![0u8; content_length];
+            if content_length > 0 && reader.read_exact(&mut body).is_err() {
+                return;
+            }
+            if let Some(reply) = intercept(&method, &target, content_range.as_deref()) {
+                let _ = client.write_all(&reply);
+                let _ = client.flush();
+                return;
+            }
+            let Ok(mut upstream) = std::net::TcpStream::connect(upstream_addr) else {
+                return;
+            };
+            let _ = upstream.set_read_timeout(Some(Duration::from_secs(30)));
+            if upstream.write_all(&raw_head).is_err()
+                || upstream.write_all(&body).is_err()
+                || upstream.flush().is_err()
+            {
+                return;
+            }
+            let _ = std::io::copy(&mut upstream, &mut client);
+            let _ = client.flush();
+        }
+    }
+
+    impl Drop for ChunkInterceptProxy {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect(self.addr);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn retry_after_429_response(seconds: u64) -> Vec<u8> {
+        let body = r#"{"error":{"code":429,"message":"rate limit","errors":[{"reason":"rateLimitExceeded","message":"rate limit"}]}}"#;
+        format!(
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json; charset=UTF-8\r\nRetry-After: {seconds}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn upload_file_discards_foreign_origin_and_http_mismatch_sessions() {
+        let fake = FakeDrive::start();
+        let foreign = RecordingListener::start();
+        let drive = fake.client().with_upload_sizes(1024, 256 << 10);
+        let bytes = pattern((256 << 10) + 17);
+        let (_dir, path) = temp_file(&bytes);
+
+        // Foreign-origin session_uri on GoogleDrive::upload_file is cleared,
+        // never contacted, replaced with a fresh same-origin session, and completed.
+        let mut checkpoint = UploadCheckpoint {
+            file_id: drive.generate_ids(1).unwrap().remove(0),
+            session_uri: Some(format!(
+                "{}/upload/drive/v3/files?uploadType=resumable&upload_id=evil",
+                foreign.url()
+            )),
+        };
+        let mut persisted = Vec::new();
+        let created = drive
+            .upload_file(
+                ROOT_ID,
+                "foreign.zpk",
+                &path,
+                &mut checkpoint,
+                &mut |checkpoint| {
+                    persisted.push(checkpoint.session_uri.clone());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(created.id, checkpoint.file_id);
+        assert_eq!(foreign.hits(), 0, "foreign listener must receive zero hits");
+        assert_eq!(persisted.len(), 2, "cleared foreign then persisted fresh");
+        assert!(persisted[0].is_none());
+        assert!(
+            persisted[1]
+                .as_deref()
+                .is_some_and(|uri| uri.starts_with(fake.base_url())),
+            "expected same-origin session, got {:?}",
+            persisted[1]
+        );
+        assert_eq!(checkpoint.session_uri, persisted[1]);
+        assert_eq!(fake.count(Op::StartSession), 1);
+        assert_eq!(fake.file(&checkpoint.file_id).unwrap().content, bytes);
+
+        // RemoteProvider::upload_file does not misclassify a discarded foreign
+        // session_uri as resumed (so it skips the post-resume metadata Get).
+        let mut provider_checkpoint = UploadCheckpoint {
+            file_id: drive.generate_ids(1).unwrap().remove(0),
+            session_uri: Some(format!(
+                "{}/upload/drive/v3/files?uploadType=resumable&upload_id=evil2",
+                foreign.url()
+            )),
+        };
+        let mut provider_persisted = Vec::new();
+        let uploaded = RemoteProvider::upload_file(
+            &drive,
+            ROOT_ID,
+            "foreign-provider.zpk",
+            &path,
+            &mut provider_checkpoint,
+            &mut |checkpoint| {
+                provider_persisted.push(checkpoint.session_uri.clone());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(uploaded.id, provider_checkpoint.file_id);
+        assert_eq!(foreign.hits(), 0);
+        assert_eq!(
+            fake.count(Op::Get),
+            0,
+            "discarded foreign session must not be treated as resumed"
+        );
+        assert_eq!(provider_persisted.len(), 2);
+        assert!(provider_persisted[0].is_none());
+        assert!(
+            provider_persisted[1]
+                .as_deref()
+                .is_some_and(|uri| uri.starts_with(fake.base_url()))
+        );
+        assert_eq!(
+            fake.file(&provider_checkpoint.file_id).unwrap().content,
+            bytes
+        );
+
+        // An https:// GoogleDrive rejects plaintext http:// both via same_origin
+        // on persisted checkpoints and via https_only defense-in-depth on its agent.
+        let tls_fake = FakeDrive::start();
+        let tls_server = crate::remote::tls_tests::TlsServer::start(
+            crate::remote::tls_tests::Supports::PostQuantum,
+            Some(tls_fake.base_url()),
+        );
+        tls_fake.set_front(tls_server.url());
+        let policy = TlsPolicy::required().trusting(tls_server.root());
+        let raw_https = GoogleDrive::with_endpoint(
+            &tls_server.url(),
+            tls_fake.tokens(),
+            FakeDrive::fast_policy(),
+        );
+        assert!(matches!(
+            raw_https.agent.get(&foreign.url()).call(),
+            Err(ureq::Error::RequireHttpsOnly(_))
+        ));
+        let https_drive = tls_server
+            .drive(&tls_fake, &policy)
+            .with_upload_sizes(1024, 256 << 10);
+        assert!(matches!(
+            https_drive.agent.get(&foreign.url()).call(),
+            Err(ureq::Error::RequireHttpsOnly(_))
+        ));
+        assert_eq!(foreign.hits(), 0);
+
+        let downgrade_uri = format!(
+            "{}/upload/drive/v3/files?uploadType=resumable&upload_id=downgrade",
+            tls_server.url().replacen("https://", "http://", 1)
+        );
+        let mut tls_checkpoint = UploadCheckpoint {
+            file_id: https_drive.generate_ids(1).unwrap().remove(0),
+            session_uri: Some(downgrade_uri),
+        };
+        let mut tls_persisted = Vec::new();
+        let tls_created = https_drive
+            .upload_file(
+                ROOT_ID,
+                "https-only.zpk",
+                &path,
+                &mut tls_checkpoint,
+                &mut |checkpoint| {
+                    tls_persisted.push(checkpoint.session_uri.clone());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(tls_created.id, tls_checkpoint.file_id);
+        assert_eq!(tls_persisted.len(), 2);
+        assert!(tls_persisted[0].is_none());
+        assert!(
+            tls_persisted[1]
+                .as_deref()
+                .is_some_and(|uri| uri.starts_with(&tls_server.url())),
+            "expected https same-origin session, got {:?}",
+            tls_persisted[1]
+        );
+        assert_eq!(tls_fake.count(Op::StartSession), 1);
+        assert_eq!(
+            tls_fake.file(&tls_checkpoint.file_id).unwrap().content,
+            bytes
+        );
+        assert_eq!(foreign.hits(), 0);
+    }
+
+    #[test]
+    fn resumable_upload_refreshes_revoked_tokens_across_multiple_chunks() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let fake = Arc::new(FakeDrive::start());
+        let revoked_chunk0 = Arc::new(AtomicBool::new(false));
+        let revoked_chunk1 = Arc::new(AtomicBool::new(false));
+        let revocations = Arc::new(AtomicUsize::new(0));
+        let proxy = {
+            let fake_for_proxy = Arc::clone(&fake);
+            let revoked_chunk0 = Arc::clone(&revoked_chunk0);
+            let revoked_chunk1 = Arc::clone(&revoked_chunk1);
+            let revocations = Arc::clone(&revocations);
+            ChunkInterceptProxy::start(
+                fake.base_url(),
+                Arc::new(move |method, _target, content_range| {
+                    if method == "PUT"
+                        && let Some(range) = content_range
+                        && ((range.starts_with("bytes 0-")
+                            && !revoked_chunk0.swap(true, Ordering::SeqCst))
+                            || (range.starts_with("bytes 262144-")
+                                && !revoked_chunk1.swap(true, Ordering::SeqCst)))
+                    {
+                        fake_for_proxy.revoke_tokens();
+                        revocations.fetch_add(1, Ordering::SeqCst);
+                    }
+                    None
+                }),
+            )
+        };
+        fake.set_front(proxy.url());
+        let drive =
+            GoogleDrive::with_endpoint(&proxy.url(), fake.tokens(), FakeDrive::fast_policy())
+                .with_upload_sizes(1024, 256 << 10);
+        let bytes = pattern(2 * (256 << 10) + 17);
+        let (_dir, path) = temp_file(&bytes);
+        let mut checkpoint = UploadCheckpoint {
+            file_id: drive.generate_ids(1).unwrap().remove(0),
+            session_uri: None,
+        };
+        let created = drive
+            .upload_file(
+                ROOT_ID,
+                "multi-auth.zpk",
+                &path,
+                &mut checkpoint,
+                &mut |_| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(created.size(), Some(bytes.len() as u64));
+        assert_eq!(fake.file(&checkpoint.file_id).unwrap().content, bytes);
+        assert_eq!(revocations.load(Ordering::SeqCst), 2);
+        assert_eq!(fake.count(Op::Chunk), 5);
+        assert_eq!(fake.count(Op::QuerySession), 3);
+    }
+
+    #[test]
+    fn resumable_upload_chunk_401_refreshes_once_even_with_single_attempt_policy() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let fake = Arc::new(FakeDrive::start());
+        let revoked_once = Arc::new(AtomicBool::new(false));
+        let proxy = {
+            let fake_for_proxy = Arc::clone(&fake);
+            let revoked_once = Arc::clone(&revoked_once);
+            ChunkInterceptProxy::start(
+                fake.base_url(),
+                Arc::new(move |method, _target, content_range| {
+                    if method == "PUT"
+                        && content_range.is_some_and(|range| range.starts_with("bytes 0-"))
+                        && !revoked_once.swap(true, Ordering::SeqCst)
+                    {
+                        fake_for_proxy.revoke_tokens();
+                    }
+                    None
+                }),
+            )
+        };
+        fake.set_front(proxy.url());
+        let policy = RetryPolicy {
+            base: Duration::from_secs(10),
+            cap: Duration::from_secs(10),
+            attempts: 1,
+            min_interval: Duration::ZERO,
+            burst: 1,
+            write_interval: Duration::ZERO,
+        };
+        let drive = GoogleDrive::with_endpoint(&proxy.url(), fake.tokens(), policy)
+            .with_upload_sizes(1024, 256 << 10);
+        let bytes = pattern((256 << 10) + 17);
+        let (_dir, path) = temp_file(&bytes);
+        let mut checkpoint = UploadCheckpoint {
+            file_id: drive.generate_ids(1).unwrap().remove(0),
+            session_uri: None,
+        };
+        let started = Instant::now();
+        let created = drive
+            .upload_file(
+                ROOT_ID,
+                "single-attempt-auth.zpk",
+                &path,
+                &mut checkpoint,
+                &mut |_| Ok(()),
+            )
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(created.size(), Some(bytes.len() as u64));
+        assert_eq!(fake.file(&checkpoint.file_id).unwrap().content, bytes);
+        assert!(revoked_once.load(Ordering::SeqCst));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "401 refresh must not sleep retry backoff, took {elapsed:?}"
+        );
+        assert_eq!(fake.count(Op::Chunk), 3);
+        assert_eq!(fake.count(Op::QuerySession), 2);
+
+        // Two consecutive 401s on the same chunk still fail with RemoteError::Auth.
+        fake.fault(Op::Chunk, Fault::Status(401, "authError"));
+        fake.fault(Op::Chunk, Fault::Status(401, "authError"));
+        let mut second = UploadCheckpoint {
+            file_id: drive.generate_ids(1).unwrap().remove(0),
+            session_uri: None,
+        };
+        let rejected =
+            drive.upload_file(ROOT_ID, "double-401.zpk", &path, &mut second, &mut |_| {
+                Ok(())
+            });
+        assert!(
+            matches!(rejected, Err(RemoteError::Auth(_))),
+            "{rejected:?}"
+        );
+    }
+
+    #[test]
+    fn resumable_upload_chunk_429_honors_bounded_retry_after() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let bytes = pattern((256 << 10) + 17);
+        let (_dir, path) = temp_file(&bytes);
+
+        // Large Retry-After overrides tiny policy.base and is bounded by policy.cap.
+        let fake = FakeDrive::start();
+        let throttled = Arc::new(AtomicBool::new(false));
+        let proxy = {
+            let throttled = Arc::clone(&throttled);
+            ChunkInterceptProxy::start(
+                fake.base_url(),
+                Arc::new(move |method, _target, content_range| {
+                    if method == "PUT"
+                        && content_range.is_some_and(|range| range.starts_with("bytes 0-"))
+                        && !throttled.swap(true, Ordering::SeqCst)
+                    {
+                        return Some(retry_after_429_response(60));
+                    }
+                    None
+                }),
+            )
+        };
+        fake.set_front(proxy.url());
+        let capped_policy = RetryPolicy {
+            base: Duration::from_millis(1),
+            cap: Duration::from_millis(250),
+            attempts: 3,
+            min_interval: Duration::ZERO,
+            burst: 1,
+            write_interval: Duration::ZERO,
+        };
+        let drive = GoogleDrive::with_endpoint(&proxy.url(), fake.tokens(), capped_policy)
+            .with_upload_sizes(1024, 256 << 10);
+        let mut checkpoint = UploadCheckpoint {
+            file_id: drive.generate_ids(1).unwrap().remove(0),
+            session_uri: None,
+        };
+        let started = Instant::now();
+        let created = drive
+            .upload_file(
+                ROOT_ID,
+                "retry-after-capped.zpk",
+                &path,
+                &mut checkpoint,
+                &mut |_| Ok(()),
+            )
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(created.size(), Some(bytes.len() as u64));
+        assert_eq!(fake.file(&checkpoint.file_id).unwrap().content, bytes);
+        assert!(throttled.load(Ordering::SeqCst));
+        assert!(
+            elapsed >= Duration::from_millis(200),
+            "expected Retry-After delay capped at 250ms, elapsed {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected Retry-After to be capped at 250ms rather than 60s, elapsed {elapsed:?}"
+        );
+        assert_eq!(fake.count(Op::QuerySession), 2);
+
+        // Retry-After below policy.cap sleeps the server delay without jumping to cap.
+        let fake2 = FakeDrive::start();
+        let throttled2 = Arc::new(AtomicBool::new(false));
+        let proxy2 = {
+            let throttled2 = Arc::clone(&throttled2);
+            ChunkInterceptProxy::start(
+                fake2.base_url(),
+                Arc::new(move |method, _target, content_range| {
+                    if method == "PUT"
+                        && content_range.is_some_and(|range| range.starts_with("bytes 0-"))
+                        && !throttled2.swap(true, Ordering::SeqCst)
+                    {
+                        return Some(retry_after_429_response(1));
+                    }
+                    None
+                }),
+            )
+        };
+        fake2.set_front(proxy2.url());
+        let uncapped_policy = RetryPolicy {
+            base: Duration::from_millis(1),
+            cap: Duration::from_secs(5),
+            attempts: 3,
+            min_interval: Duration::ZERO,
+            burst: 1,
+            write_interval: Duration::ZERO,
+        };
+        let drive2 = GoogleDrive::with_endpoint(&proxy2.url(), fake2.tokens(), uncapped_policy)
+            .with_upload_sizes(1024, 256 << 10);
+        let mut checkpoint2 = UploadCheckpoint {
+            file_id: drive2.generate_ids(1).unwrap().remove(0),
+            session_uri: None,
+        };
+        let started = Instant::now();
+        let created2 = drive2
+            .upload_file(
+                ROOT_ID,
+                "retry-after-1s.zpk",
+                &path,
+                &mut checkpoint2,
+                &mut |_| Ok(()),
+            )
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(created2.size(), Some(bytes.len() as u64));
+        assert_eq!(fake2.file(&checkpoint2.file_id).unwrap().content, bytes);
+        assert!(throttled2.load(Ordering::SeqCst));
+        assert!(
+            elapsed >= Duration::from_millis(900),
+            "expected 1s Retry-After delay, elapsed {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "expected 1s Retry-After rather than 5s cap, elapsed {elapsed:?}"
+        );
+        assert_eq!(fake2.count(Op::QuerySession), 2);
     }
 }
