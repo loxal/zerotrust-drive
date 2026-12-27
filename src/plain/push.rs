@@ -342,6 +342,7 @@ impl Cycle<'_> {
                     self.report.errors.push(format!(
                         "{rel}: its Drive folder holds items zdrive does not sync, so it is not replaced on Drive"
                     ));
+                    refused.push(rel);
                     continue;
                 }
             }

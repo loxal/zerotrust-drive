@@ -117,6 +117,15 @@ fn mounted_head(inner: &FsInner) -> Option<SaveId> {
         .map(|saved| saved.save)
 }
 
+fn record_fallback(check: &mut DataCheck, inner: &FsInner, problem: String) -> bool {
+    if check.damaged().is_empty()
+        && let Some(head) = mounted_head(inner)
+    {
+        return check.record_damage(&head, Vec::new(), problem).is_ok();
+    }
+    false
+}
+
 fn check_repeatedly(
     inner: &FsInner,
     state_dir: &Path,
@@ -135,12 +144,9 @@ fn check_repeatedly(
             let fresh = match Store::open(&inner.base_path, &inner.key) {
                 Ok(fresh) => fresh,
                 Err(error) => {
-                    if check.damaged().is_empty()
-                        && let Some(head) = mounted_head(inner)
-                    {
-                        let _ = check.record_damage(&head, Vec::new(), error.to_string());
-                    }
-                    unmountable(store, &error.to_string());
+                    let problem = error.to_string();
+                    record_fallback(&mut check, inner, problem.clone());
+                    unmountable(store, &problem);
                     return Ok(());
                 }
             };
@@ -148,6 +154,12 @@ fn check_repeatedly(
             let used = match fresh.load() {
                 Ok(state) => state.map_or_else(Vec::new, |state| state.usage.saves()),
                 Err(error) => {
+                    let problem = error.to_string();
+                    let fallback_head = mounted_head(inner);
+                    let recorded_fallback = record_fallback(&mut check, inner, problem.clone());
+                    // Alert immediately while the drive is still mounted rather
+                    // than waiting hours for a paced scan of all saves.
+                    unmountable(store, &problem);
                     if let Ok(listing) = fresh.saves().list() {
                         check.start_over();
                         let _ = check.run(fresh.saves(), &listing.saves, now, &mut |bytes| {
@@ -157,11 +169,14 @@ fn check_repeatedly(
                         });
                     }
                     if check.damaged().is_empty()
-                        && let Some(head) = mounted_head(inner)
+                        && let Some(head) = fallback_head
                     {
-                        let _ = check.record_damage(&head, Vec::new(), error.to_string());
+                        if recorded_fallback {
+                            let _ = check.restore_damage(&head, Vec::new(), problem);
+                        } else {
+                            let _ = check.record_damage(&head, Vec::new(), problem);
+                        }
                     }
-                    unmountable(store, &error.to_string());
                     return Ok(());
                 }
             };
@@ -176,7 +191,9 @@ fn check_repeatedly(
             let fresh = match Store::open(&inner.base_path, &inner.key) {
                 Ok(fresh) => fresh,
                 Err(error) => {
-                    unmountable(store, &error.to_string());
+                    let problem = error.to_string();
+                    record_fallback(&mut check, inner, problem.clone());
+                    unmountable(store, &problem);
                     return Ok(());
                 }
             };
@@ -184,14 +201,18 @@ fn check_repeatedly(
                 Ok(Some(state)) => state,
                 Ok(None) => continue,
                 Err(error) => {
-                    unmountable(store, &error.to_string());
+                    let problem = error.to_string();
+                    record_fallback(&mut check, inner, problem.clone());
+                    unmountable(store, &problem);
                     return Ok(());
                 }
             };
             match affected(fresh.saves(), &state, &reported) {
                 Ok(affected) => report(store, &affected),
                 Err(error) => {
-                    unmountable(store, &error.to_string());
+                    let problem = error.to_string();
+                    record_fallback(&mut check, inner, problem.clone());
+                    unmountable(store, &problem);
                     return Ok(());
                 }
             }
@@ -446,5 +467,45 @@ mod tests {
         std::fs::write(&head, head_bytes).unwrap();
 
         run_check_until_exit(&zfs, &dir.path().join("state")).unwrap();
+    }
+
+    #[test]
+    fn unmountable_damage_is_recorded_immediately_without_waiting_for_slow_scan() {
+        let dir = TestDir::new("background-check-slow-unmountable");
+        let zfs = mount(&dir);
+        zfs.add_test_file("first", &[7; 100_000]);
+        zfs.add_test_file("second", &[8; 100_000]);
+        assert!(zfs.inner.store.load().unwrap().is_some());
+
+        let head = save_paths(&dir).pop().unwrap();
+        let mut bytes = std::fs::read(&head).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&head, bytes).unwrap();
+
+        let slow = Pace {
+            bytes_per_second: 1.0,
+            ..FAST
+        };
+        let check = start_check(&dir, &zfs, slow);
+        let started = Instant::now();
+        while record(&dir, &zfs).damaged().is_empty() {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "unmountable damage was not persisted promptly under slow scan pace"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let stop_started = Instant::now();
+        drop(check);
+        assert!(
+            stop_started.elapsed() < Duration::from_secs(5),
+            "unmount waited on slow post-failure scan"
+        );
+        let rec = record(&dir, &zfs);
+        assert_eq!(rec.damaged().len(), 1);
+        assert_eq!(
+            rec.damaged()[0].save,
+            head.file_name().unwrap().to_str().unwrap()
+        );
     }
 }

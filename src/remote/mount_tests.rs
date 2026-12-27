@@ -1147,11 +1147,14 @@ fn stalled_final_push_aborts_at_deadline_and_releases_lease() {
 
     // Queue an unpushed save while offline so the mounted push backs off
     // cleanly and the stalled upload happens inside Worker::finish.
+    // `prepared()` uses `FakeDrive::fast_policy()` (attempts = 6) across the
+    // 3 concurrent folder listings in `sync::push`'s snapshot.
     let before_lists = env.fake.count(Op::List);
+    let offline_lists = 3 * FakeDrive::fast_policy().attempts as usize;
     env.fake.set_offline(true);
     edit(&ztfs, &content(9, 200));
     wait_until("failed push backoff", || {
-        env.fake.count(Op::List) >= before_lists + 3 * PUSH_ATTEMPTS as usize
+        env.fake.count(Op::List) >= before_lists + offline_lists
     });
     std::thread::sleep(Duration::from_millis(25));
     env.fake.set_offline(false);

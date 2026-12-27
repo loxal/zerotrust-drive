@@ -163,9 +163,32 @@ impl DataCheck {
         pages: Vec<u64>,
         problem: String,
     ) -> io::Result<()> {
+        self.record_damage_inner(save, pages, problem, true)
+    }
+
+    /// Restores a previously counted fallback damage entry when a follow-up
+    /// scan cleared it without finding damaged save files on disk.
+    pub(crate) fn restore_damage(
+        &mut self,
+        save: &SaveId,
+        pages: Vec<u64>,
+        problem: String,
+    ) -> io::Result<()> {
+        self.record_damage_inner(save, pages, problem, false)
+    }
+
+    fn record_damage_inner(
+        &mut self,
+        save: &SaveId,
+        pages: Vec<u64>,
+        problem: String,
+        count_telemetry: bool,
+    ) -> io::Result<()> {
         let name = save.file_name();
         self.record.damaged.retain(|damaged| damaged.save != name);
-        crate::telemetry::counter("store.damaged_saves", 1);
+        if count_telemetry {
+            crate::telemetry::counter("store.damaged_saves", 1);
+        }
         self.record.damaged.push(DamagedSave {
             save: name,
             pages,
