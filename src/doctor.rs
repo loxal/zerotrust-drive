@@ -12,8 +12,9 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::macfuse;
+use crate::remote::RemoteError;
 use crate::remote::config::{
-    ClientKind, Paths, RemoteConfig, RemoteMode, RemoteName, RemoteProviderKind,
+    ClientKind, Paths, RemoteConfig, RemoteMode, RemoteName, RemoteProviderKind, load_plain_token,
 };
 use crate::remote::tls::{self, Connection};
 use crate::service::{self, Runner};
@@ -93,6 +94,8 @@ struct Remote {
     client: Option<&'static str>,
     scope: Option<String>,
     signed_in: bool,
+    #[serde(skip)]
+    token_problem: Option<String>,
     /// Missing items whose deletion on Drive is held back by the mass-deletion
     /// guard (plain and mirror remotes only).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -541,11 +544,37 @@ fn remotes(paths: &Paths) -> Vec<Remote> {
                         RemoteMode::Plain => read_plain_held(paths, &parsed),
                         RemoteMode::Encrypted => None,
                     };
-                    Remote {
-                        signed_in: match config.mode {
-                            RemoteMode::Encrypted => config.token.is_some(),
-                            RemoteMode::Plain => paths.remote_token(&parsed).is_file(),
+                    let (signed_in, token_problem) = match config.mode {
+                        RemoteMode::Encrypted => {
+                            match config.token.as_ref().map(|token| token.kdf.format_version) {
+                                None => (false, None),
+                                Some(version) if version < crate::crypto::FORMAT_VERSION => (
+                                    false,
+                                    Some(format!(
+                                        "remote {name}: its sign-in was saved by an older version of zdrive; sign in again with: zdrive remote auth --remote {name}"
+                                    )),
+                                ),
+                                Some(version) if version > crate::crypto::FORMAT_VERSION => (
+                                    false,
+                                    Some(format!(
+                                        "remote {name}: its sign-in was saved by a newer version of zdrive; upgrade zdrive to use it"
+                                    )),
+                                ),
+                                Some(_) => (true, None),
+                            }
+                        }
+                        RemoteMode::Plain => match load_plain_token(paths, &parsed) {
+                            Ok(token) => {
+                                drop(token);
+                                (true, None)
+                            }
+                            Err(RemoteError::NotFound(_)) => (false, None),
+                            Err(error) => (false, Some(format!("remote {name}: {error}"))),
                         },
+                    };
+                    Remote {
+                        signed_in,
+                        token_problem,
                         held_deletions: held.as_ref().map(|held| held.count).filter(|&n| n > 0),
                         held_local_removals: held
                             .as_ref()
@@ -577,6 +606,7 @@ fn remotes(paths: &Paths) -> Vec<Remote> {
                     client: None,
                     scope: None,
                     signed_in: false,
+                    token_problem: None,
                     held_deletions: None,
                     held_local_removals: None,
                     held: None,
@@ -611,6 +641,9 @@ fn remote_problem(remote: &Remote, desktop: bool, device: bool) -> Option<String
             "remote {} was signed in with the bundled Google client, which this build lacks: install a release build",
             remote.name
         ));
+    }
+    if let Some(problem) = &remote.token_problem {
+        return Some(problem.clone());
     }
     if !remote.signed_in {
         return Some(format!(
@@ -1663,5 +1696,291 @@ mod tests {
             )),
             "{text}"
         );
+    }
+
+    fn report_with_remotes(listed: Vec<Remote>) -> Report {
+        let problems = listed
+            .iter()
+            .filter_map(|remote| remote_problem(remote, true, true))
+            .collect();
+        let notes = listed.iter().flat_map(remote_notes).collect();
+        Report {
+            version: "0.0.0",
+            os: "linux",
+            arch: "x86_64",
+            kernel: "6.8.0".to_string(),
+            fuse: Fuse {
+                flavour: "fusermount3",
+                ready: true,
+                unconfirmed: false,
+                detail: String::new(),
+                version: None,
+            },
+            bundled_client: Bundled {
+                desktop: true,
+                device: true,
+            },
+            remotes: listed,
+            services: Vec::new(),
+            stores: Vec::new(),
+            systemd: None,
+            telemetry: None,
+            problems,
+            notes,
+        }
+    }
+
+    fn write_encrypted_config_with_kdf_version(
+        paths: &Paths,
+        name: &str,
+        format_version: u32,
+        ciphertext: &str,
+    ) {
+        let parsed = RemoteName::parse(name).unwrap();
+        crate::remote::ensure_private_dir(&paths.config).unwrap();
+        crate::remote::ensure_private_dir(&paths.config.join("remotes")).unwrap();
+        let config = serde_json::json!({
+            "format": "zerotrust-drive-remote-config",
+            "version": 2,
+            "name": name,
+            "provider": "google-drive",
+            "account": "secret-account@example.com",
+            "folder_id": "1AbCdEfGhIjKlMnOp",
+            "folder_hint": "My Drive/ZeroTrust Drive",
+            "client": "bundled-desktop",
+            "scope": "https://www.googleapis.com/auth/drive.file",
+            "mode": "encrypted",
+            "token": {
+                "kdf": {
+                    "format_version": format_version,
+                    "algorithm": "argon2id",
+                    "salt": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+                    "m_cost": 8,
+                    "t_cost": 1,
+                    "p_cost": 1
+                },
+                "ciphertext": ciphertext
+            }
+        });
+        crate::remote::write_private_file(
+            &paths.remote_config(&parsed),
+            &serde_json::to_vec_pretty(&config).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn encrypted_remote_with_pre_v4_sealed_token_reports_sign_in_problem() {
+        let dir = TestDir::new("doctor-pre-v4-token");
+        let paths = paths(&dir);
+        write_encrypted_config_with_kdf_version(&paths, "gdrive", 1, "deadbeef01020304cafebabe");
+
+        let listed = remotes(&paths);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].error, None);
+        assert!(!listed[0].signed_in);
+        // Missing bundled client still takes precedence over token issues.
+        assert!(
+            remote_problem(&listed[0], false, true)
+                .unwrap()
+                .contains("lacks")
+        );
+
+        let report = report_with_remotes(listed);
+        assert_eq!(report.problems.len(), 1, "{:?}", report.problems);
+        let problem = &report.problems[0];
+        assert!(
+            problem.contains("sign-in was saved by an older version of zdrive"),
+            "{problem}"
+        );
+        assert!(
+            problem.contains("zdrive remote auth --remote gdrive"),
+            "{problem}"
+        );
+        assert!(!problem.contains("old version 1"), "{problem}");
+
+        let text = report.to_text();
+        assert!(text.contains("signed in no"), "{text}");
+        assert!(
+            text.contains("sign-in was saved by an older version of zdrive"),
+            "{text}"
+        );
+        assert!(!text.contains("old version 1"), "{text}");
+
+        let raw_json = serde_json::to_string(&report).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+        assert_eq!(json["remotes"][0]["signed_in"], false);
+        assert!(json["remotes"][0].get("token_problem").is_none());
+
+        for secret in [
+            "secret-account@example.com",
+            "1AbCdEfGhIjKlMnOp",
+            "deadbeef01020304cafebabe",
+        ] {
+            assert!(!text.contains(secret), "{secret} leaked in text: {text}");
+            assert!(
+                !raw_json.contains(secret),
+                "{secret} leaked in json: {raw_json}"
+            );
+        }
+    }
+
+    #[test]
+    fn encrypted_remote_with_newer_sealed_token_advises_upgrading_zdrive() {
+        let dir = TestDir::new("doctor-future-token");
+        let paths = paths(&dir);
+        write_encrypted_config_with_kdf_version(
+            &paths,
+            "future",
+            crate::crypto::FORMAT_VERSION + 1,
+            "feedface01020304cafebabe",
+        );
+
+        let listed = remotes(&paths);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].error, None);
+        assert!(!listed[0].signed_in);
+
+        let report = report_with_remotes(listed);
+        assert_eq!(report.problems.len(), 1, "{:?}", report.problems);
+        let problem = &report.problems[0];
+        assert!(
+            problem.contains("sign-in was saved by a newer version of zdrive"),
+            "{problem}"
+        );
+        assert!(problem.contains("upgrade zdrive"), "{problem}");
+
+        let raw_json = serde_json::to_string(&report).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+        assert_eq!(json["remotes"][0]["signed_in"], false);
+        assert!(json["remotes"][0].get("token_problem").is_none());
+        assert!(!raw_json.contains("feedface01020304cafebabe"));
+        assert!(!raw_json.contains("secret-account@example.com"));
+    }
+
+    #[test]
+    fn encrypted_remote_with_current_sealed_token_stays_signed_in_without_problem() {
+        let dir = TestDir::new("doctor-current-token");
+        let paths = paths(&dir);
+        let name = RemoteName::parse("current").unwrap();
+        let token = crate::remote::config::SealedToken::seal(
+            &name,
+            "strong-passphrase",
+            "1//super-secret-refresh-token",
+            crate::remote::config::test_kdf(),
+        )
+        .unwrap();
+        RemoteConfig::encrypted(
+            &name,
+            "secret-account@example.com",
+            "1AbCdEfGhIjKlMnOp",
+            "My Drive/ZeroTrust Drive",
+            &Issuer::bundled(ClientKind::BundledDesktop),
+            token,
+        )
+        .save(&paths)
+        .unwrap();
+
+        let listed = remotes(&paths);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].error, None);
+        assert!(listed[0].signed_in);
+
+        let report = report_with_remotes(listed);
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+
+        let raw_json = serde_json::to_string(&report).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+        assert_eq!(json["remotes"][0]["signed_in"], true);
+        assert!(json["remotes"][0].get("token_problem").is_none());
+        assert!(!raw_json.contains("1//super-secret-refresh-token"));
+        assert!(!raw_json.contains("secret-account@example.com"));
+    }
+
+    #[test]
+    fn plain_remote_with_bad_permissions_or_empty_token_file_reports_problem_without_leaking_bytes()
+    {
+        let dir = TestDir::new("doctor-plain-invalid-tokens");
+        let paths = paths(&dir);
+
+        for name in ["empty", "missing", "nonutf8", "shared"] {
+            let parsed = RemoteName::parse(name).unwrap();
+            RemoteConfig::plain(
+                &parsed,
+                "owner@example.com",
+                "0AbCdEfGhIjKlMnOp",
+                "My Drive/ZeroTrust Drive (plain)",
+                &Issuer::bundled(ClientKind::BundledDesktop),
+            )
+            .save(&paths)
+            .unwrap();
+        }
+
+        let empty = RemoteName::parse("empty").unwrap();
+        crate::remote::write_private_file(&paths.remote_token(&empty), b"").unwrap();
+
+        let nonutf8 = RemoteName::parse("nonutf8").unwrap();
+        crate::remote::write_private_file(&paths.remote_token(&nonutf8), b"\xff\xfeplain-nonutf8")
+            .unwrap();
+
+        let shared = RemoteName::parse("shared").unwrap();
+        let shared_token = paths.remote_token(&shared);
+        crate::remote::write_private_file(&shared_token, b"1//super-secret-plain-token\n").unwrap();
+        std::fs::set_permissions(&shared_token, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let listed = remotes(&paths);
+        assert_eq!(
+            listed.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            ["empty", "missing", "nonutf8", "shared"]
+        );
+        for remote in &listed {
+            assert_eq!(remote.error, None, "{}", remote.name);
+            assert!(!remote.signed_in, "{}", remote.name);
+        }
+
+        let report = report_with_remotes(listed);
+        assert_eq!(report.problems.len(), 4, "{:?}", report.problems);
+        assert!(
+            report.problems[0].starts_with("remote empty:")
+                && report.problems[0].contains("implausible credential"),
+            "{}",
+            report.problems[0]
+        );
+        assert_eq!(
+            report.problems[1],
+            "remote missing is not signed in: zdrive remote auth --remote missing"
+        );
+        assert!(
+            report.problems[2].starts_with("remote nonutf8:")
+                && report.problems[2].contains("is not text"),
+            "{}",
+            report.problems[2]
+        );
+        assert!(
+            report.problems[3].starts_with("remote shared:")
+                && report.problems[3].contains("chmod 600"),
+            "{}",
+            report.problems[3]
+        );
+
+        let text = report.to_text();
+        let raw_json = serde_json::to_string(&report).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+        for index in 0..4 {
+            assert_eq!(json["remotes"][index]["signed_in"], false);
+            assert!(json["remotes"][index].get("token_problem").is_none());
+        }
+        for secret in [
+            "1//super-secret-plain-token",
+            "plain-nonutf8",
+            "owner@example.com",
+            "0AbCdEfGhIjKlMnOp",
+        ] {
+            assert!(!text.contains(secret), "{secret} leaked in text: {text}");
+            assert!(
+                !raw_json.contains(secret),
+                "{secret} leaked in json: {raw_json}"
+            );
+        }
     }
 }
