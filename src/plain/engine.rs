@@ -290,9 +290,13 @@ impl<'a> Cycle<'a> {
             return Ok(());
         }
         let entries = self.state.entries();
-        let missing = entries
-            .keys()
-            .any(|rel| scan.readable(rel) && !scan.items.contains_key(rel.as_str()));
+        let missing = entries.iter().any(|(rel, entry)| {
+            scan.readable(rel)
+                && !scan
+                    .items
+                    .get(rel.as_str())
+                    .is_some_and(|stat| entry.dir == (stat.kind == local::Kind::Dir))
+        });
         let safe = entries.is_empty() || !missing || self.options.allow_deletions.is_some();
         if !safe {
             self.unbound = Some(match read {

@@ -504,6 +504,7 @@ impl Cycle<'_> {
         };
         match result {
             Ok(()) => {
+                self.present.remove(rel);
                 self.report.local_trashed += 1;
                 self.mutated = true;
             }
@@ -571,7 +572,18 @@ impl Cycle<'_> {
         overlay: &HashMap<String, Option<DriveFile>>,
     ) -> Result<Vec<Upsert>, Fatal> {
         let mut found = Vec::new();
-        for id in std::mem::take(&mut self.state.relist) {
+        // List shallowest folders first so excluding a parent encrypted store
+        // drops any indexed subfolders before they are listed.
+        let mut pending: Vec<(usize, String)> = std::mem::take(&mut self.state.relist)
+            .into_iter()
+            .filter_map(|id| {
+                let rel = self.state.dir_path(&id)?;
+                Some((depth(&rel), id))
+            })
+            .collect();
+        pending.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut pending = pending.into_iter();
+        while let Some((_, id)) = pending.next() {
             if self.state.dir_path(&id).is_none() {
                 continue;
             }
@@ -579,10 +591,32 @@ impl Cycle<'_> {
                 Ok(children) => children,
                 Err(error) => {
                     self.state.relist.insert(id);
-                    self.fail("list a new Drive folder", error)?;
+                    if let Err(fatal) = self.fail("list a new Drive folder", error) {
+                        self.state.relist.extend(pending.map(|(_, id)| id));
+                        return Err(fatal);
+                    }
                     continue;
                 }
             };
+            if self.options.mirror
+                && children
+                    .iter()
+                    .any(|child| !child.is_folder() && child.name == MARKER_NAME)
+            {
+                self.state.excluded.insert(id.clone());
+                if let Some(rel) = self.state.path_of(&id).map(str::to_string) {
+                    let mut gone_dirs = Vec::new();
+                    if let Err(fatal) = self.remove_gone(&rel, &HashSet::new(), &mut gone_dirs) {
+                        self.state.relist.extend(pending.map(|(_, id)| id));
+                        return Err(fatal);
+                    }
+                    gone_dirs.sort_by(|a, b| depth(b).cmp(&depth(a)).then_with(|| b.cmp(a)));
+                    for dir in gone_dirs {
+                        self.remove_gone_dir(&dir);
+                    }
+                }
+                continue;
+            }
             for child in children {
                 if settled.contains(&child.id)
                     || overlay.contains_key(&child.id)

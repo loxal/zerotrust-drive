@@ -262,11 +262,13 @@ impl Cycle<'_> {
             self.save()?;
         }
         // Structural pass (parents sort before their contents): create
-        // folders, apply moves and kind replacements sequentially so every
-        // parent id exists before child uploads start, and collect
-        // independent file uploads to run concurrently.
+        // folders and apply moves sequentially so every parent id exists
+        // before child uploads start, collect independent file uploads to
+        // run concurrently, and defer kind replacements until after the
+        // deletion guards evaluate the complete missing set.
         let mut blocked: Vec<String> = Vec::new();
         let mut queued: Vec<QueuedUpload> = Vec::new();
+        let mut kind_replaced: Vec<(String, Stat)> = Vec::new();
         for (rel, stat) in &scan.items {
             if blocked.iter().any(|top| within(rel, top)) {
                 continue;
@@ -282,22 +284,12 @@ impl Cycle<'_> {
                     }
                     continue;
                 }
-                // A file became a folder or the other way round.
-                missing.remove(rel);
-                match self.trash_remote(rel, &entry)? {
-                    Trashed::Done => {}
-                    Trashed::Refused => {
-                        blocked.push(rel.clone());
-                        continue;
-                    }
-                    Trashed::Partial => {
-                        self.report.errors.push(format!(
-                            "{rel}: its Drive folder holds items zdrive does not sync, so it is not replaced on Drive"
-                        ));
-                        blocked.push(rel.clone());
-                        continue;
-                    }
-                }
+                // A file became a folder or the other way round: defer
+                // trashing the Drive item and materializing its replacement
+                // until hold_deletions checks the full missing set.
+                kind_replaced.push((rel.clone(), *stat));
+                blocked.push(rel.clone());
+                continue;
             }
             let (parent_rel, name) = split_rel(rel);
             let Some(parent_id) = self.state.dir_id(parent_rel) else {
@@ -332,6 +324,72 @@ impl Cycle<'_> {
         }
         let mut refused: Vec<String> = Vec::new();
         let mut partial: Vec<String> = Vec::new();
+        let mut replacement_uploads: Vec<QueuedUpload> = Vec::new();
+        for (rel, stat) in kind_replaced {
+            let Some(entry) = self.state.entry(&rel).cloned() else {
+                continue;
+            };
+            missing.remove(&rel);
+            match self.trash_remote(&rel, &entry)? {
+                Trashed::Done => {
+                    missing.retain(|path| !within(path, &rel));
+                }
+                Trashed::Refused => {
+                    refused.push(rel);
+                    continue;
+                }
+                Trashed::Partial => {
+                    self.report.errors.push(format!(
+                        "{rel}: its Drive folder holds items zdrive does not sync, so it is not replaced on Drive"
+                    ));
+                    continue;
+                }
+            }
+            let (parent_rel, name) = split_rel(&rel);
+            let Some(parent_id) = self.state.dir_id(parent_rel) else {
+                continue;
+            };
+            if let Some(old) = renamed_from(self.state, &stat)
+                && missing.contains(&old)
+                && self.push_move(&old, &rel, &parent_id, name, &stat, &mut missing)?
+            {
+                if stat.kind == Kind::Dir {
+                    self.push_replacement_descendants(
+                        scan,
+                        &rel,
+                        &renamed_from,
+                        &mut missing,
+                        &mut replacement_uploads,
+                    )?;
+                }
+                continue;
+            }
+            if stat.kind == Kind::Dir {
+                if self.create_folder(&rel, name, &parent_id, &stat)? {
+                    self.push_replacement_descendants(
+                        scan,
+                        &rel,
+                        &renamed_from,
+                        &mut missing,
+                        &mut replacement_uploads,
+                    )?;
+                }
+            } else if stat.recent(self.options.stable_age) {
+                self.report.skipped_unstable += 1;
+            } else {
+                let name = name.to_string();
+                replacement_uploads.push(QueuedUpload::Create {
+                    rel,
+                    name,
+                    parent_id,
+                    stat,
+                });
+            }
+        }
+        if !replacement_uploads.is_empty() {
+            let jobs = self.prepare_uploads(replacement_uploads)?;
+            self.push_uploads(jobs)?;
+        }
         for rel in missing {
             if refused.iter().any(|top| within(&rel, top)) {
                 continue;
@@ -354,6 +412,69 @@ impl Cycle<'_> {
             if self.state.below(rel).is_empty() {
                 self.state.remove(rel);
                 self.report.kept_folders += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Creates folders, applies moves, and queues uploads for descendants of a
+    /// `file -> dir` kind replacement after its Drive folder is in place.
+    fn push_replacement_descendants(
+        &mut self,
+        scan: &Scan,
+        root_rel: &str,
+        renamed_from: &impl Fn(&super::state::State, &Stat) -> Option<String>,
+        missing: &mut BTreeSet<String>,
+        queued: &mut Vec<QueuedUpload>,
+    ) -> Result<(), Fatal> {
+        let start = format!("{root_rel}/");
+        let end = format!("{root_rel}0");
+        let mut blocked: Vec<String> = Vec::new();
+        for (rel, stat) in scan.items.range(start..end) {
+            if blocked.iter().any(|top| within(rel, top)) {
+                continue;
+            }
+            if let Some(entry) = self.state.entry(rel).cloned() {
+                if entry.dir == (stat.kind == Kind::Dir) {
+                    if entry.dir {
+                        if let Some(entry) = self.state.entry_mut(rel) {
+                            entry.inode = stat.inode;
+                        }
+                    } else if !entry.unchanged(stat) {
+                        self.queue_update(rel, entry, *stat, queued);
+                    }
+                } else {
+                    // Defer any nested kind replacement (only possible if an
+                    // existing indexed folder was moved onto `root_rel`) to
+                    // the next cycle so deletion guards evaluate it cleanly.
+                    blocked.push(rel.clone());
+                }
+                continue;
+            }
+            let (parent_rel, name) = split_rel(rel);
+            let Some(parent_id) = self.state.dir_id(parent_rel) else {
+                blocked.push(rel.clone());
+                continue;
+            };
+            if let Some(old) = renamed_from(self.state, stat)
+                && missing.contains(&old)
+                && self.push_move(&old, rel, &parent_id, name, stat, missing)?
+            {
+                continue;
+            }
+            if stat.kind == Kind::Dir {
+                if !self.create_folder(rel, name, &parent_id, stat)? {
+                    blocked.push(rel.clone());
+                }
+            } else if stat.recent(self.options.stable_age) {
+                self.report.skipped_unstable += 1;
+            } else {
+                queued.push(QueuedUpload::Create {
+                    rel: rel.clone(),
+                    name: name.to_string(),
+                    parent_id,
+                    stat: *stat,
+                });
             }
         }
         Ok(())

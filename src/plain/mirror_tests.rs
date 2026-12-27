@@ -392,3 +392,93 @@ fn a_mirror_uploads_in_parallel_after_creating_parent_folders() {
     assert_eq!(env.fake.children(&year[0].id).len(), 12);
     assert_quiet(&replica.sync(&env.drive));
 }
+
+#[test]
+fn a_mirror_excludes_an_encrypted_store_moved_into_my_drive_after_bootstrap() {
+    let env = Env::mirror();
+    let fake = &env.fake;
+    fake.insert(ROOT_ID, "keep.txt", None, b"keep");
+
+    // Pre-existing detached unmarked store folders outside My Drive before
+    // bootstrap: moving them in later emits only the folder on the changes
+    // feed, so their children are discovered only through list_new_folders.
+    let vault = fake.insert(ROOT_ID, "Vault", Some(FOLDER_MIME), b"");
+    fake.detach(&vault);
+    let marker = fake.insert(&vault, "zdrive-remote.json", None, b"{}");
+    let packs = fake.insert(&vault, "packs", Some(FOLDER_MIME), b"");
+    let pack = fake.insert(&packs, "a.zpk", None, b"ciphertext");
+
+    let outer = fake.insert(ROOT_ID, "Outer", Some(FOLDER_MIME), b"");
+    fake.detach(&outer);
+    fake.insert(&outer, "note.txt", None, b"plain note");
+    let inner_vault = fake.insert(&outer, "InnerVault", Some(FOLDER_MIME), b"");
+    let inner_marker = fake.insert(&inner_vault, "zdrive-remote.json", None, b"{}");
+    let inner_packs = fake.insert(&inner_vault, "packs", Some(FOLDER_MIME), b"");
+    let inner_pack = fake.insert(&inner_packs, "b.zpk", None, b"inner-cipher");
+
+    let replica = env.mirror_replica("relist-store");
+    replica.sync(&env.drive);
+    assert_eq!(replica.tree(), tree(&[("keep.txt", Some(b"keep"))]));
+
+    let read_excluded = || -> Vec<String> {
+        let json: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(&replica.options.state_file).expect("read state"),
+        )
+        .expect("json");
+        json.get("excluded")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|v| v.as_str().expect("string id").to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    assert!(
+        !read_excluded().contains(&vault),
+        "detached store must not be pre-excluded before move"
+    );
+
+    // Move `Vault` into My Drive after bootstrap.
+    fake.move_foreign(&vault, ROOT_ID);
+    let report = replica.sync(&env.drive);
+    assert_eq!(
+        (report.downloaded, report.uploaded),
+        (0, 0),
+        "zero store files may be downloaded: {report:?}"
+    );
+    assert!(read_excluded().contains(&vault));
+    assert!(!replica.path("Vault").exists());
+    assert_eq!(replica.tree(), tree(&[("keep.txt", Some(b"keep"))]));
+    assert!(!file(&env, &vault).trashed);
+    assert!(!file(&env, &marker).trashed);
+    assert!(!file(&env, &packs).trashed);
+    assert!(!file(&env, &pack).trashed);
+    assert_eq!(file(&env, &pack).content, b"ciphertext");
+    assert_quiet(&replica.sync(&env.drive));
+
+    // Move a normal folder containing a nested unmarked store into My Drive.
+    fake.move_foreign(&outer, ROOT_ID);
+    let report = replica.sync(&env.drive);
+    assert_eq!(
+        (report.downloaded, report.uploaded),
+        (1, 0),
+        "only the ordinary file outside InnerVault may be downloaded: {report:?}"
+    );
+    assert!(read_excluded().contains(&inner_vault));
+    assert!(!replica.path("Outer/InnerVault").exists());
+    assert_eq!(
+        replica.tree(),
+        tree(&[
+            ("Outer", None),
+            ("Outer/note.txt", Some(b"plain note")),
+            ("keep.txt", Some(b"keep")),
+        ])
+    );
+    assert!(!file(&env, &inner_vault).trashed);
+    assert!(!file(&env, &inner_marker).trashed);
+    assert!(!file(&env, &inner_packs).trashed);
+    assert!(!file(&env, &inner_pack).trashed);
+    assert_eq!(file(&env, &inner_pack).content, b"inner-cipher");
+    assert_quiet(&replica.sync(&env.drive));
+}

@@ -816,3 +816,339 @@ fn mirror_excluded_store_and_ignored_removals_are_never_held() {
     assert!(!plain.path("docs").exists());
     assert_eq!(plain.tree().len(), 5);
 }
+
+#[test]
+fn kind_replacement_of_large_folder_is_held_by_mass_deletion_guard() {
+    let env = Env::new();
+    let replica = env.replica("kind-replace-mass");
+    for n in 0..60 {
+        replica.write(
+            &format!("photos/p{n:02}.jpg"),
+            format!("photo-{n}").as_bytes(),
+        );
+    }
+    // Keep 10 unrelated files so the hold exercises the mass-deletion guard
+    // (61 of 71 synced items), not only the all-gone check.
+    synced_files(&env, &replica, 10);
+    let photos_id = env.id("photos");
+    let photo_ids: Vec<String> = (0..60)
+        .map(|n| env.id(&format!("photos/p{n:02}.jpg")))
+        .collect();
+    let before = env.remote();
+
+    std::fs::remove_dir_all(replica.path("photos")).expect("remove photos folder");
+    replica.write("photos", b"replacement file");
+
+    let report = replica.sync(&env.drive);
+    assert_eq!(
+        (
+            report.held_deletions,
+            report.remote_trashed,
+            report.uploaded
+        ),
+        (61, 0, 0),
+        "{report:?}"
+    );
+    assert!(
+        reason(&report).contains("61 of 71 synced items are missing at once"),
+        "{report:?}"
+    );
+    assert_eq!(env.remote(), before);
+    let files = env.fake.files();
+    assert!(
+        files
+            .iter()
+            .any(|file| file.id == photos_id && !file.trashed),
+        "photos folder must remain untrashed on Drive"
+    );
+    for id in &photo_ids {
+        assert!(
+            files.iter().any(|file| file.id == *id && !file.trashed),
+            "photo {id} must remain untrashed on Drive"
+        );
+    }
+
+    // Fewer than 61 still holds everything.
+    let too_low = sync_allowing(&env, &replica, 60);
+    assert_eq!((too_low.held_deletions, too_low.remote_trashed), (61, 0));
+    assert_eq!(env.remote(), before);
+
+    // Allowing 61 bins the old folder on Drive and uploads the replacement file.
+    let allowed = sync_allowing(&env, &replica, 61);
+    assert_eq!(
+        (
+            allowed.held_deletions,
+            allowed.remote_trashed,
+            allowed.uploaded
+        ),
+        (0, 1, 1),
+        "{allowed:?}"
+    );
+    let files_after = env.fake.files();
+    assert!(
+        files_after
+            .iter()
+            .any(|file| file.id == photos_id && file.trashed),
+        "old photos folder must be trashed on Drive"
+    );
+    assert_eq!(
+        env.remote().get("photos").and_then(|v| v.as_deref()),
+        Some(&b"replacement file"[..])
+    );
+    assert_converged(&env.fake, &env.drive, &replica);
+}
+
+#[test]
+fn kind_replacement_is_held_while_root_id_is_missing() {
+    // Replacing a synced file with a folder while .zdrive-root-id is missing.
+    let env = Env::new();
+    let replica = env.replica("kind-replace-unbound-file");
+    synced_files(&env, &replica, 3);
+    let file_id = env.id("f000.txt");
+    let marker = replica.path(local::ROOT_ID_FILE);
+    std::fs::remove_file(&marker).expect("remove .zdrive-root-id");
+    std::fs::remove_file(replica.path("f000.txt")).expect("remove file");
+    replica.write("f000.txt/child.txt", b"child");
+
+    let held = replica.sync(&env.drive);
+    assert_eq!(
+        (
+            held.held_deletions,
+            held.remote_trashed,
+            held.folders_created,
+            held.uploaded
+        ),
+        (1, 0, 0, 0),
+        "{held:?}"
+    );
+    assert!(
+        reason(&held).contains("it has no .zdrive-root-id"),
+        "{held:?}"
+    );
+    assert!(!marker.exists());
+    assert!(
+        env.fake
+            .files()
+            .iter()
+            .any(|file| file.id == file_id && !file.trashed && file.content == b"file 0")
+    );
+
+    let applied = sync_allowing(&env, &replica, 1);
+    assert_eq!(
+        (
+            applied.held_deletions,
+            applied.remote_trashed,
+            applied.folders_created,
+            applied.uploaded
+        ),
+        (0, 1, 1, 1),
+        "{applied:?}"
+    );
+    assert!(
+        env.fake
+            .files()
+            .iter()
+            .any(|file| file.id == file_id && file.trashed)
+    );
+    assert!(marker.exists());
+    assert_converged(&env.fake, &env.drive, &replica);
+
+    // Replacing a synced folder (with a child) with a file while .zdrive-root-id is missing.
+    let env_dir = Env::new();
+    let rep_dir = env_dir.replica("kind-replace-unbound-dir");
+    rep_dir.write("dir/a.txt", b"a");
+    rep_dir.write("keep.txt", b"keep");
+    rep_dir.sync(&env_dir.drive);
+    let dir_id = env_dir.id("dir");
+    let child_id = env_dir.id("dir/a.txt");
+    std::fs::remove_file(rep_dir.path(local::ROOT_ID_FILE)).expect("remove .zdrive-root-id");
+    std::fs::remove_dir_all(rep_dir.path("dir")).expect("remove dir");
+    rep_dir.write("dir", b"now a file");
+
+    let held = rep_dir.sync(&env_dir.drive);
+    assert_eq!(
+        (held.held_deletions, held.remote_trashed, held.uploaded),
+        (2, 0, 0),
+        "{held:?}"
+    );
+    assert!(
+        reason(&held).contains("it has no .zdrive-root-id"),
+        "{held:?}"
+    );
+    let files = env_dir.fake.files();
+    assert!(files.iter().any(|f| f.id == dir_id && !f.trashed));
+    assert!(files.iter().any(|f| f.id == child_id && !f.trashed));
+
+    let applied = sync_allowing(&env_dir, &rep_dir, 2);
+    assert_eq!(
+        (
+            applied.held_deletions,
+            applied.remote_trashed,
+            applied.uploaded
+        ),
+        (0, 1, 1),
+        "{applied:?}"
+    );
+    assert!(
+        env_dir
+            .fake
+            .files()
+            .iter()
+            .any(|f| f.id == dir_id && f.trashed)
+    );
+    assert_converged(&env_dir.fake, &env_dir.drive, &rep_dir);
+
+    // Replacing an empty synced folder with a file while .zdrive-root-id is missing.
+    let env_empty = Env::new();
+    let rep_empty = env_empty.replica("kind-replace-unbound-empty");
+    std::fs::create_dir(rep_empty.path("empty")).expect("create empty dir");
+    rep_empty.write("keep.txt", b"keep");
+    rep_empty.sync(&env_empty.drive);
+    let empty_id = env_empty.id("empty");
+    std::fs::remove_file(rep_empty.path(local::ROOT_ID_FILE)).expect("remove .zdrive-root-id");
+    std::fs::remove_dir(rep_empty.path("empty")).expect("remove empty dir");
+    rep_empty.write("empty", b"file");
+
+    let held = rep_empty.sync(&env_empty.drive);
+    assert_eq!(
+        (held.held_deletions, held.remote_trashed, held.uploaded),
+        (1, 0, 0),
+        "{held:?}"
+    );
+    assert!(
+        reason(&held).contains("it has no .zdrive-root-id"),
+        "{held:?}"
+    );
+    assert!(
+        env_empty
+            .fake
+            .files()
+            .iter()
+            .any(|f| f.id == empty_id && !f.trashed)
+    );
+
+    let applied = sync_allowing(&env_empty, &rep_empty, 1);
+    assert_eq!(
+        (
+            applied.held_deletions,
+            applied.remote_trashed,
+            applied.uploaded
+        ),
+        (0, 1, 1),
+        "{applied:?}"
+    );
+    assert_converged(&env_empty.fake, &env_empty.drive, &rep_empty);
+}
+
+#[test]
+fn small_kind_replacements_succeed_in_one_cycle_without_stale_missing_entries() {
+    let env = Env::new();
+    let replica = env.replica("kind-replace-small");
+    // 12 indexed items under `dir/` (dir + 9 files + sub + sub/b.txt), plus
+    // `item` (1) and 6 untouched files = 19 total. Replacing `dir/` and `item`
+    // removes 13 of 19 (< 90% and <= 50), so it must proceed unheld; without
+    // pruning stale descendants from `missing`, the 11 children of `dir/` would
+    // match the post-replacement index size (11) and falsely trigger a hold.
+    for n in 0..9 {
+        replica.write(&format!("dir/a{n:02}.txt"), format!("a-{n}").as_bytes());
+    }
+    replica.write("dir/sub/b.txt", b"b");
+    replica.write("item", b"old file");
+    synced_files(&env, &replica, 6);
+    let dir_id = env.id("dir");
+    let item_id = env.id("item");
+
+    // Both dir -> file and file -> dir/child in one cycle, well below guard limits.
+    std::fs::remove_dir_all(replica.path("dir")).expect("remove dir");
+    replica.write("dir", b"now a file");
+    std::fs::remove_file(replica.path("item")).expect("remove file");
+    replica.write("item/child.txt", b"child");
+    replica.write("item/nested/deep.txt", b"deep");
+
+    let report = replica.sync(&env.drive);
+    assert_eq!(
+        (
+            report.held_deletions,
+            report.remote_trashed,
+            report.folders_created,
+            report.uploaded
+        ),
+        (0, 2, 2, 3),
+        "{report:?}"
+    );
+    assert!(report.held_reason.is_none(), "{report:?}");
+    let files = env.fake.files();
+    assert!(files.iter().any(|f| f.id == dir_id && f.trashed));
+    assert!(files.iter().any(|f| f.id == item_id && f.trashed));
+    assert_converged(&env.fake, &env.drive, &replica);
+
+    // Partial folder (contains an unsynced Google Doc) is not replaced.
+    let env_partial = Env::new();
+    let rep_partial = env_partial.replica("kind-replace-partial");
+    rep_partial.write("mixed/a.txt", b"a");
+    synced_files(&env_partial, &rep_partial, 5);
+    let mixed_id = env_partial.id("mixed");
+    env_partial.fake.insert(
+        &mixed_id,
+        "Notes",
+        Some("application/vnd.google-apps.document"),
+        b"",
+    );
+    assert_eq!(rep_partial.sync(&env_partial.drive).skipped_special, 1);
+
+    std::fs::remove_dir_all(rep_partial.path("mixed")).expect("remove mixed");
+    rep_partial.write("mixed", b"cannot replace");
+    let report = rep_partial.try_sync(&env_partial.drive).expect("sync");
+    assert_eq!(
+        (
+            report.held_deletions,
+            report.remote_trashed,
+            report.uploaded
+        ),
+        (0, 0, 0),
+        "{report:?}"
+    );
+    assert!(
+        report.errors.iter().any(|e| {
+            e.contains(
+                "mixed: its Drive folder holds items zdrive does not sync, so it is not replaced on Drive",
+            )
+        }),
+        "{report:?}"
+    );
+    assert!(
+        env_partial
+            .fake
+            .files()
+            .iter()
+            .any(|f| f.id == mixed_id && !f.trashed)
+    );
+
+    // Refused folder (cannot be trashed) skips replacement and leaves children untrashed.
+    let env_refused = Env::new();
+    let rep_refused = env_refused.replica("kind-replace-refused");
+    rep_refused.write("locked/a.txt", b"a");
+    synced_files(&env_refused, &rep_refused, 5);
+    let locked_id = env_refused.id("locked");
+    let locked_child_id = env_refused.id("locked/a.txt");
+    env_refused
+        .fake
+        .set_capabilities(&locked_id, true, false, true);
+
+    std::fs::remove_dir_all(rep_refused.path("locked")).expect("remove locked");
+    rep_refused.write("locked", b"refused");
+    let report = rep_refused.try_sync(&env_refused.drive).expect("sync");
+    assert_eq!(
+        (
+            report.held_deletions,
+            report.remote_trashed,
+            report.uploaded,
+            report.parked
+        ),
+        (0, 0, 0, 1),
+        "{report:?}"
+    );
+    let files = env_refused.fake.files();
+    assert!(files.iter().any(|f| f.id == locked_id && !f.trashed));
+    assert!(files.iter().any(|f| f.id == locked_child_id && !f.trashed));
+}
