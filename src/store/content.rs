@@ -564,12 +564,26 @@ pub(crate) fn visit(
     size: u64,
     visit: &mut dyn FnMut(ObjectRef) -> io::Result<()>,
 ) -> io::Result<()> {
+    visit_levels(objects, content, size, &mut |reference, _| visit(reference))
+}
+
+/// Like [`visit`], and also passes each object's tree level (`0` for data
+/// chunks, higher for tree nodes).
+pub(crate) fn visit_levels(
+    objects: &dyn Objects,
+    content: &FileContent,
+    size: u64,
+    visit: &mut dyn FnMut(ObjectRef, u8) -> io::Result<()>,
+) -> io::Result<()> {
     content.check(size)?;
     let Some((levels, reference)) = content.object() else {
         return Ok(());
     };
     let (chunk, len) = visit_subtree(objects, levels, reference, visit)?;
-    if chunk * CHUNK + u64::from(len) > size {
+    let end = chunk
+        .checked_mul(CHUNK)
+        .and_then(|start| start.checked_add(u64::from(len)));
+    if end.is_none_or(|end| end > size) {
         return Err(io_invalid("file content reaches beyond the end of file"));
     }
     if levels_for(chunk) != levels {
@@ -584,9 +598,9 @@ fn visit_subtree(
     objects: &dyn Objects,
     level: u8,
     reference: ObjectRef,
-    visit: &mut dyn FnMut(ObjectRef) -> io::Result<()>,
+    visit: &mut dyn FnMut(ObjectRef, u8) -> io::Result<()>,
 ) -> io::Result<(u64, u32)> {
-    visit(reference)?;
+    visit(reference, level)?;
     if level == 0 {
         if reference.len as usize > CHUNK_SIZE {
             return Err(io_invalid("a data chunk is too long"));

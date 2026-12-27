@@ -27,18 +27,28 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    #[cfg(test)]
     pub(crate) fn new(store: &Store, state: &State) -> io::Result<Self> {
+        Self::with_damaged(store, state, &HashSet::new())
+    }
+
+    pub(crate) fn with_damaged(
+        store: &Store,
+        state: &State,
+        damaged: &HashSet<SaveId>,
+    ) -> io::Result<Self> {
         let mut plan = Self {
             copy_per_save: COPY_PER_SAVE,
             ..Self::default()
         };
         for save in store.saves().list()?.saves {
-            if save == state.saved.save {
+            let is_damaged = damaged.contains(&save);
+            if save == state.saved.save && !is_damaged {
                 continue;
             }
             let len = store.saves().plain_len(&save)?;
             if let Some(needed) = state.usage.get(&save) {
-                if needed.live.saturating_mul(2) >= len {
+                if !is_damaged && needed.live.saturating_mul(2) >= len {
                     continue;
                 }
                 plan.copied += needed.live;

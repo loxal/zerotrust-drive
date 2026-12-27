@@ -3,6 +3,7 @@
 //! Commands for an encrypted store that need no mount: `zdrive verify` and
 //! `zdrive --compact`.
 
+use std::collections::HashSet;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -167,6 +168,20 @@ fn verify(
     passphrase: &str,
     progress: &mut Progress,
 ) -> Result<Verified, String> {
+    let result = verify_with(base, state_dir, passphrase, &mut |total, added| {
+        progress.total = total;
+        progress.add(added);
+    });
+    progress.clear();
+    result
+}
+
+fn verify_with(
+    base: &Path,
+    state_dir: &Path,
+    passphrase: &str,
+    on_progress: &mut dyn FnMut(u64, usize),
+) -> Result<Verified, String> {
     let key = unlock(base, passphrase)?;
     let note = Note::open(state_dir, &key.store_id, base);
     let (store, state) = Store::inspect(base, &key, &note, false).map_err(cannot_open(base))?;
@@ -187,7 +202,7 @@ fn verify(
         // A file that cannot be read is reported below.
         verified.bytes += store.saves().plain_len(save).unwrap_or(0);
     }
-    progress.total = verified.bytes;
+    let total = verified.bytes;
     let cannot_record =
         |error: io::Error| format!("cannot record the result of the check: {error}");
     let mut check = DataCheck::open(state_dir, &key.store_id, base).map_err(cannot_record)?;
@@ -198,24 +213,20 @@ fn verify(
             &used,
             crate::background_check::now,
             &mut |bytes| {
-                progress.add(bytes);
+                on_progress(total, bytes);
                 true
             },
         )
         .map_err(cannot_record)?;
-    progress.clear();
     if check.damaged().is_empty() {
         return Ok(verified);
     }
     let state = still_current(base, &key, state)?;
-    verified.damaged = check
-        .damaged()
-        .iter()
-        .filter(|damaged| {
-            SaveId::parse(&damaged.save).is_none_or(|save| state.usage.get(&save).is_some())
-        })
-        .cloned()
-        .collect();
+    check.retain_used(&state.usage).map_err(cannot_record)?;
+    verified.damaged = check.damaged().to_vec();
+    if verified.damaged.is_empty() {
+        return Ok(verified);
+    }
     let affected = affected(store.saves(), &state, &verified.damaged).map_err(cannot_open(base))?;
     verified.files = affected.files;
     verified.index = affected.index;
@@ -289,7 +300,14 @@ pub(crate) fn compact(
     let Some(state) = state else {
         return Ok(vec!["nothing to do: the drive is empty".to_string()]);
     };
-    let plan = Plan::new(&store, &state).map_err(cannot_open(display))?;
+    let mut check = DataCheck::open(state_dir, &key.store_id, base).ok();
+    let damaged: HashSet<SaveId> = check
+        .as_ref()
+        .into_iter()
+        .flat_map(|check| check.damaged())
+        .filter_map(|damaged| SaveId::parse(&damaged.save))
+        .collect();
+    let plan = Plan::with_damaged(&store, &state, &damaged).map_err(cannot_open(display))?;
     if plan.files == 0 {
         return Ok(vec![
             "nothing to do: no encrypted file is mostly unused".to_string(),
@@ -310,12 +328,15 @@ pub(crate) fn compact(
         ]);
     }
     let copied = plan.copied;
-    compact_store(&store, state, &plan, &note).map_err(|failure| {
+    let compacted = compact_store(&store, state, &plan, &note).map_err(|failure| {
         format!(
             "the compaction stopped: {}. No data was lost; run it again",
             failure.error
         )
     })?;
+    if let Some(check) = &mut check {
+        let _ = check.retain_used(&compacted.usage);
+    }
     Ok(vec![
         format!("copied {} and set aside {files}", human_bytes(copied)),
         format!(
@@ -463,5 +484,198 @@ mod tests {
         assert_eq!(store.files(), files);
         assert!(run(false).contains("nothing to do"));
         assert!(check(&store, state.path()).damaged.is_empty());
+    }
+
+    #[test]
+    fn compact_remediates_dead_damage_in_mostly_live_and_head_saves() {
+        use std::collections::BTreeMap;
+
+        use crate::sealed::{PAGE_LEN, SEALED_PAGE_LEN};
+        use crate::store::content::{ChunkUpdate, FileContent, write_chunks};
+        use crate::store::testing::file_entry;
+
+        // Part 1: 75%-live save (3 MiB live + 1 MiB dead) with a bit flip in the dead region.
+        let mut store = TestStore::new("compact-damaged-75pct");
+        write_key_file(&store.base(), &test_key());
+        let state = TestDir::new("compact-damaged-75pct-state");
+
+        let dead_len = 1024 * 1024;
+        let live_len = 3 * 1024 * 1024;
+        let dead = store
+            .index
+            .create(file_entry("dead.bin", &FileContent::Zeros, dead_len as u64));
+        let live = store
+            .index
+            .create(file_entry("live.bin", &FileContent::Zeros, live_len as u64));
+        let dead_bytes = pattern(dead_len, 1);
+        let live_bytes = pattern(live_len, 2);
+        let mut saved = None;
+        let mut writer = store.store.begin(None).unwrap();
+        let mut contents = BTreeMap::new();
+        for (inode, bytes) in [(dead, dead_bytes.as_slice()), (live, live_bytes.as_slice())] {
+            let content = write_chunks(
+                &mut writer,
+                &FileContent::Zeros,
+                0,
+                bytes.len() as u64,
+                None,
+                [ChunkUpdate { chunk: 0, bytes }],
+            )
+            .unwrap();
+            contents.insert(inode, content);
+        }
+        store
+            .store
+            .commit(writer, &mut saved, &store.index, &contents)
+            .unwrap();
+        store.index.committed(contents);
+        let damaged_save = saved.unwrap().save;
+        store.note.write(&damaged_save);
+        store.mount().unwrap();
+
+        // Remove `dead.bin` in save 2 so save 1 is ~75% live.
+        store.index.remove(dead);
+        store.save();
+        let expected_files = store.files();
+
+        // Flip a byte inside page 2 (dead 1 MiB region; `live.bin` starts at page 16).
+        flip(&store.save_path(&damaged_save), 2 * SEALED_PAGE_LEN + 100);
+
+        let verified = check(&store, state.path());
+        assert_eq!(verified.damaged.len(), 1);
+        assert_eq!(verified.damaged[0].save, damaged_save.file_name());
+        assert!(!verified.index);
+        assert!(verified.files.is_empty());
+        let text = verified.lines().join("\n");
+        assert!(text.contains("zdrive --compact"), "{text}");
+
+        let base = store.base();
+        let out = compact(&base, &base, state.path(), PASSPHRASE, false, false)
+            .unwrap()
+            .join("\n");
+        assert!(out.contains("set aside"), "{out}");
+        assert!(
+            store
+                .root()
+                .join("quarantine")
+                .join(damaged_save.file_name())
+                .exists()
+        );
+        let check_after_compact =
+            DataCheck::open(state.path(), &test_key().store_id, &base).unwrap();
+        assert!(check_after_compact.damaged().is_empty());
+
+        let verified = check(&store, state.path());
+        assert!(verified.damaged.is_empty());
+        assert!(verified.lines()[0].contains("is intact"));
+        assert_eq!(i32::from(!verified.damaged.is_empty()), 0);
+        let check_after_verify =
+            DataCheck::open(state.path(), &test_key().store_id, &base).unwrap();
+        assert!(check_after_verify.damaged().is_empty());
+        store.mount().unwrap();
+        assert_eq!(store.files(), expected_files);
+
+        // Part 2: head save with dead-region damage (e.g. unreferenced bytes from an orphan).
+        let mut head_store = TestStore::new("compact-damaged-head");
+        write_key_file(&head_store.base(), &test_key());
+        let head_state = TestDir::new("compact-damaged-head-state");
+
+        let keep_bytes = pattern(4 * PAGE_LEN, 3);
+        let keep = head_store.index.create(file_entry(
+            "keep.bin",
+            &FileContent::Zeros,
+            keep_bytes.len() as u64,
+        ));
+        let mut saved = None;
+        let mut writer = head_store.store.begin(None).unwrap();
+        // Unreferenced bytes at pages 0..4, followed by `keep.bin` at pages 4..8.
+        writer.append(&pattern(4 * PAGE_LEN, 99)).unwrap();
+        let content = write_chunks(
+            &mut writer,
+            &FileContent::Zeros,
+            0,
+            keep_bytes.len() as u64,
+            None,
+            [ChunkUpdate {
+                chunk: 0,
+                bytes: &keep_bytes,
+            }],
+        )
+        .unwrap();
+        let mut contents = BTreeMap::new();
+        contents.insert(keep, content);
+        head_store
+            .store
+            .commit(writer, &mut saved, &head_store.index, &contents)
+            .unwrap();
+        head_store.index.committed(contents);
+        let head_save = saved.unwrap().save;
+        head_store.note.write(&head_save);
+        head_store.mount().unwrap();
+        let expected_head_files = head_store.files();
+
+        // Flip a byte inside page 1 (dead region of the head save).
+        flip(&head_store.save_path(&head_save), SEALED_PAGE_LEN + 100);
+
+        let verified = check(&head_store, head_state.path());
+        assert_eq!(verified.damaged.len(), 1);
+        assert_eq!(verified.damaged[0].save, head_save.file_name());
+        assert!(!verified.index);
+        assert!(verified.files.is_empty());
+        let text = verified.lines().join("\n");
+        assert!(text.contains("zdrive --compact"), "{text}");
+
+        let head_base = head_store.base();
+        let out = compact(
+            &head_base,
+            &head_base,
+            head_state.path(),
+            PASSPHRASE,
+            false,
+            false,
+        )
+        .unwrap()
+        .join("\n");
+        assert!(out.contains("set aside"), "{out}");
+        assert_eq!(quarantined(&head_store), 1);
+        let check_after_compact =
+            DataCheck::open(head_state.path(), &test_key().store_id, &head_base).unwrap();
+        assert!(check_after_compact.damaged().is_empty());
+
+        let verified = check(&head_store, head_state.path());
+        assert!(verified.damaged.is_empty());
+        assert!(verified.lines()[0].contains("is intact"));
+        assert_eq!(i32::from(!verified.damaged.is_empty()), 0);
+        head_store.mount().unwrap();
+        assert_eq!(head_store.files(), expected_head_files);
+    }
+
+    #[test]
+    fn verify_prunes_data_check_when_damaged_save_is_replaced_concurrently() {
+        let mut store = TestStore::new("verify-concurrent-prune");
+        write_key_file(&store.base(), &test_key());
+        let state = TestDir::new("verify-concurrent-prune-state");
+
+        let bad = store.add_file("bad.bin", &pattern(300_000, 1));
+        let bad_save = store.head();
+        store.add_file("good.bin", &pattern(300_000, 2));
+        flip(&store.save_path(&bad_save), 100_000);
+
+        let base = store.base();
+        let mut replaced = false;
+        let verified = verify_with(&base, state.path(), PASSPHRASE, &mut |_, _| {
+            if !replaced {
+                replaced = true;
+                // Simulate a concurrent mount replacing `bad.bin` while `verify` scans.
+                store.replace(bad, &pattern(300_000, 9));
+            }
+        })
+        .unwrap();
+        assert!(replaced);
+        assert!(verified.damaged.is_empty());
+        assert!(verified.files.is_empty());
+        assert!(!verified.index);
+        let persisted = DataCheck::open(state.path(), &test_key().store_id, &base).unwrap();
+        assert!(persisted.damaged().is_empty());
     }
 }

@@ -122,7 +122,7 @@ impl DataCheck {
                 });
                 changed = true;
             }
-            self.record.next = Some(save.number + 1);
+            self.record.next = Some(save.number.saturating_add(1));
             unrecorded += saves.plain_len(save).unwrap_or(0).max(FILE_COST as u64);
             if changed || unrecorded >= RECORD_EVERY {
                 self.write()?;
@@ -141,6 +141,37 @@ impl DataCheck {
         self.record.finished = Some(now());
         self.write()?;
         Ok(true)
+    }
+
+    /// Drops recorded damage for save files that `usage` no longer needs,
+    /// writing the updated record if anything changed.
+    pub(crate) fn retain_used(&mut self, usage: &super::graph::Usage) -> io::Result<()> {
+        let before = self.record.damaged.len();
+        self.record.damaged.retain(|damaged| {
+            SaveId::parse(&damaged.save).is_some_and(|save| usage.get(&save).is_some())
+        });
+        if self.record.damaged.len() != before {
+            self.write()?;
+        }
+        Ok(())
+    }
+
+    /// Records or replaces the damage entry for `save` and persists the record.
+    pub(crate) fn record_damage(
+        &mut self,
+        save: &SaveId,
+        pages: Vec<u64>,
+        problem: String,
+    ) -> io::Result<()> {
+        let name = save.file_name();
+        self.record.damaged.retain(|damaged| damaged.save != name);
+        crate::telemetry::counter("store.damaged_saves", 1);
+        self.record.damaged.push(DamagedSave {
+            save: name,
+            pages,
+            problem,
+        });
+        self.write()
     }
 
     fn write(&mut self) -> io::Result<()> {
@@ -273,14 +304,35 @@ pub(crate) fn affected(
     let record = pages
         .get(&saved.save)
         .is_some_and(|(pages, _)| pages.is_empty() || pages.iter().any(|page| *page >= record));
-    affected.index = found || record || readable.is_err();
+    let missing_or_short = state.usage.saves().into_iter().any(|save| {
+        let used = state.usage.get(&save).unwrap_or_default();
+        !saves.plain_len(&save).is_ok_and(|len| len >= used.end)
+            || pages
+                .get(&save)
+                .is_some_and(|(pages, len)| pages.is_empty() || used.end > *len)
+    });
+    affected.index = found || record || readable.is_err() || missing_or_short;
     for (inode, entry) in index.iter() {
         let mut found = false;
-        let readable = content::visit(saves, &entry.content, entry.size, &mut |reference| {
-            found |= is_damaged(&reference);
-            Ok(())
-        });
-        if found || readable.is_err() {
+        let mut tree_damaged = false;
+        let readable = content::visit_levels(
+            saves,
+            &entry.content,
+            entry.size,
+            &mut |reference, level| {
+                if is_damaged(&reference) {
+                    found = true;
+                    if level > 0 {
+                        tree_damaged = true;
+                    }
+                }
+                Ok(())
+            },
+        );
+        if tree_damaged || readable.is_err() {
+            affected.index = true;
+        }
+        if found || tree_damaged || readable.is_err() {
             affected.files.push(path_of(index, inode));
         }
     }

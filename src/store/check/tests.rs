@@ -90,8 +90,40 @@ fn missing_and_shortened_files_are_damage_too() {
     fs::write(store.save_path(&b), &bytes[..SEALED_PAGE_LEN]).unwrap();
     let (record, affected) = check(&store);
     assert_eq!(files(&affected), ["a", "b"]);
+    assert!(affected.index);
     assert!(record.damaged()[0].problem.contains("missing"));
     assert_eq!(record.damaged()[1].pages, [0]);
+    assert!(store.mount().is_err());
+}
+
+#[test]
+fn damaged_file_tree_node_marks_drive_unmountable() {
+    let mut store = TestStore::new("check-tree-node");
+    let big = store.add_file("big", &pattern(CHUNK_SIZE + 100, 1));
+    let big_save = store.head();
+    // Move the live index page and head record to a newer save so `big_save`
+    // only holds `big`'s chunks and its level-1 TreeNode.
+    store.add_file("other", b"small");
+    let (levels, tree_ref) = store.index.get(big).unwrap().content.object().unwrap();
+    assert_eq!(levels, 1);
+    assert_eq!(tree_ref.save, big_save);
+    let tree_page = (tree_ref.offset as usize) / PAGE_LEN;
+
+    damage(&store, &tree_ref.save, tree_page);
+
+    // Warm cache: `read_tree` still returns the cached node, so `visit_levels`
+    // must classify the damaged level-1 node as unmountable.
+    let (_, warm_affected) = check(&store);
+    assert!(warm_affected.index);
+    assert_eq!(files(&warm_affected), ["big"]);
+
+    // Cold cache: `read_tree` fails decrypting the TreeNode directly.
+    store.store.saves().drop_caches();
+    let (_, cold_affected) = check(&store);
+    assert!(cold_affected.index);
+    assert_eq!(files(&cold_affected), ["big"]);
+
+    assert!(store.mount().is_err());
 }
 
 /// A saved name of a file outside the store would betray it.

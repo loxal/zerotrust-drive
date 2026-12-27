@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::fs::FsInner;
 use crate::store::check::{Affected, DataCheck, affected};
+use crate::store::{SaveId, Store};
 use crate::telemetry::{self, Field, Level};
 
 /// How the check stays out of the way.
@@ -107,6 +108,15 @@ fn warn(message: &str) {
     eprintln!("zerotrust-drive: warning: {message}");
 }
 
+fn mounted_head(inner: &FsInner) -> Option<SaveId> {
+    inner
+        .saved
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .map(|saved| saved.save)
+}
+
 fn check_repeatedly(
     inner: &FsInner,
     state_dir: &Path,
@@ -120,15 +130,42 @@ fn check_repeatedly(
         wait = pace.look_every;
         let mut check = DataCheck::open(state_dir, &inner.key.store_id, &inner.base_path)?;
         if check.is_due(now()) {
-            // This also finds damage in the parts that only a mount reads.
-            let used = match inner.store.load() {
-                Ok(state) => state.map_or_else(Vec::new, |state| state.usage.saves()),
+            // Use a fresh uncached Store so warm caches in `inner.saves()`
+            // cannot mask on-disk metadata corruption.
+            let fresh = match Store::open(&inner.base_path, &inner.key) {
+                Ok(fresh) => fresh,
                 Err(error) => {
+                    if check.damaged().is_empty()
+                        && let Some(head) = mounted_head(inner)
+                    {
+                        let _ = check.record_damage(&head, Vec::new(), error.to_string());
+                    }
                     unmountable(store, &error.to_string());
                     return Ok(());
                 }
             };
-            check.run(inner.saves(), &used, now, &mut |bytes| {
+            // This also finds damage in the parts that only a mount reads.
+            let used = match fresh.load() {
+                Ok(state) => state.map_or_else(Vec::new, |state| state.usage.saves()),
+                Err(error) => {
+                    if let Ok(listing) = fresh.saves().list() {
+                        check.start_over();
+                        let _ = check.run(fresh.saves(), &listing.saves, now, &mut |bytes| {
+                            stop.wait(Duration::from_secs_f64(
+                                bytes as f64 / pace.bytes_per_second,
+                            ))
+                        });
+                    }
+                    if check.damaged().is_empty()
+                        && let Some(head) = mounted_head(inner)
+                    {
+                        let _ = check.record_damage(&head, Vec::new(), error.to_string());
+                    }
+                    unmountable(store, &error.to_string());
+                    return Ok(());
+                }
+            };
+            check.run(fresh.saves(), &used, now, &mut |bytes| {
                 stop.wait(Duration::from_secs_f64(
                     bytes as f64 / pace.bytes_per_second,
                 ))
@@ -136,11 +173,28 @@ fn check_repeatedly(
         }
         if check.damaged() != reported {
             reported = check.damaged().to_vec();
-            let Some(state) = inner.store.load()? else {
-                continue;
+            let fresh = match Store::open(&inner.base_path, &inner.key) {
+                Ok(fresh) => fresh,
+                Err(error) => {
+                    unmountable(store, &error.to_string());
+                    return Ok(());
+                }
             };
-            let affected = affected(inner.saves(), &state, &reported)?;
-            report(store, &affected);
+            let state = match fresh.load() {
+                Ok(Some(state)) => state,
+                Ok(None) => continue,
+                Err(error) => {
+                    unmountable(store, &error.to_string());
+                    return Ok(());
+                }
+            };
+            match affected(fresh.saves(), &state, &reported) {
+                Ok(affected) => report(store, &affected),
+                Err(error) => {
+                    unmountable(store, &error.to_string());
+                    return Ok(());
+                }
+            }
         }
     }
     Ok(())
@@ -276,5 +330,121 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10));
         assert_eq!(record(&dir, &zfs).health().checked_at, None);
         assert!(record(&dir, &zfs).is_due(now()));
+    }
+
+    fn run_check_until_exit(zfs: &ZeroTrustFs, state_dir: &Path) -> std::io::Result<()> {
+        let stop = Arc::new(Stop::default());
+        let inner = Arc::clone(&zfs.inner);
+        let state = state_dir.to_path_buf();
+        let store = zfs.inner.base_path.clone();
+        let stop_thread = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            check_repeatedly(&inner, &state, &store, FAST, &stop_thread)
+        });
+        let started = Instant::now();
+        while !handle.is_finished() {
+            if started.elapsed() >= Duration::from_secs(10) {
+                *stop.stopped.lock().unwrap() = true;
+                stop.wake.notify_all();
+                let _ = handle.join();
+                panic!("check_repeatedly did not exit after unmountable damage");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        handle.join().unwrap()
+    }
+
+    fn save_paths(dir: &TestDir) -> Vec<PathBuf> {
+        let saves = dir.path().join("store/_zdrive-v4/saves");
+        let mut paths: Vec<_> = std::fs::read_dir(&saves)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn corrupted_index_or_record_page_is_recorded_despite_warm_caches() {
+        let dir = TestDir::new("background-check-corrupt-record");
+        let zfs = mount(&dir);
+        zfs.add_test_file("file", &[7; 100_000]);
+        // Warm `inner.saves()` page/tree caches so only an uncached reload sees disk corruption.
+        assert!(zfs.inner.store.load().unwrap().is_some());
+
+        let head = save_paths(&dir).pop().unwrap();
+        let mut bytes = std::fs::read(&head).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&head, bytes).unwrap();
+
+        run_check_until_exit(&zfs, &dir.path().join("state")).unwrap();
+
+        let rec = record(&dir, &zfs);
+        assert_eq!(rec.damaged().len(), 1);
+        assert_eq!(
+            rec.damaged()[0].save,
+            head.file_name().unwrap().to_str().unwrap()
+        );
+        assert!(!rec.damaged()[0].pages.is_empty());
+    }
+
+    #[test]
+    fn deleted_needed_save_is_recorded_and_completes_as_unmountable() {
+        let dir = TestDir::new("background-check-deleted-save");
+        let zfs = mount(&dir);
+        zfs.add_test_file("first", &[7; 100_000]);
+        let first = save_paths(&dir).pop().unwrap();
+        zfs.add_test_file("second", &[8; 100_000]);
+        let head = save_paths(&dir).pop().unwrap();
+        assert_ne!(first, head);
+        std::fs::remove_file(&first).unwrap();
+
+        run_check_until_exit(&zfs, &dir.path().join("state")).unwrap();
+
+        let rec = record(&dir, &zfs);
+        assert_eq!(rec.damaged().len(), 1);
+        assert_eq!(
+            rec.damaged()[0].save,
+            head.file_name().unwrap().to_str().unwrap()
+        );
+        assert!(rec.damaged()[0].pages.is_empty());
+        assert!(
+            rec.damaged()[0].problem.contains("missing"),
+            "{:?}",
+            rec.damaged()[0]
+        );
+    }
+
+    #[test]
+    fn post_scan_reload_failure_reports_unmountable_without_returning_err() {
+        let dir = TestDir::new("background-check-post-scan-err");
+        let zfs = mount(&dir);
+        zfs.add_test_file("first", &[7; 100_000]);
+        let first = save_paths(&dir).pop().unwrap();
+        zfs.add_test_file("second", &[8; 100_000]);
+        let head = save_paths(&dir).pop().unwrap();
+        assert_ne!(first, head);
+        assert!(zfs.inner.store.load().unwrap().is_some());
+
+        // Flip a data byte in `first` and finish a DataCheck so `is_due(now())` is false
+        // while `check.damaged()` is non-empty, exercising the `check.damaged() != reported` path.
+        let mut first_bytes = std::fs::read(&first).unwrap();
+        first_bytes[1_000] ^= 1;
+        std::fs::write(&first, first_bytes).unwrap();
+        let mut rec = record(&dir, &zfs);
+        let used = zfs.inner.store.load().unwrap().unwrap().usage.saves();
+        assert!(
+            rec.run(zfs.inner.saves(), &used, now, &mut |_| true)
+                .unwrap()
+        );
+        assert!(!rec.is_due(now()));
+        assert_eq!(rec.damaged().len(), 1);
+
+        // Now corrupt the head save's record page while `inner.saves()` still has it cached.
+        let mut head_bytes = std::fs::read(&head).unwrap();
+        *head_bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&head, head_bytes).unwrap();
+
+        run_check_until_exit(&zfs, &dir.path().join("state")).unwrap();
     }
 }

@@ -316,6 +316,51 @@ fn objects_in_the_wrong_place_are_refused() {
 }
 
 #[test]
+fn visit_rejects_chunk_end_arithmetic_overflow() {
+    let store = Contents::new("content-visit-overflow");
+    let build_level6 = |chunk: u64, leaf_len: u32| -> FileContent {
+        let mut child = some_reference(leaf_len);
+        for level in 1..=6 {
+            let slot = digit(chunk, level);
+            let node = store.node(level, vec![Slot { slot, child }]);
+            child = node.object().unwrap().1;
+        }
+        FileContent::Stored {
+            levels: 6,
+            reference: child,
+        }
+    };
+
+    let max_chunk = (u64::MAX - 1) / CHUNK;
+    let exact_fit = build_level6(max_chunk, CHUNK_SIZE as u32 - 1);
+    let mut seen_levels = Vec::new();
+    visit_levels(&store.saves, &exact_fit, u64::MAX, &mut |_, level| {
+        seen_levels.push(level);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(seen_levels, [6, 5, 4, 3, 2, 1, 0]);
+
+    // chunk * CHUNK + CHUNK_SIZE == 2^64 overflows u64 addition.
+    let add_overflow = build_level6(max_chunk, CHUNK_SIZE as u32);
+    let error = visit(&store.saves, &add_overflow, u64::MAX, &mut |_| Ok(())).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(
+        error.to_string().contains("reaches beyond the end of file"),
+        "{error}"
+    );
+
+    // Top slot 64 gives chunk = 64 * 2^40, so chunk * CHUNK == 2^68 overflows u64 multiplication.
+    let mul_overflow = build_level6(64 * span(5), 1);
+    let error = visit(&store.saves, &mul_overflow, u64::MAX, &mut |_| Ok(())).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(
+        error.to_string().contains("reaches beyond the end of file"),
+        "{error}"
+    );
+}
+
+#[test]
 fn a_batch_writes_every_chunk_and_node_once() {
     let store = Contents::new("content-batch");
     let size = 15 * CHUNK + 300;

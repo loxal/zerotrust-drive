@@ -175,3 +175,69 @@ fn an_interruption_anywhere_loses_nothing() {
         assert_eq!(run(&mut store, COPY_PER_SAVE).files, 0, "step {step}");
     }
 }
+
+#[test]
+fn damaged_mostly_live_and_head_saves_are_planned_and_quarantined() {
+    use std::collections::BTreeMap;
+
+    use super::super::content::{ChunkUpdate, FileContent, write_chunks};
+    use super::super::testing::file_entry;
+
+    let mut store = TestStore::new("compact-damaged-plan");
+    let dead = store
+        .index
+        .create(file_entry("dead", &FileContent::Zeros, 1024 * KIB as u64));
+    let live = store.index.create(file_entry(
+        "live",
+        &FileContent::Zeros,
+        3 * 1024 * KIB as u64,
+    ));
+    let dead_bytes = pattern(1024 * KIB, 1);
+    let live_bytes = pattern(3 * 1024 * KIB, 2);
+    let mut saved = None;
+    let mut writer = store.store.begin(None).unwrap();
+    let mut contents = BTreeMap::new();
+    for (inode, bytes) in [(dead, dead_bytes.as_slice()), (live, live_bytes.as_slice())] {
+        let content = write_chunks(
+            &mut writer,
+            &FileContent::Zeros,
+            0,
+            bytes.len() as u64,
+            None,
+            [ChunkUpdate { chunk: 0, bytes }],
+        )
+        .unwrap();
+        contents.insert(inode, content);
+    }
+    store
+        .store
+        .commit(writer, &mut saved, &store.index, &contents)
+        .unwrap();
+    store.index.committed(contents);
+    let save1 = saved.unwrap().save;
+    store.note.write(&save1);
+    store.mount().unwrap();
+
+    // Remove `dead` so `save1` is ~75% live (above the 50% threshold for `Plan::new`).
+    store.index.remove(dead);
+    let save2 = store.save();
+    assert_eq!(Plan::new(&store.store, store.state()).unwrap().files, 0);
+
+    // Explicitly marking `save1` (75% live) and `save2` (head save) as damaged
+    // forces both to be relocated and quarantined.
+    let damaged = HashSet::from([save1, save2]);
+    let plan = Plan::with_damaged(&store.store, store.state(), &damaged).unwrap();
+    assert_eq!(plan.files, 2);
+    assert!(plan.copied >= 3 * 1024 * KIB as u64);
+
+    let files = store.files();
+    let state = store.state.take().unwrap();
+    let compacted = compact(&store.store, state, &plan, &store.note).unwrap();
+    assert!(compacted.usage.get(&save1).is_none());
+    assert!(compacted.usage.get(&save2).is_none());
+    store.mount().unwrap();
+    assert_eq!(store.files(), files);
+    let quarantined = quarantine(&store);
+    assert!(quarantined.contains(&save1.file_name()));
+    assert!(quarantined.contains(&save2.file_name()));
+}
