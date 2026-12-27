@@ -1,16 +1,18 @@
 <!-- SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com> -->
 
-* Before 0.31.0 becomes the Latest release: run the live Google Drive tests with store format 4
+* Live Google Drive validation for store format 4 (still open as 0.31.0 is promoted to Latest at
+  the operator's request; needs one Google sign-in): run the live Google Drive tests
   (`src/remote/live_tests.rs` and the live mount test in `src/remote/mount_tests.rs`), a passphrase
   change seen by a second computer, an upgraded store pushed to a new folder, and 0.27.0 and 0.28.0
-  against such a folder, which they must refuse. They need one Google sign-in.
-* Before 0.31.0 becomes the Latest release: mount on macOS 27 with macFUSE 5.5.0 and its FSKit
-  module enabled. The test Mac had 5.4.0, so only the refusal was tested. Check a write and read
-  back, an unmount with an open file by signal and by `umount`, a killed drive restarted as a
-  service, and a first mount while the module is disabled.
-* When 0.31.0 becomes the Latest release: change the product page in Lifub
-  (`sites/www/zerotrust-drive.html` and its contract test) to describe only 0.31. Until then it
-  recommends 0.27.0 and has a separate section for the prerelease.
+  against such a folder, which they must refuse.
+* Real macOS 27 mount with macFUSE 5.5.0 and its FSKit module enabled (still open as 0.31.0 is
+  promoted to Latest at the operator's request; the test Mac had 5.4.0, so only the refusal has
+  been tested locally): once macFUSE 5.5.0 is installed, check a write and read back, an unmount
+  with an open file by signal and by `umount`, a killed drive restarted as a service, and a first
+  mount while the module is disabled.
+* After 0.31.0 is published as the Latest release: update the product page in Lifub
+  (`sites/www/zerotrust-drive.html` and its contract test) to describe 0.31 as the Latest release
+  instead of recommending 0.27.0 with a separate prerelease section.
 * Google brand verification of the bundled "ZeroTrust Drive" OAuth client: unverified, the consent
   screen may show a generic name and the privacy link stays hidden. Needs a domain-verified
   homepage and privacy page (github.com cannot be verified by us). Since 0.19.0 a mirror requests
