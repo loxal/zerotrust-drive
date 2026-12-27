@@ -78,6 +78,23 @@ fn lease_states(env: &Env) -> Vec<String> {
         .collect()
 }
 
+fn lease_heartbeats(env: &Env) -> Vec<u64> {
+    env.fake
+        .files()
+        .into_iter()
+        .filter_map(|file| file.app_properties.get("heartbeat")?.parse::<u64>().ok())
+        .collect()
+}
+
+fn remote_max_number(env: &Env) -> Option<u64> {
+    env.fake
+        .files()
+        .into_iter()
+        .filter(|file| file.name.ends_with(".zr"))
+        .filter_map(|file| file.name.split('-').next()?.parse::<u64>().ok())
+        .max()
+}
+
 fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + LIMIT;
     while !condition() {
@@ -129,6 +146,7 @@ fn a_burst_of_commits_becomes_one_push() {
     let later = Instant::now() + Duration::from_secs(3600);
     let mut plan = Plan {
         pending: false,
+        has_layout: true,
         retry_at: None,
         delay: FAST.first_retry,
         failing: false,
@@ -151,6 +169,61 @@ fn a_burst_of_commits_becomes_one_push() {
     shared.mark_dirty();
     shared.lock().stop = true;
     assert!(matches!(next_event(&shared, &mut plan), Event::Stop));
+}
+
+#[test]
+fn next_event_prioritizes_lease_heartbeat_only_when_layout_exists_and_healthy() {
+    let shared = Shared::default();
+    let now = Instant::now();
+    let past = now - Duration::from_millis(50);
+    let later = now + Duration::from_secs(3600);
+
+    // Due heartbeat preempts pending continuous pushes when layout exists and healthy.
+    let mut plan = Plan {
+        pending: true,
+        has_layout: true,
+        retry_at: None,
+        delay: FAST.first_retry,
+        failing: false,
+        next_watch: later,
+        next_beat: past,
+        synced: Some(1),
+    };
+    assert!(matches!(next_event(&shared, &mut plan), Event::Beat));
+    assert!(
+        plan.pending,
+        "preempting for Beat must not drop pending push"
+    );
+
+    // Without a remote layout yet, Push runs first so initial layout creation proceeds.
+    plan.has_layout = false;
+    assert!(matches!(next_event(&shared, &mut plan), Event::Push));
+
+    // When idle without a layout and next_beat <= now, plan_next waits until
+    // next_watch rather than busy-spinning on a stale next_beat.
+    plan.pending = false;
+    assert!(matches!(plan_next(&plan, now), Ready::Wait(until) if until == later));
+    let soon = Instant::now() + Duration::from_millis(25);
+    plan.next_watch = soon;
+    assert!(matches!(next_event(&shared, &mut plan), Event::Watch));
+
+    // While backing off from a failing push, stale next_beat neither fires Beat
+    // nor collapses the retry sleep into a busy-spin.
+    let retry_at = now + Duration::from_secs(30);
+    plan.has_layout = true;
+    plan.failing = true;
+    plan.pending = true;
+    plan.retry_at = Some(retry_at);
+    plan.next_watch = later;
+    assert!(matches!(plan_next(&plan, now), Ready::Wait(until) if until == retry_at));
+
+    // When healthy with a layout and future next_beat < next_watch, waits for next_beat.
+    let next_beat = now + Duration::from_secs(10);
+    plan.failing = false;
+    plan.pending = false;
+    plan.retry_at = None;
+    plan.next_beat = next_beat;
+    assert!(matches!(plan_next(&plan, now), Ready::Wait(until) if until == next_beat));
 }
 
 #[test]
@@ -930,4 +1003,180 @@ fn a_refused_key_exchange_stops_the_sync_of_a_mounted_drive_but_not_its_writes()
         Outcome::Failed(refusal_text("HandshakeFailure", "test"))
     );
     assert_eq!(server.connections(), connections);
+}
+
+#[test]
+fn continuous_writes_still_renew_the_writer_lease() {
+    let env = Env::new();
+    let store = Store::origin("mount-continuous-lease");
+    env.push(&store).unwrap();
+    let ztfs = mount(&store);
+    let mut replicator = prepared(&env, &store)
+        .start_with(ztfs.inner.clone(), FAST)
+        .unwrap();
+    wait_until("the initial lease", || lease_states(&env) == ["active"]);
+
+    let before_patches = env.fake.count(Op::Patch);
+    let before_beat = lease_heartbeats(&env)[0];
+    let before_remote = remote_max_number(&env).unwrap_or(0);
+
+    // Delay each Drive request slightly so every push takes longer than the
+    // write interval below, keeping `signal.dirty` continuously set.
+    env.fake.set_delay(Some(Duration::from_millis(12)));
+    let started = Instant::now();
+    let min_window = FAST.heartbeat * 3;
+    let mut seq = 1u8;
+    while started.elapsed() < min_window
+        || env.fake.count(Op::Patch) < before_patches + 2
+        || lease_heartbeats(&env).first().copied().unwrap_or(0) <= before_beat
+        || remote_max_number(&env).unwrap_or(0) <= before_remote + 1
+    {
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "lease renewal starved under continuous writes: patches={}->{}, beat={}->{:?}, remote={}->{:?}",
+            before_patches,
+            env.fake.count(Op::Patch),
+            before_beat,
+            lease_heartbeats(&env),
+            before_remote,
+            remote_max_number(&env),
+        );
+        seq = seq.wrapping_add(1);
+        edit(&ztfs, &content(seq, 200));
+        std::thread::sleep(Duration::from_millis(8));
+    }
+
+    env.fake.set_delay(None);
+    let last = local_number(&store);
+    assert_eq!(replicator.finish(LIMIT), Outcome::Synced(last));
+    assert_eq!(lease_states(&env), ["released"]);
+}
+
+#[test]
+fn fresh_remote_acquires_lease_immediately_after_layout_creation() {
+    let env = Env::new();
+    let store = Store::origin("mount-fresh-lease");
+    let ztfs = mount(&store);
+    let slow_beat = Timing {
+        heartbeat: Duration::from_secs(30),
+        ..FAST
+    };
+    env.fake.set_delay(Some(Duration::from_millis(10)));
+    let started = Instant::now();
+    let mut replicator = prepared(&env, &store)
+        .start_with(ztfs.inner.clone(), slow_beat)
+        .unwrap();
+
+    // Keep writing while the initial layout is created: the replica must
+    // acquire its lease immediately once the layout exists instead of waiting
+    // 30 s or being starved by incoming commits.
+    let mut seq = 1u8;
+    while lease_states(&env) != ["active"] {
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "fresh remote did not acquire lease promptly after layout creation (elapsed {:?})",
+            started.elapsed()
+        );
+        seq = seq.wrapping_add(1);
+        edit(&ztfs, &content(seq, 200));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    env.fake.set_delay(None);
+    let last = local_number(&store);
+    assert_eq!(replicator.finish(LIMIT), Outcome::Synced(last));
+    assert_eq!(lease_states(&env), ["released"]);
+}
+
+#[test]
+fn stalled_lease_release_does_not_fail_an_already_synced_unmount() {
+    let env = Env::new();
+    let store = Store::origin("mount-stalled-release");
+    let ztfs = mount(&store);
+    let quiet_idle = Timing {
+        watch: Duration::from_secs(60),
+        heartbeat: Duration::from_secs(60),
+        ..FAST
+    };
+    let mut replicator = prepared(&env, &store)
+        .start_with(ztfs.inner.clone(), quiet_idle)
+        .unwrap();
+    let first = local_number(&store);
+    // On a fresh remote, the initial push completes before the first lease is
+    // created; once the lease is active, the replica is synced and idle.
+    wait_until("the initial upload", || remote_has(&env, first));
+    wait_until("the active lease", || lease_states(&env) == ["active"]);
+
+    // Stall the lease-release Patch well past the unmount limit.
+    env.fake.set_delay(Some(Duration::from_secs(5)));
+    let started = Instant::now();
+    let outcome = replicator.finish(Duration::from_millis(300));
+    let elapsed = started.elapsed();
+    env.fake.set_delay(None);
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "finish() stalled for {elapsed:?} waiting on best-effort lease release"
+    );
+    assert_eq!(outcome, Outcome::Synced(first));
+    assert_eq!(replicator.report(&outcome), 0);
+    assert!(
+        env.fake.count(Op::Patch) >= 1,
+        "expected Worker::release to attempt lease release before hitting its budget"
+    );
+}
+
+#[test]
+fn stalled_final_push_aborts_at_deadline_and_releases_lease() {
+    let env = Env::new();
+    let store = Store::origin("mount-stalled-final-push");
+    let ztfs = mount(&store);
+    let quiet_backoff = Timing {
+        watch: Duration::from_secs(60),
+        first_retry: Duration::from_secs(60),
+        max_retry: Duration::from_secs(60),
+        max_final_retry: Duration::from_millis(40),
+        heartbeat: Duration::from_secs(60),
+    };
+    let mut replicator = prepared(&env, &store)
+        .start_with(ztfs.inner.clone(), quiet_backoff)
+        .unwrap();
+    let first = local_number(&store);
+    wait_until("the initial upload", || remote_has(&env, first));
+    wait_until("the active lease", || lease_states(&env) == ["active"]);
+
+    // Queue an unpushed save while offline so the mounted push backs off
+    // cleanly and the stalled upload happens inside Worker::finish.
+    let before_lists = env.fake.count(Op::List);
+    env.fake.set_offline(true);
+    edit(&ztfs, &content(9, 200));
+    wait_until("failed push backoff", || {
+        env.fake.count(Op::List) >= before_lists + 3 * PUSH_ATTEMPTS as usize
+    });
+    std::thread::sleep(Duration::from_millis(25));
+    env.fake.set_offline(false);
+
+    // Stall upload/create requests while keeping lease-release Patch fast.
+    for _ in 0..8 {
+        env.fake
+            .fault(Op::Multipart, Fault::Delay(Duration::from_secs(5)));
+    }
+    let started = Instant::now();
+    let outcome = replicator.finish(Duration::from_millis(600));
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "finish() stalled for {elapsed:?} on stalled final upload"
+    );
+    assert!(
+        matches!(&outcome, Outcome::Unfinished(reason) if reason.contains("within")),
+        "{outcome:?}"
+    );
+    assert_eq!(replicator.report(&outcome), EXIT_UNSYNCED);
+    assert_eq!(
+        lease_states(&env),
+        ["released"],
+        "expected stalled final push to abort at push_deadline and release its lease cleanly"
+    );
 }

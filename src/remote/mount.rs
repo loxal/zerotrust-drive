@@ -39,6 +39,8 @@ use super::sync::{self, LocalStore, PushReport, Relation, Remote, Watch};
 pub(crate) const EXIT_UNSYNCED: i32 = 75;
 /// How long an unmount waits for the final push.
 pub(crate) const FINAL_WAIT: Duration = Duration::from_secs(600);
+/// Maximum share of the unmount wait reserved for best-effort lease release.
+const RELEASE_SLICE: Duration = Duration::from_secs(5);
 /// When the unmount starts saying that it waits for the upload.
 const QUIET_WAIT: Duration = Duration::from_secs(2);
 /// Retry budget and shared wall-clock deadline for catching up an existing
@@ -468,6 +470,12 @@ struct Signal {
     abandoned: bool,
     /// The final push uploaded a new save.
     uploaded: bool,
+    /// The worker stopped the final push at its deadline.
+    timed_out: bool,
+    /// Wall-clock deadline of `Replicator::finish`, shared with the worker.
+    final_deadline: Option<Instant>,
+    /// Configured wait passed to `Replicator::finish`.
+    final_limit: Option<Duration>,
     outcome: Option<Outcome>,
 }
 
@@ -504,17 +512,25 @@ impl Replicator {
             record_final_push(&Outcome::ReadOnly, false, false, Duration::ZERO);
             return Outcome::ReadOnly;
         };
-        self.shared.lock().stop = true;
+        let started = Instant::now();
+        let deadline = started + limit;
+        {
+            let mut signal = self.shared.lock();
+            signal.stop = true;
+            signal.final_deadline = Some(deadline);
+            signal.final_limit = Some(limit);
+        }
         self.shared.wake.notify_all();
         let abandon = Arc::clone(&self.shared);
         crate::shutdown::finishing(Box::new(move || abandon.abandon()));
-        let started = Instant::now();
-        let deadline = started + limit;
         let mut announced = false;
         let mut timed_out = false;
+        let mut worker_finished = false;
         let mut signal = self.shared.lock();
         let outcome = loop {
             if let Some(outcome) = signal.outcome.clone() {
+                worker_finished = true;
+                timed_out |= signal.timed_out;
                 break outcome;
             }
             if signal.abandoned {
@@ -559,7 +575,7 @@ impl Replicator {
         let uploaded = signal.uploaded;
         drop(signal);
         crate::shutdown::session_ended();
-        let outcome = if !matches!(outcome, Outcome::Unfinished(_)) && thread.join().is_err() {
+        let outcome = if worker_finished && thread.join().is_err() {
             Outcome::Failed("the replicator thread panicked".to_string())
         } else {
             outcome
@@ -622,6 +638,8 @@ enum Step {
 struct Plan {
     /// A local save may be newer than the remote head.
     pending: bool,
+    /// The remote layout is known locally, so a writer lease can be maintained.
+    has_layout: bool,
     retry_at: Option<Instant>,
     delay: Duration,
     failing: bool,
@@ -667,7 +685,7 @@ impl Worker {
 
     fn run(mut self, shared: &Shared) {
         let outcome = self.serve(shared);
-        self.release();
+        self.release(shared);
         shared.lock().outcome = Some(outcome);
         shared.wake.notify_all();
     }
@@ -706,6 +724,7 @@ impl Worker {
         let now = Instant::now();
         let mut plan = Plan {
             pending: true,
+            has_layout: self.state.record.layout.is_some(),
             retry_at: None,
             delay: self.timing.first_retry,
             failing: false,
@@ -736,6 +755,10 @@ impl Worker {
                             plan.delay = self.timing.first_retry;
                             plan.failing = false;
                             plan.next_watch = Instant::now() + self.timing.watch;
+                            plan.has_layout = self.state.record.layout.is_some();
+                            if plan.has_layout && !self.leased {
+                                plan.next_beat = Instant::now();
+                            }
                         }
                         Err(error) => match self.classify(error, false) {
                             Step::Halt(outcome) => return self.halt(outcome),
@@ -764,6 +787,10 @@ impl Worker {
                     record_step("replicator.watch", "watch", started, watched.is_ok());
                     if let Ok(watch) = &watched {
                         self.note_key(watch.key);
+                        plan.has_layout = self.state.record.layout.is_some();
+                        if plan.has_layout && !self.leased {
+                            plan.next_beat = Instant::now();
+                        }
                     }
                     match watched {
                         Ok(watch) => match watch.relation {
@@ -802,6 +829,15 @@ impl Worker {
         }
     }
 
+    fn unfinished_timeout(shared: &Shared, limit: Option<Duration>) -> Outcome {
+        shared.lock().timed_out = true;
+        let limit = limit.unwrap_or(FINAL_WAIT);
+        Outcome::Unfinished(format!(
+            "the upload did not finish within {} s",
+            limit.as_secs()
+        ))
+    }
+
     /// Pushes until the remote holds the final save, retrying
     /// transient failures until the unmount stops waiting.
     fn finish(&mut self, shared: &Shared, plan: &Plan) -> Outcome {
@@ -810,9 +846,29 @@ impl Worker {
         {
             return Outcome::Synced(number);
         }
+        let (final_deadline, final_limit) = {
+            let signal = shared.lock();
+            (signal.final_deadline, signal.final_limit)
+        };
+        let push_deadline = final_deadline.map(|deadline| {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let reserve = RELEASE_SLICE.min(remaining / 4);
+            deadline - reserve
+        });
+        if let Some(push_deadline) = push_deadline {
+            self.provider.set_deadline(Some(push_deadline));
+        }
         let mut delay = self.timing.first_retry.min(self.timing.max_final_retry);
         let mut reported = false;
         loop {
+            if shared.lock().abandoned {
+                return Outcome::Unfinished("the upload was interrupted".to_string());
+            }
+            if let Some(push_deadline) = push_deadline
+                && Instant::now() >= push_deadline
+            {
+                return Self::unfinished_timeout(shared, final_limit);
+            }
             let started = Instant::now();
             let pushed = self.sync(sync::push);
             record_step("replicator.final", "final", started, pushed.is_ok());
@@ -831,6 +887,19 @@ impl Worker {
             if let Ok(Some(number)) = self.sync(|_, local, state| sync::synced_head(local, state)) {
                 return Outcome::Synced(number);
             }
+            if shared.lock().abandoned {
+                return Outcome::Unfinished("the upload was interrupted".to_string());
+            }
+            let wait = match push_deadline {
+                Some(push_deadline) => {
+                    let remaining = push_deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Self::unfinished_timeout(shared, final_limit);
+                    }
+                    delay.min(remaining)
+                }
+                None => delay,
+            };
             if !reported {
                 reported = true;
                 note(
@@ -841,10 +910,10 @@ impl Worker {
             let signal = shared.lock();
             let (signal, _) = shared
                 .wake
-                .wait_timeout_while(signal, delay, |signal| !signal.abandoned)
+                .wait_timeout_while(signal, wait, |signal| !signal.abandoned)
                 .unwrap_or_else(PoisonError::into_inner);
             if signal.abandoned {
-                return Outcome::Unfinished(error.to_string());
+                return Outcome::Unfinished("the upload was interrupted".to_string());
             }
             drop(signal);
             delay = (delay * 2).min(self.timing.max_final_retry);
@@ -997,16 +1066,63 @@ impl Worker {
         renewed
     }
 
-    fn release(&mut self) {
+    fn release(&mut self, shared: &Shared) {
         if !self.leased {
             return;
         }
-        if let Some(record) = &self.state.record.lease
-            && let Err(error) = lease::release(&self.provider, record, lease::unix_now())
-        {
+        let Some(record) = &self.state.record.lease else {
+            return;
+        };
+        let (abandoned, final_deadline) = {
+            let signal = shared.lock();
+            (signal.abandoned, signal.final_deadline)
+        };
+        if abandoned {
+            return;
+        }
+        if let Some(deadline) = final_deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+            let budget = RELEASE_SLICE
+                .min(remaining / 2)
+                .max(Duration::from_millis(1))
+                .min(remaining);
+            self.provider.set_deadline(Some(Instant::now() + budget));
+        }
+        if let Err(error) = lease::release(&self.provider, record, lease::unix_now()) {
             note(&self.name, &format!("cannot release the lease: {error}"));
         }
     }
+}
+
+enum Ready {
+    Event(Event),
+    Wait(Instant),
+}
+
+fn plan_next(plan: &Plan, now: Instant) -> Ready {
+    let beat_enabled = plan.has_layout && !plan.failing;
+    if beat_enabled && plan.next_beat <= now {
+        return Ready::Event(Event::Beat);
+    }
+    let mut until = if plan.pending {
+        let at = plan.retry_at.unwrap_or(now);
+        if at <= now {
+            return Ready::Event(Event::Push);
+        }
+        at
+    } else {
+        if plan.next_watch <= now {
+            return Ready::Event(Event::Watch);
+        }
+        plan.next_watch
+    };
+    if beat_enabled {
+        until = until.min(plan.next_beat);
+    }
+    Ready::Wait(until)
 }
 
 fn next_event(shared: &Shared, plan: &mut Plan) -> Event {
@@ -1017,27 +1133,16 @@ fn next_event(shared: &Shared, plan: &mut Plan) -> Event {
             return Event::Stop;
         }
         let now = Instant::now();
-        let mut until = plan.next_beat;
-        if plan.pending {
-            let at = plan.retry_at.unwrap_or(now);
-            if at <= now {
-                return Event::Push;
+        match plan_next(plan, now) {
+            Ready::Event(event) => return event,
+            Ready::Wait(until) => {
+                signal = shared
+                    .wake
+                    .wait_timeout(signal, until - now)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
             }
-            until = until.min(at);
-        } else {
-            if plan.next_watch <= now {
-                return Event::Watch;
-            }
-            until = until.min(plan.next_watch);
         }
-        if plan.next_beat <= now {
-            return Event::Beat;
-        }
-        signal = shared
-            .wake
-            .wait_timeout(signal, until - now)
-            .unwrap_or_else(PoisonError::into_inner)
-            .0;
     }
 }
 
