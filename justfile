@@ -83,10 +83,6 @@ release-linux:
     @cp target/x86_64-unknown-linux-gnu/release/zerotrust-drive target/dist/zdrive-linux-x86_64
     @echo "built: target/dist/zdrive-linux-x86_64"
 
-release-windows:
-    @echo "ERROR: Windows is unsupported because fuser requires Unix; use a WinFSP backend before adding a Windows artifact" >&2
-    @exit 1
-
 # Linux release packages built in podman on Ubuntu 22.04, the glibc 2.35
 # baseline of the release CI job: dist/zerotrust-drive_VERSION_ARCH.deb and
 # dist/zdrive-VERSION-linux-*.tar.gz for each Debian ARCH (amd64, arm64).

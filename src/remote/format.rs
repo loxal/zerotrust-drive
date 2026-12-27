@@ -11,13 +11,13 @@
 //!                                    `_kdf.json`, see `keys`
 //! <folder>/packs/<md5>-<size>.zpk    append-only packs of save files
 //! <folder>/roots/<save:020>-<md5>.zr append-only root records
-//! <folder>/leases/<host>-<id>.json   advisory writer leases
+//! <folder>/leases/<replica:32hex>.json advisory writer leases
 //! <folder>/epochs/<epoch:016x>-<id:32hex>.ze append-only authenticated GC epoch records (lazy)
 //! ```
 //!
-//! A pack is `ZDRVPK02`, the number of saves (32 bits), then for each save its
-//! number (64), its id (16 bytes) and the length of its file (64), and then the
-//! files in the same order. Integers are little endian.
+//! A pack is `ZDRVPK02`, the number of saves (32 bits), the GC epoch (64 bits),
+//! then for each save its number (64), its id (16 bytes) and the length of its
+//! file (64), and then the files in the same order. Integers are little endian.
 //!
 //! A root record says that everything a save needs is in the packs. It is the
 //! number of the save (64), its id, and 32 bytes that only somebody with the

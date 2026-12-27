@@ -37,7 +37,7 @@ environment or prompts on `/dev/tty`.
 
 ## Architecture
 
-- **Encrypted storage**: `$XDG_DATA_HOME/zerotrust-drive/store/` by default (`~/.local/share/...`; `zdrive setup` uses `.../zerotrust-drive/<name>/store`; a pre-0.18 store in `~/g.drive/.zerotrust.drive.encrypted` is refused, never silently mounted)
+- **Encrypted storage**: `$XDG_DATA_HOME/zerotrust-drive/store/` by default (`~/.local/share/...`; `zdrive setup` uses `.../zerotrust-drive/<name>/store`; bare `zdrive` no longer looks at `~/g.drive/.zerotrust.drive.encrypted`)
 - **Decrypted mount**: `~/z.drive/` (FUSE)
 - **On-disk format 4** ([docs/store-format-v4.md](docs/store-format-v4.md) is authoritative): plaintext `_kdf.json` (Argon2id settings, store id, locked data key) and `_zdrive-v4/saves/<number>-<id>`. Each save is one new, immutable file: changed data, changed index pages, and a record with the ids of all earlier saves. The newest complete save is the current state.
 - **What a mount checks**: the whole index, and that every needed save exists with the right length. Contents are authenticated on every read, by a slow background check, and by `zdrive verify`.

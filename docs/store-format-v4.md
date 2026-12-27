@@ -299,8 +299,9 @@ store, and the record: about 20 KB in a store with 100,000 files.
 2. `_kdf.json` is written under a staging name and synced, and so is its
    directory. Then it gets its name without ever replacing an existing file, and
    the directory is synced again.
-3. `_zdrive-v4/` and `saves/` are created. Each one is synced, and so is the
-   directory that holds it.
+3. `_zdrive-v4/` and `saves/` are created, and `_zdrive-v4/` and the directory
+   that holds it are synced (`saves/` is synced on every save and download
+   completion).
 4. The first save gets number 1.
 
 A crash in between leaves no save. zdrive never sets up such a directory again:
